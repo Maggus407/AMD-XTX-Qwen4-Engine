@@ -1,0 +1,8 @@
+# /home/user/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+version=3 tensors=1 kv=3
+split.no = 1
+split.count = 2
+split.tensors.count = 912
+types: {'IQ4_NL': 1}
+  per_layer_token_embd.weight [128, 160003584] IQ4_NL
+pattern counts: {}

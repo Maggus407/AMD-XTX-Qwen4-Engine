@@ -1,0 +1,33 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// Same structure as k_wmma_gemm: 4 subgroups of 32, block tile 64x64, subgroup tile 32x32, no shared memory.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer A { float16_t a[]; };
+layout(std430, binding = 1) readonly buffer B { float16_t b[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(push_constant) uniform P { uint M; uint N; uint K; };
+void main() {
+    uint wave = gl_LocalInvocationID.x / 32u;
+    uint m0 = gl_WorkGroupID.y * 64u + (wave / 2u) * 32u, n0 = gl_WorkGroupID.x * 64u + (wave % 2u) * 32u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = c00, c10 = c00, c11 = c00;
+    for (uint k = 0u; k < K; k += 16u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+        coopMatLoad(a0, a, m0 * K + k, K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, a, (m0 + 16u) * K + k, K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, b, n0 * K + k, K, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, b, (n0 + 16u) * K + k, K, gl_CooperativeMatrixLayoutColumnMajor);
+        c00 = coopMatMulAdd(a0, b0, c00);
+        c01 = coopMatMulAdd(a0, b1, c01);
+        c10 = coopMatMulAdd(a1, b0, c10);
+        c11 = coopMatMulAdd(a1, b1, c11);
+    }
+    coopMatStore(c00, c, m0 * N + n0, N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c01, c, m0 * N + n0 + 16u, N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c10, c, (m0 + 16u) * N + n0, N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c11, c, (m0 + 16u) * N + n0 + 16u, N, gl_CooperativeMatrixLayoutRowMajor);
+}

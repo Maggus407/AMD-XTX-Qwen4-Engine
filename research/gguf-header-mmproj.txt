@@ -1,0 +1,52 @@
+# /home/user/Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf
+version=3 tensors=334 kv=28
+general.architecture = 'clip'
+general.type = 'mmproj'
+general.sampling.top_k = 20
+general.sampling.top_p = 0.949999988079071
+general.sampling.temp = 1.0
+general.name = 'Qwen4-35B-A3B'
+general.size_label = '447M'
+general.license = 'apache-2.0'
+general.tags = ['unsloth']
+general.file_type = 32
+clip.has_vision_encoder = True
+clip.vision.projection_dim = 2048
+clip.vision.image_size = 768
+clip.vision.patch_size = 16
+clip.vision.embedding_length = 1152
+clip.vision.feed_forward_length = 4304
+clip.vision.block_count = 27
+clip.vision.attention.head_count = 16
+clip.vision.image_mean = [0.5, 0.5, 0.5]
+clip.vision.image_std = [0.5, 0.5, 0.5]
+clip.projector_type = 'qwen3vl_merger'
+clip.use_gelu = True
+clip.vision.spatial_merge_size = 2
+clip.vision.attention.layer_norm_epsilon = 9.999999974752427e-07
+clip.vision.is_deepstack_layers = [False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False, False]
+general.quantization_version = 2
+general.quantized_by = 'Unsloth'
+general.repo_url = 'https://huggingface.co/unsloth'
+types: {'F32': 224, 'BF16': 110}
+  v.blk.0.ln1.weight [1152] F32
+  v.blk.10.ffn_down.weight [4304, 1152] BF16
+  v.blk.20.ln1.bias [1152] F32
+  v.blk.5.attn_out.bias [1152] F32
+  v.blk.7.ffn_up.bias [4304] F32
+  v.blk.0.attn_out.weight [1152, 1152] BF16
+  v.blk.0.attn_qkv.bias [3456] F32
+  v.blk.1.ln2.bias [1152] F32
+  v.blk.1.ln2.weight [1152] F32
+  v.blk.11.ffn_up.weight [1152, 4304] BF16
+  v.blk.16.ffn_down.bias [1152] F32
+  v.patch_embd.weight [16, 16, 3, 1152] F32
+  v.patch_embd.weight.1 [16, 16, 3, 1152] F32
+  v.blk.0.attn_qkv.weight [1152, 3456] BF16
+  mm.0.weight [4608, 4608] BF16
+  v.patch_embd.bias [1152] F32
+  mm.0.bias [4608] F32
+  v.post_ln.bias [1152] F32
+  v.post_ln.weight [1152] F32
+  v.position_embd.weight [1152, 2304] F32
+pattern counts: {'v.blk.N.ln1.weight': 27, 'v.blk.N.ffn_down.weight': 27, 'v.blk.N.ln1.bias': 27, 'v.blk.N.attn_out.bias': 27, 'v.blk.N.ffn_up.bias': 27, 'v.blk.N.attn_out.weight': 27, 'v.blk.N.attn_qkv.bias': 27, 'v.blk.N.ln2.bias': 27, 'v.blk.N.ln2.weight': 27, 'v.blk.N.ffn_up.weight': 27, 'v.blk.N.ffn_down.bias': 27, 'v.blk.N.attn_qkv.weight': 27, 'mm.N.weight': 2, 'mm.N.bias': 2}

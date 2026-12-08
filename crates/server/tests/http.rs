@@ -1,0 +1,1268 @@
+//! The HTTP layer against a scripted worker (no GPU): request mapping, both answer shapes, stop
+//! strings, limits, errors, cancellation. Needs the model file for tokenizer and template; skipped
+//! without it.
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use server::api::{App, router};
+use server::worker::{Failure, GenStats, Job, Sampling};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tower::ServiceExt;
+
+fn weights() -> Option<&'static model::Weights> {
+    static W: OnceLock<Option<model::Weights>> = OnceLock::new();
+    W.get_or_init(|| {
+        let p =
+            Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+        p.exists().then(|| model::Weights::open(&p).unwrap())
+    })
+    .as_ref()
+}
+
+/// What the scripted worker does and what it saw.
+#[derive(Default)]
+struct Script {
+    /// The answer as text; an end-of-generation token follows it.
+    reply: String,
+    /// Pause between groups of tokens.
+    pace: Duration,
+    /// Tokens per group, as a speculation round hands them over (1 … 4; 0 = 2).
+    round: usize,
+    fail: Option<Failure>,
+    // seen:
+    prompts: Vec<Vec<u32>>,
+    max_tokens: Vec<usize>,
+    sampling: Vec<Sampling>,
+    cache_prompt: Vec<bool>,
+    seeds: Vec<Option<u32>>,
+    /// Tokens handed out per job, and whether the job was ended by the sink or the cancel flag.
+    emitted: Vec<usize>,
+    cut: Vec<bool>,
+}
+
+struct Rig {
+    app: Arc<App>,
+    router: Router,
+    script: Arc<Mutex<Script>>,
+}
+
+fn rig(ctx: usize, reply: &str) -> Option<Rig> {
+    rig_wait(ctx, reply, Duration::from_secs(3))
+}
+
+/// `wait`: how long a streaming request waits for the engine before it answers.
+fn rig_wait(ctx: usize, reply: &str, wait: Duration) -> Option<Rig> {
+    let w = weights()?;
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let mut app = App::new(&w.model, ctx, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    app.stream_wait = wait;
+    let app = Arc::new(app);
+    let script = Arc::new(Mutex::new(Script {
+        reply: reply.into(),
+        ..Script::default()
+    }));
+    let (a, s) = (app.clone(), script.clone());
+    std::thread::spawn(move || {
+        while let Ok(Job {
+            req,
+            mut sink,
+            cancel,
+        }) = rx.recv()
+        {
+            let (mut toks, pace, fail, round) = {
+                let mut s = s.lock().unwrap();
+                s.prompts.push(req.prompt.clone());
+                s.max_tokens.push(req.max_tokens);
+                s.sampling.push(req.sampling);
+                s.cache_prompt.push(req.cache_prompt);
+                s.seeds.push(req.seed);
+                let round = if s.round == 0 { 2 } else { s.round };
+                (a.tok.encode(&s.reply, true), s.pace, s.fail.clone(), round)
+            };
+            if let Some(f) = fail {
+                sink.finish(Err(f));
+                continue;
+            }
+            toks.push(a.eog[0]);
+            let whole = toks.len();
+            toks.truncate(req.max_tokens);
+            let (mut n, mut cut) = (0, false);
+            for g in toks.chunks(round) {
+                if cancel.load(Ordering::Relaxed) {
+                    cut = true;
+                    break;
+                }
+                std::thread::sleep(pace);
+                n += g.len();
+                if !sink.tokens(g) {
+                    cut = n < toks.len();
+                    break;
+                }
+            }
+            {
+                let mut s = s.lock().unwrap();
+                s.emitted.push(n);
+                s.cut.push(cut);
+            }
+            sink.finish(Ok(GenStats {
+                prompt_n: req.prompt.len(),
+                cache_n: 0,
+                prompt_s: 0.5,
+                predicted_n: n,
+                predicted_s: 0.25,
+                draft_n: 4,
+                draft_n_accepted: 3,
+                eog: n == whole,
+                load_s: 0.0,
+                first_s: 0.5,
+                total_s: 0.75,
+                round_ms: vec![5.0, 7.0, 6.0, 9.0, 6.5],
+                host_us: vec![("ple", 21.04), ("trunk_wait", 4012.5)],
+                short_miss: 1,
+            }));
+        }
+    });
+    Some(Rig {
+        router: router(app.clone()),
+        app,
+        script,
+    })
+}
+
+async fn call(r: &Rig, method: &str, path: &str, body: Option<Value>) -> (StatusCode, String) {
+    let req = Request::builder().method(method).uri(path);
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+    let resp = r.router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn chat(r: &Rig, body: Value) -> (StatusCode, Value) {
+    let (s, b) = call(r, "POST", "/v1/chat/completions", Some(body)).await;
+    (s, serde_json::from_str(&b).unwrap())
+}
+
+fn user(text: &str) -> Value {
+    json!([{"role": "user", "content": text}])
+}
+
+/// The `data:` payloads of an SSE body.
+fn events(body: &str) -> Vec<String> {
+    body.split("\n\n")
+        .filter(|e| !e.is_empty())
+        .map(|e| e.strip_prefix("data: ").expect(e).to_string())
+        .collect()
+}
+
+const ANSWER: &str = "\nLet me think — größer.\n</think>\n\nHello, 世界! Done.";
+
+#[tokio::test]
+async fn cache_prompt_false_reaches_worker() {
+    let Some(r) = rig(4096, ANSWER) else { return };
+    let (status, _) = chat(&r, json!({"messages": user("hi"), "cache_prompt": false})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r.script.lock().unwrap().cache_prompt, [false]);
+}
+
+#[tokio::test]
+async fn non_streaming_answer() {
+    let Some(r) = rig(4096, ANSWER) else {
+        return eprintln!("model absent, skipped");
+    };
+    let (s, v) = chat(
+        &r,
+        json!({"model": "whatever", "messages": user("hi"), "seed": 7}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(v["model"], "amd-engine");
+    let c = &v["choices"][0];
+    assert_eq!(c["message"]["role"], "assistant");
+    assert_eq!(c["message"]["reasoning_content"], "Let me think — größer.");
+    assert_eq!(c["message"]["content"], "Hello, 世界! Done.");
+    assert_eq!(c["finish_reason"], "stop");
+
+    let sc = r.script.lock().unwrap();
+    let np = sc.prompts[0].len();
+    // what the engine got is the rendered prompt, thinking on, with the model card's defaults
+    let want = r.app.tpl.render(&user("hi"), None, None, true).unwrap();
+    assert!(want.ends_with("<think>"));
+    assert_eq!(sc.prompts[0], r.app.tok.encode(&want, true));
+    assert_eq!(sc.max_tokens[0], 4096 - np);
+    assert_eq!(sc.sampling[0], Sampling::THINKING);
+    assert_eq!(sc.seeds[0], Some(7));
+    assert!(sc.cache_prompt[0]);
+    let n = sc.emitted[0];
+    assert_eq!(
+        v["usage"],
+        json!({"prompt_tokens": np, "completion_tokens": n, "total_tokens": np + n,
+               "prompt_tokens_details": {"cached_tokens": 0}})
+    );
+    let t = &v["timings"];
+    assert_eq!(
+        (t["prompt_n"].as_u64(), t["predicted_n"].as_u64()),
+        (Some(np as u64), Some(n as u64))
+    );
+    assert_eq!(t["prompt_per_second"].as_f64(), Some(np as f64 / 0.5));
+    assert_eq!(t["predicted_per_second"].as_f64(), Some(n as f64 / 0.25));
+    // rounds 5, 7, 6, 9, 6.5 ms → sorted 5, 6, 6.5, 7, 9; p10 = 5 + 0.4 · 1, p90 = 7 + 0.6 · 2
+    assert_eq!(t["rounds"], 5);
+    let r = &t["round_ms"];
+    let close =
+        |k: &str, want: f64| assert!((r[k].as_f64().unwrap() - want).abs() < 1e-9, "{k}: {r}");
+    for (k, want) in [
+        ("min", 5.0),
+        ("p10", 5.4),
+        ("median", 6.5),
+        ("p90", 8.2),
+        ("max", 9.0),
+    ] {
+        close(k, want);
+    }
+    // host timeline, rounded to 0.1 µs, in the worker's order
+    assert_eq!(t["host_us"], json!({"ple": 21.0, "trunk_wait": 4012.5}));
+    assert_eq!(
+        (t["ttft_ms"].as_f64(), t["total_ms"].as_f64()),
+        (Some(500.0), Some(750.0))
+    );
+    assert_eq!(
+        (t["draft_n"].as_u64(), t["draft_n_accepted"].as_u64()),
+        (Some(4), Some(3))
+    );
+}
+
+#[tokio::test]
+async fn thinking_off_and_explicit_sampling() {
+    let Some(r) = rig(4096, "\n\nPlain answer.") else {
+        return eprintln!("model absent, skipped");
+    };
+    for body in [
+        json!({"messages": user("hi"), "reasoning_effort": "off"}),
+        json!({"messages": user("hi"), "chat_template_kwargs": {"enable_thinking": false}}),
+    ] {
+        let (s, v) = chat(&r, body).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let m = &v["choices"][0]["message"];
+        assert_eq!(m["content"], "Plain answer.");
+        assert!(m.get("reasoning_content").is_none());
+    }
+    let (s, _) = chat(
+        &r,
+        json!({"messages": user("hi"), "reasoning_effort": "low", "temperature": 0, "top_p": 0.5,
+               "top_k": 5, "min_p": 0.1, "seed": -1, "max_completion_tokens": 3}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let sc = r.script.lock().unwrap();
+    let off = Sampling::PLAIN;
+    assert_eq!(
+        (off.temp, off.top_p, off.top_k, off.present),
+        (0.7, 0.8, 20, 1.5)
+    );
+    assert_eq!((sc.sampling[0], sc.sampling[1]), (off, off));
+    assert_eq!(
+        sc.sampling[2],
+        Sampling {
+            temp: 0.0,
+            top_k: 5,
+            top_p: 0.5,
+            min_p: 0.1,
+            ..Sampling::THINKING
+        }
+    );
+    assert_eq!((sc.seeds[2], sc.max_tokens[2]), (None, 3));
+    assert!(
+        r.app
+            .tok
+            .decode(&sc.prompts[0])
+            .ends_with(b"<think></think>")
+    );
+}
+
+#[tokio::test]
+async fn streaming_answer() {
+    let Some(r) = rig(4096, ANSWER) else {
+        return eprintln!("model absent, skipped");
+    };
+    let body =
+        json!({"messages": user("hi"), "stream": true, "stream_options": {"include_usage": true}});
+    let (s, b) = call(&r, "POST", "/v1/chat/completions", Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let ev = events(&b);
+    assert_eq!(ev.last().unwrap(), "[DONE]");
+    let ev: Vec<Value> = ev[..ev.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect();
+    assert_eq!(
+        ev[0]["choices"][0]["delta"],
+        json!({"role": "assistant", "content": null})
+    );
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    let mut content_seen = false;
+    for e in &ev[1..ev.len() - 2] {
+        assert_eq!(e["object"], "chat.completion.chunk");
+        assert_eq!(e["id"], ev[0]["id"]);
+        let c = &e["choices"][0];
+        assert!(c["finish_reason"].is_null());
+        if let Some(t) = c["delta"]["reasoning_content"].as_str() {
+            assert!(!content_seen, "reasoning after content");
+            reasoning += t;
+        }
+        if let Some(t) = c["delta"]["content"].as_str() {
+            content_seen = true;
+            // Qwen Code would take such a delta for a cumulative snapshot and cut it
+            assert!(content.is_empty() || !(t.len() > content.len() && t.starts_with(&content)));
+            content += t;
+        }
+    }
+    assert_eq!(reasoning, "Let me think — größer.");
+    assert_eq!(content, "Hello, 世界! Done.");
+    let last = &ev[ev.len() - 2];
+    assert_eq!(last["choices"][0]["finish_reason"], "stop");
+    assert_eq!(last["choices"][0]["delta"], json!({}));
+    assert!(last["timings"]["predicted_per_second"].as_f64().unwrap() > 0.0);
+    let usage = &ev[ev.len() - 1];
+    assert_eq!(usage["choices"], json!([]));
+    assert_eq!(
+        usage["usage"]["completion_tokens"].as_u64(),
+        Some(r.script.lock().unwrap().emitted[0] as u64)
+    );
+}
+
+#[tokio::test]
+async fn stop_string_and_length() {
+    let Some(r) = rig(
+        4096,
+        "plan STOP here</think>one two three STOP four five six seven eight",
+    ) else {
+        return eprintln!("model absent, skipped");
+    };
+    let (_, v) = chat(
+        &r,
+        json!({"messages": user("hi"), "stop": ["STOP", "never"]}),
+    )
+    .await;
+    let c = &v["choices"][0];
+    assert_eq!(c["message"]["reasoning_content"], "plan STOP here");
+    assert_eq!(c["message"]["content"], "one two three ");
+    assert_eq!(c["finish_reason"], "stop");
+    // the generation was ended, not just the text
+    assert!(r.script.lock().unwrap().cut[0]);
+
+    let (_, v) = chat(
+        &r,
+        json!({"messages": user("hi"), "stop": "STOP", "max_tokens": 4}),
+    )
+    .await;
+    let c = &v["choices"][0];
+    assert_eq!(c["finish_reason"], "length");
+    assert_eq!(c["message"]["content"], "");
+    assert_eq!(v["usage"]["completion_tokens"], 4);
+}
+
+#[tokio::test]
+async fn errors() {
+    let Some(r) = rig(64, "x") else {
+        return eprintln!("model absent, skipped");
+    };
+    let bad = |body: Value| async {
+        let (s, v) = chat(&r, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["code"], 400);
+        v["error"]["message"].as_str().unwrap().to_string()
+    };
+    bad(json!({})).await;
+    bad(json!({"messages": []})).await;
+    bad(json!([1])).await;
+    assert!(
+        bad(json!({"messages": user("hi"), "reasoning_effort": "medium"}))
+            .await
+            .contains("medium")
+    );
+    bad(json!({"messages": user("hi"), "max_tokens": 0})).await;
+    bad(json!({"messages": user("hi"), "n": 2})).await;
+    bad(json!({"messages": user("hi"), "stop": [1]})).await;
+    bad(json!({"messages": user("hi"), "temperature": "hot"})).await;
+    let img =
+        json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]);
+    assert!(bad(json!({"messages": img})).await.contains("image_url"));
+    let (s, v) = chat(&r, json!({"messages": user(&"word ".repeat(100))})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["type"], "exceed_context_size_error");
+    let (s, b) = call(&r, "POST", "/v1/chat/completions", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    // nothing of this reached the engine
+    assert!(r.script.lock().unwrap().prompts.is_empty());
+
+    // engine failures before the first token: a status code, also for a streaming request
+    for (f, code) in [
+        (
+            Failure::Unavailable("card busy".into()),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            Failure::Internal("device lost".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        r.script.lock().unwrap().fail = Some(f);
+        for stream in [false, true] {
+            let (s, v) = chat(&r, json!({"messages": user("hi"), "stream": stream})).await;
+            assert_eq!(s, code, "{v}");
+            assert_eq!(v["error"]["code"], code.as_u16());
+        }
+    }
+    let (_, m) = call(&r, "GET", "/metrics", None).await;
+    assert!(m.contains("amd_engine_request_failures_total 4\n"), "{m}");
+    assert!(m.contains("amd_engine_requests_pending 0\n"), "{m}");
+}
+
+#[tokio::test]
+async fn small_routes() {
+    let Some(r) = rig(4096, "a b c") else {
+        return eprintln!("model absent, skipped");
+    };
+    let text = "fn main() { println!(\"héllo\"); }<|im_end|>";
+    let (s, b) = call(&r, "POST", "/tokenize", Some(json!({"content": text}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let ids: Vec<u32> = serde_json::from_value(v["tokens"].clone()).unwrap();
+    assert_eq!(ids, r.app.tok.encode(text, true));
+    assert_eq!(*ids.last().unwrap(), r.app.eog[0]);
+    let (_, b) = call(
+        &r,
+        "POST",
+        "/tokenize",
+        Some(json!({"content": text, "parse_special": false, "with_pieces": true})),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let pieces: String = v["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["piece"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(pieces, text);
+    assert!(v["tokens"].as_array().unwrap().len() > ids.len());
+    let (_, b) = call(&r, "POST", "/detokenize", Some(json!({"tokens": ids}))).await;
+    assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["content"], text);
+    let (s, _) = call(
+        &r,
+        "POST",
+        "/detokenize",
+        Some(json!({"tokens": [999999999]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let req = json!({"messages": user("hi"), "reasoning_effort": "xhigh"});
+    let (_, b) = call(&r, "POST", "/apply-template", Some(req)).await;
+    let want = r
+        .app
+        .tpl
+        .render(&user("hi"), None, Some(template::Effort::XHigh), true)
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["prompt"], want);
+
+    let (_, b) = call(&r, "GET", "/v1/models", None).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["data"][0]["id"], "amd-engine");
+    assert_eq!(v["data"][0]["meta"]["n_ctx"], 4096);
+    assert!(v["data"][0]["meta"]["engine"].is_object());
+    let (s, b) = call(&r, "GET", "/health", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap(),
+        json!({"status": "ok", "loaded": false})
+    );
+    let (s, _) = call(&r, "GET", "/", None).await;
+    assert_eq!(s, StatusCode::OK);
+
+    chat(&r, json!({"messages": user("hi")})).await;
+    let (_, m) = call(&r, "GET", "/metrics", None).await;
+    let n = r.script.lock().unwrap().emitted[0];
+    assert!(m.contains("amd_engine_requests_total 1\n"), "{m}");
+    assert!(
+        m.contains(&format!("amd_engine_tokens_predicted_total {n}\n")),
+        "{m}"
+    );
+    assert!(
+        m.contains("amd_engine_draft_tokens_accepted_total 3\n"),
+        "{m}"
+    );
+}
+
+#[tokio::test]
+async fn tool_calls() {
+    let reply = "need the file\n</think>\n\nReading.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=lines>\n[1, 20]\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=run>\n</function>\n</tool_call>";
+    let Some(r) = rig(4096, reply) else {
+        return eprintln!("model absent, skipped");
+    };
+    let tools = json!([
+        {"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object",
+            "properties": {"path": {"type": "string"}, "lines": {"type": "array", "items": {"type": "integer"}}}}}},
+        {"type": "function", "function": {"name": "run", "parameters": {"type": "object", "properties": {}}}}
+    ]);
+    let (s, v) = chat(&r, json!({"messages": user("hi"), "tools": tools})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let c = &v["choices"][0];
+    assert_eq!(c["finish_reason"], "tool_calls");
+    let m = &c["message"];
+    assert_eq!(m["reasoning_content"], "need the file");
+    assert_eq!(m["content"], "Reading.");
+    let calls = m["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["type"], "function");
+    assert_eq!(calls[0]["function"]["name"], "read_file");
+    let args: Value =
+        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args, json!({"path": "src/main.rs", "lines": [1, 20]}));
+    assert_eq!(
+        calls[1]["function"],
+        json!({"name": "run", "arguments": "{}"})
+    );
+    assert_ne!(calls[0]["id"], calls[1]["id"]);
+
+    // the answer as history renders back to what the model wrote (but for the trimmed whitespace):
+    // the next request's prompt continues the sequence the decoder holds up to the first trim
+    let mut msgs = user("hi").as_array().unwrap().clone();
+    msgs.push(m.clone());
+    msgs.push(json!({"role": "tool", "tool_call_id": calls[0]["id"], "content": "fn main() {}"}));
+    msgs.push(json!({"role": "tool", "tool_call_id": calls[1]["id"], "content": "ok"}));
+    let (s, v2) = chat(&r, json!({"messages": msgs, "tools": tools})).await;
+    assert_eq!(s, StatusCode::OK, "{v2}");
+    {
+        let sc = r.script.lock().unwrap();
+        let first = r.app.tok.decode(&sc.prompts[0]);
+        let second = String::from_utf8(r.app.tok.decode(&sc.prompts[1])).unwrap();
+        let turn = second[first.len()..].split("<|im_end|>").next().unwrap();
+        assert_eq!(
+            turn,
+            reply.replacen("\n</think>\n\nReading.\n\n", "</think>Reading.", 1)
+        );
+    }
+
+    // streaming: a call starts with its index, id and name; its arguments follow in pieces
+    let body = json!({"messages": user("hi"), "tools": tools, "stream": true});
+    let (_, b) = call(&r, "POST", "/v1/chat/completions", Some(body)).await;
+    let ev: Vec<Value> = events(&b)
+        .iter()
+        .filter(|e| *e != "[DONE]")
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect();
+    let frags: Vec<&Value> = ev
+        .iter()
+        .filter_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
+        .flatten()
+        .collect();
+    let starts: Vec<&&Value> = frags.iter().filter(|f| !f["id"].is_null()).collect();
+    assert_eq!(starts.len(), 2);
+    assert!(frags.len() > 2, "{frags:?}");
+    assert_eq!(
+        (starts[0]["index"].as_u64(), starts[1]["index"].as_u64()),
+        (Some(0), Some(1))
+    );
+    assert_eq!(starts[0]["function"]["name"], "read_file");
+    assert_eq!(starts[1]["function"]["name"], "run");
+    assert_ne!(starts[0]["id"], starts[1]["id"]);
+    let args = |i: u64| -> String {
+        frags
+            .iter()
+            .filter(|f| f["index"].as_u64() == Some(i))
+            .map(|f| f["function"]["arguments"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&args(0)).unwrap(),
+        json!({"path": "src/main.rs", "lines": [1, 20]})
+    );
+    assert_eq!(args(1), "{}");
+    // only the first fragment of a call names it
+    assert!(
+        frags
+            .iter()
+            .filter(|f| f["id"].is_null())
+            .all(|f| f["function"]["name"].is_null() && f["type"].is_null())
+    );
+    assert!(frags[0]["id"].as_str().unwrap().starts_with("call_"));
+    assert_eq!(
+        ev.last().unwrap()["choices"][0]["finish_reason"],
+        "tool_calls"
+    );
+
+    // with tool_choice none the same text is content
+    let body = json!({"messages": user("hi"), "tools": tools, "tool_choice": "none"});
+    let (_, v) = chat(&r, body).await;
+    let c = &v["choices"][0];
+    assert_eq!(c["finish_reason"], "stop");
+    assert!(
+        c["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<function=read_file>")
+    );
+    assert!(c["message"].get("tool_calls").is_none());
+}
+
+/// TODO S4: a tool call that closes inside a speculation round — the round hands over 1 … 4 tokens at
+/// once, so `</tool_call>` and the end-of-generation token land at every position inside a group.
+/// Both answer shapes must give the same call.
+#[tokio::test]
+async fn tool_call_inside_a_round() {
+    let Some(r) = rig(4096, "") else {
+        return eprintln!("model absent, skipped");
+    };
+    let tools = json!([{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object",
+        "properties": {"path": {"type": "string"}}}}}]);
+    for round in 1..=4 {
+        for pad in 0..4 {
+            let reply = format!(
+                "look\n</think>\n\n{}Reading.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call>",
+                "so ".repeat(pad)
+            );
+            {
+                let mut sc = r.script.lock().unwrap();
+                sc.reply = reply;
+                sc.round = round;
+            }
+            let case = format!("round {round}, pad {pad}");
+            let (s, v) = chat(&r, json!({"messages": user("hi"), "tools": tools})).await;
+            assert_eq!(s, StatusCode::OK, "{case}: {v}");
+            let c = &v["choices"][0];
+            assert_eq!(c["finish_reason"], "tool_calls", "{case}");
+            assert_eq!(
+                c["message"]["content"],
+                format!("{}Reading.", "so ".repeat(pad)),
+                "{case}"
+            );
+            let calls = c["message"]["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1, "{case}");
+            assert_eq!(calls[0]["function"]["name"], "read_file", "{case}");
+            let args: Value =
+                serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args, json!({"path": "src/main.rs"}), "{case}");
+
+            let body = json!({"messages": user("hi"), "tools": tools, "stream": true});
+            let (_, b) = call(&r, "POST", "/v1/chat/completions", Some(body)).await;
+            let ev: Vec<Value> = events(&b)
+                .iter()
+                .filter(|e| *e != "[DONE]")
+                .map(|e| serde_json::from_str(e).unwrap())
+                .collect();
+            let frags: Vec<&Value> = ev
+                .iter()
+                .filter_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
+                .flatten()
+                .collect();
+            assert_eq!(
+                frags.iter().filter(|f| !f["id"].is_null()).count(),
+                1,
+                "{case}"
+            );
+            let streamed: String = frags
+                .iter()
+                .map(|f| f["function"]["arguments"].as_str().unwrap_or(""))
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<Value>(&streamed).unwrap(),
+                args,
+                "{case}"
+            );
+            assert_eq!(
+                ev.last().unwrap()["choices"][0]["finish_reason"],
+                "tool_calls",
+                "{case}"
+            );
+        }
+    }
+    r.script.lock().unwrap().round = 0;
+}
+
+/// What Qwen Code sends: content parts, the nested effort, more `max_tokens` than fits, thinking
+/// switched off for side queries, and a forced call for its JSON queries.
+#[tokio::test]
+async fn qwen_code_requests() {
+    let reply = "<parameter=title>\nFix the parser\n</parameter>\n<parameter=score>\n3\n</parameter>\n</function>\n</tool_call>";
+    let Some(r) = rig(4096, reply) else {
+        return eprintln!("model absent, skipped");
+    };
+    let parts = json!([
+        {"role": "system", "content": "You are Qwen Code."},
+        {"role": "user", "content": [{"type": "text", "text": "name this session"}]}
+    ]);
+    let tools = json!([{"type": "function", "function": {"name": "respond_in_schema", "description": "Answer",
+        "parameters": {"type": "object", "properties": {"title": {"type": "string"}, "score": {"type": "integer"}}}}}]);
+    let (s, v) = chat(
+        &r,
+        json!({"model": "qwen4-35b-amd-engine", "messages": parts, "tools": tools, "tool_choice": "required",
+               "stream": false, "max_tokens": 64000, "chat_template_kwargs": {"enable_thinking": false},
+               "reasoning_effort": "high", "presence_penalty": 1.5}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let c = &v["choices"][0];
+    assert_eq!(c["finish_reason"], "tool_calls");
+    assert!(c["message"]["content"].is_null());
+    let f = &c["message"]["tool_calls"][0]["function"];
+    assert_eq!(f["name"], "respond_in_schema");
+    let args: Value = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args, json!({"title": "Fix the parser", "score": 3}));
+    {
+        let sc = r.script.lock().unwrap();
+        let prompt = String::from_utf8(r.app.tok.decode(&sc.prompts[0])).unwrap();
+        assert!(
+            prompt.contains("<|im_start|>user\nname this session<|im_end|>"),
+            "{prompt}"
+        );
+        // thinking off wins over the effort; the call is started for the model
+        assert!(
+            prompt.ends_with("<think></think><tool_call>\n<function=respond_in_schema>\n"),
+            "{prompt}"
+        );
+        assert_eq!(sc.max_tokens[0], 4096 - sc.prompts[0].len());
+    }
+
+    // with thinking the prompt is left alone, and the nested effort arrives in the template
+    for (effort, text) in [("medium", "high"), ("low", "low")] {
+        let body = json!({"messages": parts, "tools": tools, "tool_choice": "required", "reasoning": {"effort": effort}});
+        let (s, _) = chat(&r, body).await;
+        assert_eq!(s, StatusCode::OK);
+        let sc = r.script.lock().unwrap();
+        let prompt = String::from_utf8(r.app.tok.decode(sc.prompts.last().unwrap())).unwrap();
+        assert!(prompt.ends_with("<think>"), "{prompt}");
+        assert!(
+            prompt.contains(&format!("Reasoning effort is set to {text}.")),
+            "{prompt}"
+        );
+    }
+    let body = json!({"messages": parts, "tools": tools, "reasoning_effort": "off",
+                      "tool_choice": {"type": "function", "function": {"name": "nope"}}});
+    assert_eq!(chat(&r, body).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// A streaming request that waits (queue, load, a long prompt) is answered at once; what goes wrong
+/// later is reported inside the stream.
+#[tokio::test]
+async fn stream_starts_before_the_engine() {
+    let Some(r) = rig_wait(4096, "\n\nfine", Duration::ZERO) else {
+        return eprintln!("model absent, skipped");
+    };
+    r.script.lock().unwrap().pace = Duration::from_millis(20);
+    let body = json!({"messages": user("hi"), "stream": true, "reasoning_effort": "off"});
+    let (s, b) = call(&r, "POST", "/v1/chat/completions", Some(body.clone())).await;
+    assert_eq!(s, StatusCode::OK);
+    let ev = events(&b);
+    assert_eq!(ev.last().unwrap(), "[DONE]");
+    let text: String = ev[..ev.len() - 1]
+        .iter()
+        .filter_map(|e| {
+            serde_json::from_str::<Value>(e).unwrap()["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(text, "fine");
+
+    r.script.lock().unwrap().fail = Some(Failure::Unavailable("card busy".into()));
+    // the scripted worker fails at once, so give the handler no chance to see it before it answers
+    let (s, b) = call(&r, "POST", "/v1/chat/completions", Some(body)).await;
+    if s == StatusCode::OK {
+        let ev = events(&b);
+        let last: Value = serde_json::from_str(ev.last().unwrap()).unwrap();
+        assert_eq!(last["error"]["code"], 503, "{b}");
+    } else {
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+/// A client that goes away ends its generation, for both answer shapes, and the queue moves on.
+#[tokio::test]
+async fn disconnect_cancels() {
+    let Some(r) = rig(4096, &"word ".repeat(400)) else {
+        return eprintln!("model absent, skipped");
+    };
+    r.script.lock().unwrap().pace = Duration::from_millis(5);
+    for stream in [true, false] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .body(Body::from(
+                json!({"messages": user("hi"), "stream": stream, "reasoning_effort": "off"})
+                    .to_string(),
+            ))
+            .unwrap();
+        let fut = r.router.clone().oneshot(req);
+        if stream {
+            let mut body = fut.await.unwrap().into_body();
+            let first = body.frame().await.unwrap().unwrap();
+            assert!(first.into_data().unwrap().starts_with(b"data: "));
+            drop(body);
+        } else {
+            // the connection closes while the handler waits for the answer
+            assert!(
+                tokio::time::timeout(Duration::from_millis(60), fut)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    // a third request waits for both and is answered in full
+    r.script.lock().unwrap().pace = Duration::ZERO;
+    let (s, v) = chat(
+        &r,
+        json!({"messages": user("hi"), "reasoning_effort": "off"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    let sc = r.script.lock().unwrap();
+    assert_eq!(sc.cut, [true, true, false]);
+    assert!(
+        sc.emitted[0] < 100 && sc.emitted[1] < 100,
+        "{:?}",
+        sc.emitted
+    );
+    assert_eq!(
+        sc.emitted[2],
+        r.app.tok.encode(&"word ".repeat(400), true).len() + 1
+    );
+}
+
+/// TODO 8.2: the penalties of the request and the model card's presence penalty without thinking.
+#[tokio::test]
+async fn penalties() {
+    let Some(r) = rig(4096, "</think>ok") else {
+        return eprintln!("model absent, skipped");
+    };
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]);
+    for body in [
+        json!({"messages": user("hi")}),
+        json!({"messages": user("hi"), "reasoning_effort": "off"}),
+        // a forced call is structure, not prose: no default penalty
+        json!({"messages": user("hi"), "reasoning_effort": "off", "tools": tools, "tool_choice": "required"}),
+        json!({"messages": user("hi"), "reasoning_effort": "off", "tools": tools, "tool_choice": "required",
+               "presence_penalty": 0.5}),
+        json!({"messages": user("hi"), "presence_penalty": 1.5, "frequency_penalty": 0.25,
+               "repeat_penalty": 1.1, "repeat_last_n": 32}),
+        json!({"messages": user("hi"), "reasoning_effort": "off", "presence_penalty": 0, "repeat_last_n": -1}),
+        json!({"messages": user("hi"), "reasoning_effort": "off", "repeat_last_n": 0}),
+        json!({"messages": user("hi"), "repeat_last_n": 4096, "presence_penalty": null}),
+    ] {
+        let (s, v) = chat(&r, body).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let (s, v) = chat(
+        &r,
+        json!({"messages": user("hi"), "presence_penalty": "high"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let sc = r.script.lock().unwrap();
+    let pen = |i: usize| {
+        let s = sc.sampling[i];
+        (s.repeat, s.freq, s.present, s.last_n)
+    };
+    assert_eq!(sc.sampling.len(), 8);
+    assert_eq!(pen(0), (1.0, 0.0, 0.0, 64));
+    assert_eq!(pen(1), (1.0, 0.0, 1.5, 64));
+    assert_eq!(pen(2), (1.0, 0.0, 0.0, 64));
+    assert_eq!(pen(3), (1.0, 0.0, 0.5, 64));
+    assert_eq!(pen(4), (1.1, 0.25, 1.5, 32));
+    assert_eq!(pen(5), (1.0, 0.0, 0.0, 64));
+    assert_eq!(pen(6), (1.0, 0.0, 1.5, 0));
+    assert_eq!(pen(7), (1.0, 0.0, 0.0, 64));
+}
+
+/// TODO 8.2: an answer sent back as history renders to the text the model produced (apart from the
+/// whitespace around reasoning and content, which the template trims), in every later turn — so the
+/// next request finds its prefix in the decoder.
+#[tokio::test]
+async fn preserved_thinking_round_trip() {
+    let reply =
+        "\nFirst thought.\n\n  indented second \n</think>\n\nThe answer:\n\n```\ncode\n```\n";
+    let kept = "<think>First thought.\n\n  indented second</think>The answer:\n\n```\ncode\n```<|im_end|>\n";
+    let Some(r) = rig(4096, reply) else {
+        return eprintln!("model absent, skipped");
+    };
+    // prompt i as text; `usize::MAX` = the last one
+    let text = |r: &Rig, i: usize| {
+        let sc = r.script.lock().unwrap();
+        let i = i.min(sc.prompts.len() - 1);
+        String::from_utf8(r.app.tok.decode(&sc.prompts[i])).unwrap()
+    };
+    // turn 1, both answer shapes
+    let (s, v) = chat(&r, json!({"messages": user("one")})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let m1 = v["choices"][0]["message"].clone();
+    assert_eq!(
+        m1["reasoning_content"],
+        "First thought.\n\n  indented second"
+    );
+    // (the end of the content goes out as it came; the template trims it)
+    assert_eq!(m1["content"], "The answer:\n\n```\ncode\n```\n");
+    let (s, b) = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({"messages": user("one"), "stream": true})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    for e in events(&b).iter().filter(|e| *e != "[DONE]") {
+        let e: Value = serde_json::from_str(e).unwrap();
+        let d = &e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_str().unwrap_or("");
+        content += d["content"].as_str().unwrap_or("");
+    }
+    assert_eq!(
+        (reasoning.as_str(), content.as_str()),
+        (
+            m1["reasoning_content"].as_str().unwrap(),
+            m1["content"].as_str().unwrap()
+        )
+    );
+    let p1 = text(&r, 0);
+    assert!(p1.ends_with("<|im_start|>assistant\n<think>"));
+
+    // turn 2: the history as a client keeps it (the streamed parts; `reasoning` is the other name
+    // clients use for the field)
+    for key in ["reasoning_content", "reasoning"] {
+        let mut a1 = json!({"role": "assistant", "content": content});
+        a1[key] = json!(reasoning);
+        let msgs =
+            json!([{"role": "user", "content": "one"}, a1, {"role": "user", "content": "two"}]);
+        let (s, v) = chat(&r, json!({"messages": msgs})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let p2 = text(&r, usize::MAX);
+        let tail = "<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n<think>";
+        assert_eq!(
+            p2,
+            format!("{p1}{}{tail}", &kept["<think>".len()..]),
+            "{key}"
+        );
+    }
+
+    // turn 3: the first answer's thinking is still there behind a second one, and a tool turn
+    let msgs = json!([
+        {"role": "user", "content": "one"},
+        m1,
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "reasoning_content": "again", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"a\": 1}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "result"},
+    ]);
+    let (s, v) = chat(&r, json!({"messages": msgs})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let p3 = text(&r, usize::MAX);
+    assert!(p3.contains(kept), "{p3}");
+    assert!(
+        p3.contains("<think>again</think><tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>\n"),
+        "{p3}"
+    );
+    // the token prefix of turn 1 is the prefix of every later prompt
+    let sc = r.script.lock().unwrap();
+    for p in &sc.prompts[2..] {
+        assert_eq!(p[..sc.prompts[0].len()], sc.prompts[0][..]);
+    }
+}
+
+/// TODO 8.2: a conversation that ends in an assistant message is continued (llama-server's
+/// `continue_final_message` and its assistant prefill).
+#[tokio::test]
+async fn continue_final_message() {
+    let Some(r) = rig(4096, " 42.") else {
+        return eprintln!("model absent, skipped");
+    };
+    let conv = |last: Value| json!([{"role": "user", "content": "q"}, last]);
+    let prompt = |r: &Rig| {
+        String::from_utf8(
+            r.app
+                .tok
+                .decode(r.script.lock().unwrap().prompts.last().unwrap()),
+        )
+        .unwrap()
+    };
+    const HEAD: &str = "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n";
+
+    // content: the answer goes on behind it, its leading space included
+    let last = json!({"role": "assistant", "content": "The answer is"});
+    for body in [
+        json!({"messages": conv(last.clone())}),
+        json!({"messages": conv(last.clone()), "continue_final_message": true, "add_generation_prompt": false}),
+        json!({"messages": conv(json!({"role": "assistant", "content": [{"type": "text", "text": "The answer is"}]}))}),
+    ] {
+        let (s, v) = chat(&r, body).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let m = &v["choices"][0]["message"];
+        assert_eq!(m["content"], " 42.");
+        assert!(m.get("reasoning_content").is_none());
+        assert!(prompt(&r).ends_with(&format!("{HEAD}<think></think>The answer is")));
+    }
+    assert_eq!(r.script.lock().unwrap().sampling[0], Sampling::THINKING);
+    // with reasoning before it
+    let both = json!({"role": "assistant", "reasoning_content": "hm", "content": "The answer is"});
+    let (s, v) = chat(&r, json!({"messages": conv(both.clone())})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(prompt(&r).ends_with(&format!("{HEAD}<think>hm</think>The answer is")));
+    // ... or the reasoning itself, when asked for or when there is nothing else
+    r.script.lock().unwrap().reply = " so.\n</think>\n\nDone.".into();
+    for body in [
+        json!({"messages": conv(both), "continue_final_message": "reasoning_content", "add_generation_prompt": false}),
+        json!({"messages": conv(json!({"role": "assistant", "content": "", "reasoning_content": "hm"}))}),
+    ] {
+        let (s, v) = chat(&r, body).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let m = &v["choices"][0]["message"];
+        assert_eq!(
+            (&m["reasoning_content"], &m["content"]),
+            (&json!(" so."), &json!("Done."))
+        );
+        assert!(prompt(&r).ends_with(&format!("{HEAD}<think>hm")));
+    }
+    // thinking off: the same turn opening, the non-thinking sampling
+    r.script.lock().unwrap().reply = " 42.".into();
+    let (s, v) = chat(
+        &r,
+        json!({"messages": conv(last.clone()), "reasoning_effort": "off"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], " 42.");
+    let p = prompt(&r);
+    assert!(p.ends_with(&format!("{HEAD}<think></think>The answer is")));
+    assert!(p.contains("Reasoning effort is set to off."));
+    assert_eq!(
+        *r.script.lock().unwrap().sampling.last().unwrap(),
+        Sampling::PLAIN
+    );
+    // an empty assistant message: nothing to continue but the turn
+    let (s, v) = chat(
+        &r,
+        json!({"messages": conv(json!({"role": "assistant", "content": ""}))}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(prompt(&r).ends_with(&format!("{HEAD}<think>")));
+    // the same prompt as /apply-template gives
+    let (s, b) = call(
+        &r,
+        "POST",
+        "/apply-template",
+        Some(json!({"messages": conv(last.clone())})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert!(
+        v["prompt"]
+            .as_str()
+            .unwrap()
+            .ends_with("</think>The answer is")
+    );
+
+    let n = r.script.lock().unwrap().prompts.len();
+    for (body, what) in [
+        (
+            json!({"messages": conv(last.clone()), "continue_final_message": true}),
+            "add_generation_prompt",
+        ),
+        (
+            json!({"messages": conv(last.clone()), "continue_final_message": "tool_calls", "add_generation_prompt": false}),
+            "must be",
+        ),
+        (
+            json!({"messages": user("q"), "continue_final_message": true, "add_generation_prompt": false}),
+            "assistant message",
+        ),
+        (
+            json!({"messages": [{"role": "user", "content": "q"}, last.clone(), last.clone()]}),
+            "2 or more",
+        ),
+        (
+            json!({"messages": conv(json!({"role": "assistant", "content": "x", "tool_calls": [
+            {"id": "c", "type": "function", "function": {"name": "f", "arguments": {}}}]}))}),
+            "tool calls",
+        ),
+    ] {
+        let (s, v) = chat(&r, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains(what),
+            "{v}"
+        );
+    }
+    assert_eq!(r.script.lock().unwrap().prompts.len(), n);
+}
+
+/// The continued prompts must equal llama-server's `/apply-template` (the reference server of the
+/// template tests: CPU build-ref with `--jinja` on 127.0.0.1:8799; skipped without it), and what it
+/// refuses must be refused here.
+#[tokio::test]
+async fn continuation_equals_llama_server() {
+    let reference = |body: &Value| -> Option<Result<String, String>> {
+        let mut r = ureq::post("http://127.0.0.1:8799/apply-template")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send_json(body)
+            .ok()?;
+        let v: Value = r.body_mut().read_json().ok()?;
+        Some(match v.get("prompt").and_then(Value::as_str) {
+            Some(p) => Ok(p.to_string()),
+            None => Err(v.to_string()),
+        })
+    };
+    let Some(r) = rig(4096, "x") else {
+        return eprintln!("model absent, skipped");
+    };
+    if reference(&json!({"messages": user("x")})).is_none() {
+        return eprintln!("reference server absent, skipped");
+    }
+    let conv = |last: Value| json!([{"role": "user", "content": "q"}, last]);
+    let content = json!({"role": "assistant", "content": "The answer is"});
+    let think =
+        json!({"role": "assistant", "content": "", "reasoning_content": " Let me see.\nFirst"});
+    // llama-server wants the key (`null` will do): reasoning alone is refused
+    let bare = json!({"role": "assistant", "reasoning_content": " Let me see.\nFirst"});
+    let null = json!({"role": "assistant", "content": null, "reasoning_content": "hm"});
+    let both =
+        json!({"role": "assistant", "reasoning_content": "hm ", "content": " The answer is "});
+    let parts = json!({"role": "assistant", "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]});
+    let calls = json!({"role": "assistant", "content": "x", "tool_calls": [
+        {"id": "c", "type": "function", "function": {"name": "f", "arguments": {}}}]});
+    let explicit = |last: &Value, how: Value| json!({"messages": conv(last.clone()), "continue_final_message": how, "add_generation_prompt": false});
+    let mut bad = 0;
+    for body in [
+        json!({"messages": conv(content.clone())}),
+        json!({"messages": conv(content.clone()), "reasoning_effort": "off"}),
+        json!({"messages": conv(content.clone()), "reasoning_effort": "xhigh"}),
+        json!({"messages": conv(think.clone())}),
+        json!({"messages": conv(both.clone())}),
+        json!({"messages": conv(parts)}),
+        explicit(&content, json!(true)),
+        explicit(&both, json!("reasoning_content")),
+        explicit(&both, json!("content")),
+        explicit(&think, json!("content")),
+        explicit(&content, json!("reasoning_content")),
+        explicit(&content, json!(false)),
+        // refused by both
+        json!({"messages": conv(content.clone()), "continue_final_message": true}),
+        explicit(&content, json!("tool_calls")),
+        json!({"messages": [{"role": "user", "content": "q"}, content, both]}),
+        json!({"messages": conv(calls)}),
+        json!({"messages": conv(bare.clone())}),
+        explicit(&bare, json!("content")),
+        json!({"messages": [{"role": "user"}]}),
+        // accepted by both
+        json!({"messages": conv(null)}),
+    ] {
+        let want = reference(&body).unwrap();
+        let (s, b) = call(&r, "POST", "/apply-template", Some(body.clone())).await;
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let same = match (&want, v["prompt"].as_str()) {
+            (Ok(w), Some(p)) => w == p,
+            (Err(_), None) => s == StatusCode::BAD_REQUEST,
+            _ => false,
+        };
+        if !same {
+            bad += 1;
+            println!("DIFFERENT for {body}\n  llama-server: {want:?}\n  here ({s}): {v}");
+        }
+    }
+    assert_eq!(bad, 0);
+}
+
+/// The benchmark workloads of `bench/workloads/` (TODO B3) as `bench-endpoint` sends them: captured
+/// Qwen Code requests replayed with the protocol's sampling over them, and the near-128K prompt, all at
+/// the testing context of 131072; `long250k` (TODO T4) at the Qwen Code route's 262144. Each must be
+/// accepted and leave the full 512 tokens to generate.
+#[tokio::test]
+async fn bench_workloads() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/workloads");
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json" || e == "txt"))
+        .collect();
+    names.sort();
+    assert!(names.len() >= 4, "{names:?}");
+    let (big, small): (Vec<_>, Vec<_>) = names
+        .into_iter()
+        .partition(|p| p.file_stem().is_some_and(|s| s == "long250k"));
+    for (ctx, names) in [(131072, small), (262144, big)] {
+        let Some(r) = rig(ctx, "<think>\nok\n</think>\n\nDone.") else {
+            return eprintln!("model absent, skipped");
+        };
+        bench_workloads_at(&r, &names).await;
+    }
+}
+
+async fn bench_workloads_at(r: &Rig, names: &[std::path::PathBuf]) {
+    for (i, path) in names.iter().enumerate() {
+        let text = std::fs::read_to_string(path).unwrap();
+        let replay = path.extension().unwrap() == "json";
+        let mut b = if replay {
+            serde_json::from_str(&text).unwrap()
+        } else {
+            json!({"messages": user(&text)})
+        };
+        let o = b.as_object_mut().unwrap();
+        for k in ["_workload", "stream", "stream_options"] {
+            o.remove(k);
+        }
+        for (k, v) in [
+            ("model", json!("amd-engine")),
+            ("max_tokens", json!(512)),
+            ("temperature", json!(1.0)),
+            ("top_p", json!(0.95)),
+            ("top_k", json!(20)),
+            ("seed", json!(1)),
+            ("cache_prompt", json!(false)),
+        ] {
+            o.insert(k.into(), v);
+        }
+        let (s, v) = chat(r, b).await;
+        assert_eq!(s, StatusCode::OK, "{}: {v}", path.display());
+        let sc = r.script.lock().unwrap();
+        let prompt = String::from_utf8(r.app.tok.decode(&sc.prompts[i])).unwrap();
+        println!(
+            "{}: {} prompt tokens",
+            path.file_name().unwrap().to_string_lossy(),
+            sc.prompts[i].len()
+        );
+        assert_eq!(sc.max_tokens[i], 512, "{}", path.display());
+        assert_eq!(sc.seeds[i], Some(1));
+        assert!(!sc.cache_prompt[i]);
+        // thinking on (the captured `enable_thinking: true` / the template default)
+        let tail = &prompt[prompt.floor_char_boundary(prompt.len().saturating_sub(80))..];
+        assert!(
+            prompt.trim_end().ends_with("<think>"),
+            "{}: {tail:?}",
+            path.display()
+        );
+        if replay {
+            assert!(prompt.contains("<tools>"), "{}", path.display());
+            assert!(
+                prompt.contains("<|im_start|>system\nYou are"),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}

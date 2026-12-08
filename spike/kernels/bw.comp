@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { uvec4 p[]; };
+layout(std430, binding = 1) buffer Out { uint o[]; };
+layout(push_constant) uniform P { uint n16; };
+void main() {
+    uint stride = gl_NumWorkGroups.x * 256u;
+    uint i = gl_GlobalInvocationID.x;
+    uint acc = 0u;
+    for (; i + 3u * stride < n16; i += 4u * stride) {
+        uvec4 a = p[i], b = p[i + stride], c = p[i + 2u * stride], d = p[i + 3u * stride];
+        uvec4 x = a ^ b ^ c ^ d;
+        acc ^= x.x ^ x.y ^ x.z ^ x.w;
+    }
+    for (; i < n16; i += stride) { uvec4 a = p[i]; acc ^= a.x ^ a.y ^ a.z ^ a.w; }
+    if (acc == 0x12345678u) o[gl_WorkGroupID.x] = acc;
+}

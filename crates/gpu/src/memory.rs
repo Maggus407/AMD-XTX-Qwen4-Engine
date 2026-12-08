@@ -1,0 +1,284 @@
+//! Heaps as buffers and bump arenas.
+
+use super::*;
+
+impl Gpu {
+    fn memory_type(&self, heap: Heap) -> Result<u32> {
+        let i = match heap {
+            Heap::Device => 0,
+            Heap::Bar => 1,
+            Heap::Host => 2,
+        };
+        self.memory_types[i].ok_or(Error::NoMemoryType(heap))
+    }
+
+    /// Heap index (Vulkan numbering) behind one of our heaps.
+    pub fn heap_index(&self, heap: Heap) -> Result<u32> {
+        Ok(self.mem_props.memory_types[self.memory_type(heap)? as usize].heap_index)
+    }
+
+    /// Current budget and usage of the heap behind `heap`.
+    pub fn budget(&self, heap: Heap) -> Result<HeapBudget> {
+        let hi = self.heap_index(heap)? as usize;
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.pdev, &mut p2)
+        };
+        let heaps = p2.memory_properties.memory_heaps;
+        let size = heaps[hi].size;
+        let mut budget = b.heap_budget[hi];
+        // Without Resizable BAR radv reports the invisible VRAM and the 1 GiB host-visible window as two
+        // heaps, but charges the other processes' whole VRAM use to the invisible one — also the part
+        // that sits in the window (measured 2026-12-06: budget = size − 1,663 MiB with a desktop holding
+        // 1,627–1,663 MiB of which 502 visible; the window's own budget was size − 503 MiB). Our
+        // device-heap memory cannot be placed in the window, so that part is not competing for it: give
+        // it back. Keeps [`DEVICE_KEEP`] and the whole of the others' invisible use.
+        if heap == Heap::Device
+            && let Ok(bi) = self.heap_index(Heap::Bar)
+            && bi as usize != hi
+        {
+            let others_visible = heaps[bi as usize]
+                .size
+                .saturating_sub(b.heap_budget[bi as usize]);
+            budget = (budget + others_visible).min(size);
+            // radv's budget rises with the process's own usage: once VRAM is full, new device memory
+            // lands in GTT and radv still reports the same "free" (L6 probe, 2026-12-07: free stayed at
+            // 0.82–0.99 GiB while 0.9 GiB went to GTT). The kernel's counters do not move with our
+            // usage: cap the budget at our usage plus the invisible VRAM nobody holds. At load both
+            // agree (21.92 GiB free each with the desktop at 1.75 GiB, 0.69 of it visible).
+            if let Some(free) = self.vram_invisible_free() {
+                budget = budget.min(b.heap_usage[hi] + free);
+            }
+        }
+        Ok(HeapBudget {
+            size,
+            budget,
+            usage: b.heap_usage[hi],
+        })
+    }
+
+    /// Unused VRAM outside the host-visible window, from the kernel's counters (`mem_info_vram_*`
+    /// in sysfs); `None` if they cannot be read.
+    pub fn vram_invisible_free(&self) -> Option<u64> {
+        let dir = self.sysfs.as_ref()?;
+        let rd = |f: &str| -> Option<u64> {
+            std::fs::read_to_string(dir.join(f))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        let total = rd("mem_info_vram_total")?;
+        let used = rd("mem_info_vram_used")?;
+        let vis_total = rd("mem_info_vis_vram_total")?;
+        let vis_used = rd("mem_info_vis_vram_used")?;
+        Some((total - vis_total).saturating_sub(used.saturating_sub(vis_used)))
+    }
+
+    /// Fails with [`Error::OutOfBudget`] unless `need + reserve` bytes are free in `heap`.
+    pub fn check_budget(&self, heap: Heap, need: u64, reserve: u64) -> Result<()> {
+        let b = self.budget(heap)?;
+        if need + reserve > b.free() {
+            return Err(Error::OutOfBudget {
+                heap,
+                need: need + reserve,
+                free: b.free(),
+            });
+        }
+        Ok(())
+    }
+
+    /// What this process holds in `heap` through [`Gpu::buffer`] (arenas and staging included):
+    /// live bytes and buffers, and the high-water mark of the live bytes (TODO B9).
+    pub fn held(&self, heap: Heap) -> Held {
+        self.held.get()[heap as usize]
+    }
+
+    fn tally(&self, heap: Heap, bytes: u64, add: bool) {
+        let mut h = self.held.get();
+        let t = &mut h[heap as usize];
+        if add {
+            t.bytes += bytes;
+            t.buffers += 1;
+            t.peak = t.peak.max(t.bytes);
+        } else {
+            t.bytes -= bytes;
+            t.buffers -= 1;
+        }
+        self.held.set(h);
+    }
+
+    // -- buffers ------------------------------------------------------------------------------
+
+    /// One dedicated allocation holding one buffer. `size` must be < 4 GiB. A device-heap allocation
+    /// that would leave less than [`DEVICE_KEEP`] of the heap's budget fails with
+    /// [`Error::OutOfBudget`]: radv would grant it and amdgpu would evict buffers (ours or the
+    /// compositor's) to GTT, which has hung the card twice (TODO 7.7, 2026-12-05).
+    pub fn buffer(&self, heap: Heap, size: u64) -> Result<Buffer> {
+        assert!(
+            size > 0 && size <= ARENA_MAX,
+            "buffer size {size} out of range"
+        );
+        if heap == Heap::Device {
+            self.check_budget(heap, size, DEVICE_KEEP)?;
+        }
+        unsafe {
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+            let buf = self
+                .device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default().size(size).usage(usage),
+                    None,
+                )
+                .ctx("vkCreateBuffer")?;
+            let req = self.device.get_buffer_memory_requirements(buf);
+            let mt = self.memory_type(heap)?;
+            assert!(req.memory_type_bits & (1 << mt) != 0);
+            let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+            let mut ai = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mt)
+                .push_next(&mut flags);
+            if self.priority && heap != Heap::Host {
+                ai = ai.push_next(&mut prio);
+            }
+            let mem = match self.device.allocate_memory(&ai, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.device.destroy_buffer(buf, None);
+                    return Err(Error::Vk {
+                        call: "vkAllocateMemory",
+                        result: e,
+                    });
+                }
+            };
+            self.device
+                .bind_buffer_memory(buf, mem, 0)
+                .ctx("vkBindBufferMemory")?;
+            let ptr = if heap.mapped() {
+                self.device
+                    .map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .ctx("vkMapMemory")? as *mut u8
+            } else {
+                std::ptr::null_mut()
+            };
+            let addr = self
+                .device
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+            self.tally(heap, size, true);
+            Ok(Buffer {
+                buf,
+                mem,
+                size,
+                addr,
+                ptr,
+                heap,
+            })
+        }
+    }
+
+    pub fn free(&self, b: Buffer) {
+        self.tally(b.heap, b.size, false);
+        unsafe {
+            self.device.destroy_buffer(b.buf, None);
+            self.device.free_memory(b.mem, None);
+        }
+    }
+
+    /// An arena of `size` bytes (≤ 2 GiB) for sub-allocation.
+    pub fn arena(&self, heap: Heap, size: u64) -> Result<Arena> {
+        Ok(Arena {
+            buffer: self.buffer(heap, size)?,
+            used: 0,
+        })
+    }
+}
+
+/// Bytes one process holds in one heap ([`Gpu::held`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub bytes: u64,
+    pub buffers: u64,
+    /// Highest `bytes` since the device was opened.
+    pub peak: u64,
+}
+
+/// Largest single allocation we make (the device limit is 0xfffffffc).
+pub const ARENA_MAX: u64 = 2 << 30;
+/// Device-heap budget that [`Gpu::buffer`] leaves free: room for the desktop to grow while we run.
+pub const DEVICE_KEEP: u64 = 256 << 20;
+/// Alignment of every sub-allocation.
+pub const ALIGN: u64 = 256;
+
+/// A buffer with its own memory. Must be released with [`Gpu::free`] (no RAII: the engine owns
+/// all GPU objects for the whole process lifetime).
+pub struct Buffer {
+    pub buf: vk::Buffer,
+    pub(crate) mem: vk::DeviceMemory,
+    pub size: u64,
+    /// Device address of byte 0.
+    pub addr: u64,
+    pub(crate) ptr: *mut u8,
+    pub heap: Heap,
+}
+
+impl Buffer {
+    /// Host pointer of a mapped buffer (BAR or host heap).
+    pub fn mapped(&self) -> Option<*mut u8> {
+        (!self.ptr.is_null()).then_some(self.ptr)
+    }
+    /// Mapped bytes (BAR or host heap only).
+    ///
+    /// # Safety
+    /// The GPU must not be writing this buffer concurrently.
+    pub unsafe fn bytes_mut(&mut self) -> &mut [u8] {
+        assert!(!self.ptr.is_null(), "buffer is not mapped");
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size as usize) }
+    }
+}
+
+/// A region inside an arena.
+#[derive(Clone, Copy, Debug)]
+pub struct Slice {
+    pub buf: vk::Buffer,
+    pub offset: u64,
+    pub size: u64,
+    pub addr: u64,
+}
+
+/// Bump allocator over one [`Buffer`].
+pub struct Arena {
+    pub buffer: Buffer,
+    pub used: u64,
+}
+
+impl Arena {
+    pub fn alloc(&mut self, size: u64) -> Result<Slice> {
+        let off = self.used.next_multiple_of(ALIGN);
+        if off + size > self.buffer.size {
+            return Err(Error::ArenaFull {
+                need: size,
+                left: self.buffer.size.saturating_sub(off),
+            });
+        }
+        self.used = off + size;
+        Ok(Slice {
+            buf: self.buffer.buf,
+            offset: off,
+            size,
+            addr: self.buffer.addr + off,
+        })
+    }
+    pub fn left(&self) -> u64 {
+        self.buffer
+            .size
+            .saturating_sub(self.used.next_multiple_of(ALIGN))
+    }
+}

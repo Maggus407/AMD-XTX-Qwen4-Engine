@@ -1,0 +1,280 @@
+//! Allocation and release of the prefill scratch and its kernels.
+
+use super::*;
+
+/// GEMM operands in two f16 parts (the serving mode); `PF_F16=1` = single f16 operands.
+fn split() -> bool {
+    !std::env::var("PF_F16").is_ok_and(|v| v == "1")
+}
+
+fn mtp_batch() -> bool {
+    mtp_batch_for(pf_max())
+}
+
+fn mtp_batch_for(t: u32) -> bool {
+    std::env::var("PF_MTP_BATCH").map_or(t > 1024, |v| v == "1")
+}
+
+/// The prefill scratch for chunks of `t` tokens (TODO B9): each region with its bytes, then the
+/// candidates of the family region (one per sublayer family; the region is the largest).
+#[derive(Clone, Debug)]
+pub struct PrefillPlan {
+    pub tokens: u32,
+    pub regions: Vec<(&'static str, u64)>,
+    pub families: Vec<(&'static str, u64)>,
+}
+
+impl PrefillPlan {
+    pub fn bytes(&self) -> u64 {
+        self.regions.iter().map(|r| r.1).sum()
+    }
+}
+
+impl Prefill {
+    /// Offsets of every piece inside the scratch for chunks of up to `t` tokens, and its regions.
+    fn plan(ctx: u32, t: u32) -> (Addrs, PrefillPlan) {
+        let tk = t;
+        let t = t as u64;
+        // GEMM operands in two f16 parts (near-f32 accuracy, 3× the products): the serving mode (decision
+        // of 2026-12-05). PF_F16=1 = single f16 operands (1.5× faster, outside the gate of TODO 7.5).
+        let ws = if split() { 2 } else { 1 };
+        let families = vec![
+            ("GDN", gdn_s(0, t, 0, split()).1),
+            ("attention", attn_s(0, t, ctx).1),
+            ("MoE", moe_s(0, t, 0, split()).1),
+            ("PLE", ple_s(0, t).1),
+            ("MTP", mtp_s(0, t, mtp_batch_for(tk)).1),
+        ];
+        let fam_bytes = families.iter().map(|f| f.1).max().unwrap();
+        let mut regions = Vec::new();
+        let mut b = Bump(0);
+        let mut take = |name: &'static str, n: u64| {
+            let a = b.take(n);
+            regions.push((name, n.next_multiple_of(256)));
+            a
+        };
+        // The down GEMM consumes xn before the up GEMM writes g. The mid shader finishes
+        // reading the down partials before the post shader writes the mixed activations.
+        let xn_tiles = gemm::x_bytes(tk, 8192);
+        // Family projection weights are live between mixers. In the mixer, the same
+        // space holds the activation tiles and the two mixer weight matrices instead.
+        let wd_bytes = ws * gemm::w_bytes(260, 8192);
+        let wu_bytes = ws * gemm::w_bytes(8192, 256);
+        let xn = take(
+            "decoded weights | mixer input tiles",
+            (2 * xn_tiles + wd_bytes + wu_bytes).max(ws * W_BYTES),
+        );
+        let wd = xn + 2 * xn_tiles;
+        let mixed_tiles = gemm::x_bytes(tk, 2048);
+        let mixed_f32 = t * 2048 * 4;
+        let out_offset = mixed_f32 + 2 * mixed_tiles;
+        let partials = take(
+            "mixer down partials | mixed",
+            (DOWN_SEGS as u64 * t * LI as u64 * 4).max(out_offset + mixed_f32),
+        );
+        let res = take("residual", t * 8192 * 4);
+        let scale = take("small", t * 16);
+        let lo16 = take("small", gemm::x_bytes(tk, 256));
+        let inj = [take("small", t * 16), take("small", t * 16)];
+        let fam = take("family region", fam_bytes);
+        let xn32 = take("exact-mode inputs", EXACT_MAX as u64 * 8192 * 4);
+        let lo32 = take("exact-mode inputs", EXACT_MAX as u64 * 256 * 4);
+        let lo16_lo = take("small", gemm::x_bytes(tk, 256));
+        let hc = take("small", 8192 * 4);
+        let dsum = take("small", t * 16 * 32);
+        let a = Addrs {
+            res,
+            xn16: xn,
+            scale,
+            li: partials,
+            lo16,
+            g: xn,
+            mixed: partials,
+            mixed16: partials + mixed_f32,
+            inj,
+            out: partials + out_offset,
+            wd,
+            wu: wd + wd_bytes,
+            wbig: xn,
+            fam,
+            fam_bytes,
+            xn32,
+            lo32,
+            xn16_lo: xn + xn_tiles,
+            lo16_lo,
+            mixed16_lo: partials + mixed_f32 + mixed_tiles,
+            hc,
+            dsum,
+        };
+        // merge repeated names, first-seen order
+        let mut merged: Vec<(&'static str, u64)> = Vec::new();
+        for (n, v) in regions {
+            match merged.iter_mut().find(|e| e.0 == n) {
+                Some(e) => e.1 += v,
+                None => merged.push((n, v)),
+            }
+        }
+        debug_assert_eq!(merged.iter().map(|r| r.1).sum::<u64>(), b.0);
+        (
+            a,
+            PrefillPlan {
+                tokens: tk,
+                regions: merged,
+                families,
+            },
+        )
+    }
+
+    /// The scratch at this context for chunks of `t` tokens (no allocation; `PF_F16` as in this
+    /// process).
+    pub(in crate::decode) fn plan_for(ctx: u32, t: u32) -> PrefillPlan {
+        Self::plan(ctx, t).1
+    }
+
+    /// `hot`: the ring of a tiered K/V cache ([`AttnCache::spec_hot`]), 0 otherwise.
+    pub(in crate::decode) fn new(gpu: &Gpu, ctx: u32, hot: u32) -> Result<Prefill> {
+        let (mut a, plan) = Self::plan(ctx, pf_max());
+        let bytes = plan.bytes();
+        let (t, split) = (pf_max() as u64, split());
+        let pstep_bytes = PS_ROUND + 16 * u64::from(pf_max() / ATT_ROUND);
+        let ple_bytes = t * 2048 * 4;
+        let buf = gpu.buffer(Heap::Device, bytes)?;
+        let o = buf.addr;
+        for x in &mut a.inj {
+            *x += o;
+        }
+        for x in [
+            &mut a.res,
+            &mut a.scale,
+            &mut a.lo16,
+            &mut a.fam,
+            &mut a.xn32,
+            &mut a.lo32,
+            &mut a.lo16_lo,
+            &mut a.hc,
+            &mut a.dsum,
+            &mut a.xn16,
+            &mut a.li,
+            &mut a.g,
+            &mut a.mixed,
+            &mut a.mixed16,
+            &mut a.out,
+            &mut a.wd,
+            &mut a.wu,
+            &mut a.wbig,
+            &mut a.xn16_lo,
+            &mut a.mixed16_lo,
+        ] {
+            *x += o;
+        }
+        let k = |n: &'static str, s: &[u8]| gpu.kernel(n, s, 32, &[]);
+        let gemm = Gemm::new(gpu, split)?;
+        gemm.correction
+            .set(gemm::Correction::from_env("PF_DENSE_CORRECTION"));
+        let expert = gemm::Correction::from_env("PF_EXPERT_CORRECTION").specialization(split);
+        Ok(Prefill {
+            gemm,
+            pre: k("pf_hc_pre", kernels::PF_HC_PRE)?,
+            mid: k("pf_hc_mid", kernels::PF_HC_MID)?,
+            post: k("pf_hc_post", kernels::PF_HC_POST)?,
+            comb: k("pf_combine", kernels::PF_COMBINE)?,
+            conv: k("pf_gdn_conv", kernels::PF_GDN_CONV)?,
+            delta: k("pf_gdn_delta", kernels::PF_GDN_DELTA)?,
+            ple_mix: k("pf_ple_mix", kernels::PF_PLE_MIX)?,
+            ple_conv: k("pf_ple_conv", kernels::PF_PLE_CONV)?,
+            mtp_in_batch: mtp_batch()
+                .then(|| k("pf_mtp_in", kernels::PF_MTP_IN))
+                .transpose()?,
+            sort: k("pf_moe_sort", kernels::PF_MOE_SORT)?,
+            gather: k("pf_moe_gather", kernels::PF_MOE_GATHER)?,
+            attn_q8: gpu.kernel("pf_attn_q8", kernels::PF_ATTN_Q8, 32, &[0, 0])?,
+            attn_q8_ring: (hot != 0)
+                .then(|| gpu.kernel("pf_attn_q8", kernels::PF_ATTN_Q8, 32, &[0, hot]))
+                .transpose()?,
+            attn_f32: !std::env::var("PF_ATTN_WMMA").is_ok_and(|v| v == "1")
+                || std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
+            exp: vec![
+                (
+                    GgmlType::IQ4_XS,
+                    gpu.kernel("gemm_exp_iq4_xs", kernels::GEMM_EXP_IQ4_XS, 32, &[expert])?,
+                ),
+                (
+                    GgmlType::Q4_K,
+                    gpu.kernel("gemm_exp_q4_k", kernels::GEMM_EXP_Q4_K, 32, &[expert])?,
+                ),
+                (
+                    GgmlType::Q5_K,
+                    gpu.kernel("gemm_exp_q5_k", kernels::GEMM_EXP_Q5_K, 32, &[expert])?,
+                ),
+            ],
+            exp_int: (split && !std::env::var("PF_INT2").is_ok_and(|v| v == "0"))
+                .then(|| {
+                    Ok(ExpInt {
+                        q4_k: k("gemm_expi_q4_k", kernels::GEMM_EXPI_Q4_K)?,
+                        subsum: k("pf_subsum", kernels::PF_SUBSUM)?,
+                        iq4_xs: k("gemm_exps_iq4_xs", kernels::GEMM_EXPS_IQ4_XS)?,
+                        dq5: k("dqi_q5_k", kernels::DQI_Q5_K)?,
+                        mul5: {
+                            let m = |(tm, tn): (u32, u32)| {
+                                gpu.kernel("gemm_f16i", kernels::GEMM_F16I, 32, &[256, tm, tn])
+                            };
+                            [m(DENSE_TILES[0])?, m(DENSE_TILES[1])?, m(DENSE_TILES[2])?]
+                        },
+                    })
+                })
+                .transpose()?,
+            dense2: !std::env::var("PF_INT2_OFF").is_ok_and(|v| v.split(',').any(|x| x == "dense")),
+            moe_mv: std::env::var("PF_MOE_MV").is_ok_and(|v| v == "1")
+                || std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
+            buf,
+            exact: std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
+            pstep: gpu.buffer(Heap::Bar, pstep_bytes)?,
+            ple_emb: gpu.buffer(Heap::Bar, ple_bytes)?,
+            a,
+        })
+    }
+
+    pub(in crate::decode) fn destroy(self, gpu: &Gpu) {
+        self.gemm.destroy(gpu);
+        for k in [
+            self.pre,
+            self.mid,
+            self.post,
+            self.comb,
+            self.conv,
+            self.delta,
+            self.ple_mix,
+            self.ple_conv,
+            self.sort,
+            self.gather,
+            self.attn_q8,
+        ]
+        .into_iter()
+        .chain(self.attn_q8_ring)
+        {
+            gpu.destroy_kernel(k);
+        }
+        if let Some(k) = self.mtp_in_batch {
+            gpu.destroy_kernel(k);
+        }
+        for (_, k) in self.exp {
+            gpu.destroy_kernel(k);
+        }
+        if let Some(e) = self.exp_int {
+            for k in [e.q4_k, e.subsum, e.iq4_xs, e.dq5]
+                .into_iter()
+                .chain(e.mul5)
+            {
+                gpu.destroy_kernel(k);
+            }
+        }
+        gpu.free(self.buf);
+        gpu.free(self.pstep);
+        gpu.free(self.ple_emb);
+    }
+
+    /// Bytes of device memory the prefill scratch takes: (scratch, step + PLE rows in the BAR).
+    pub(in crate::decode) fn bytes(&self) -> (u64, u64) {
+        (self.buf.size, self.pstep.size + self.ple_emb.size)
+    }
+}

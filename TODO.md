@@ -1,0 +1,2161 @@
+# AMD-Engine — task list (from 2026-12-07)
+
+One model (Qwen4-35B-A3B, Unsloth UD-IQ4_XS), one GPU (Radeon RX 7900 XTX), this machine.
+"Next task" = the first unchecked box below. Tick boxes as they are finished and write the measured
+number next to the box. Work one independently benchmarked change at a time.
+
+This file replaces the plan of 2026-12-04 … 12-07, which is frozen in `TODO-history.md` (finished
+phases, every measured number, what was tried and dropped). "old 6.6" and similar below are box numbers
+in that file: read the box before touching its subsystem.
+
+Sources of this list: every open box of the old plan (table at the end), `Report.md` (checkup of
+2026-12-07, 5 findings), `research/2026-12-07-implementation-guide.pdf` ("Road to 300 tokens/s",
+cited as "guide p.N"). Each guide and report item was checked against the code at a316a66 + the
+uncommitted 8.2 work; what is already built is listed under "Already built" and has no box.
+
+## Read first
+
+| File | What it gives you |
+| --- | --- |
+| `research/00-context-and-targets.md` | model files, byte budget per token, ceiling, llama.cpp baseline, machine, standing constraints |
+| `TODO-history.md` | how each subsystem was built and measured; the decisions log up to 2026-12-07 |
+| `research/2026-12-07-implementation-guide.pdf` | the work packages behind sections B–G, their merge gates and references |
+| `bench/PROTOCOL.md` | benchmark conditions that make numbers comparable with the baseline |
+| `research/01`–`05` | model spec, toolchain, prior art, memory plan (specs from reading; the parity tests are the truth) |
+
+## Where the engine stands (2026-12-07)
+
+- **Since the MTP update (M1, 2026-12-07 evening; Qwen's new draft block, trunk unchanged): copy 269.0, long
+  270.1, reason 260.8 tok/s** through the endpoint (serving config, build c119e61; the same build on the old
+  block: 243.5 / 241.9 / 242.1); 80K depth 260.0, 128K depth 237.1; qwen-toolcall 303.9, qwen-patch 273.6,
+  qwen-memory 228.0. Draft 2 is accepted after draft 1 in 80 % of the rounds (old 53 %), draft 3 after both
+  in 77 % (29 %). The baseline to compare against is now `bench/results/B7-20261207-181856/`.
+- Since K2 step 1 (2026-12-07 night; qkvz with the activations in registers): a verify window of 3 columns
+  8.55 → 8.13 ms; through the endpoint old against new on one build (65536, warm, 5 seeds) pooled copy
+  252.1 → 262.9, long 252.4 → 264.5, reason 247.1 → 256.9, qwen-toolcall 296.3 → 308.6 tok/s (+4.0 … +4.8 %).
+  No B7 protocol run of this build yet.
+- Since K2 (b) (2026-12-08 00:05; `ssm_out` and `attn_output` with the activations in registers,
+  `mvd_q8_0`): a 3-column window 8.03 → 7.92 ms; through the endpoint a round 1.2–1.5 % shorter, pooled
+  reason 255.9 → 259.4, qwen-toolcall 307.7 → 312.3, qwen-patch 274.8 → 278.7 tok/s (65536, warm, 5 seeds,
+  old against new on one build). No B7 protocol run of this build either.
+- Since K6 (2026-12-08 00:40; every window column reads its routed experts itself instead of one
+  workgroup serving all columns that picked an expert): a 3-column window 7.93 → 7.50 ms; through the
+  endpoint, the same text on 25 / 25 requests, pooled copy 275.8 → 288.6, long 261.0 → 272.8, reason
+  260.6 → 272.8, qwen-toolcall 312.7 → 329.9, qwen-patch 279.3 → 293.6 tok/s (+4.5 … +5.5 %; 65536, warm,
+  5 seeds, old against new on one build). No B7 protocol run of this build either.
+- **B7 protocol on the build after K6 (2026-12-08 01:07–01:24, `bench/results/B7-20261208-010749/`;
+  131072 ctx, Q8_0 K/V, cold, 5 seeds, level `high`; stopped on the user's word after `spec0`, so depth
+  1 / 2 without margins / 3 were not rerun).** The 131072 load fits again: 21,306 MiB on the device heap,
+  657 MiB free after loading beside a desktop of 1,434 MiB (M2's refusal was at 2,042 MiB; 256 MiB are
+  kept, so the load is refused again from ≈ 0.4 GiB more desktop). Median decode tok/s, baseline
+  `B7-20261207-181856` → now: **copy 269.0 → 287.0, long 270.1 → 269.0, reason 260.8 → 281.1**, 80K depth
+  260.0 → 284.7, 128K depth 237.1 → 255.5, qwen-toolcall 303.9 → 333.4, qwen-patch 273.6 → 308.1,
+  qwen-memory 228.0 → 245.4 (pooled: 288.8 / 273.4 / 272.4 / 280.7 / 258.6 / 336.4 / 298.7 / 244.7; `long`
+  drew texts with 2.39 tokens per round against 2.56, its pooled rate is +1.8 %). Prefill 2,387 → 2,545
+  prompt tok/s on `long`, 2,166 → 2,282 at 128K. Plain decode (`spec0`) 175.4 / 164.0 / 176.7 → 177.9 /
+  165.5 / 178.9, 80K 154.8 → 154.4: K2 and K6 are window work, the plain step did not move.
+- Since K5 (2026-12-08 02:11; the fused mixer kernels issue all their loads before the first wait, 4 rows
+  per `hc_down` workgroup; narrow Q8_0 lanes in 4-column windows): a 3-column window −2.0 % (`window_ab`);
+  through the endpoint (131072, warm, 5 seeds, old against new on one build, the same text on 25 / 25)
+  pooled copy 294.3 → 302.3, long 274.5 → 284.8, reason 277.9 → 284.8, qwen-toolcall 338.8 → 341.3,
+  qwen-patch 300.7 → 305.4 tok/s (+0.7 … +3.8 %). No B7 protocol run of this build.
+- Since K10 (2026-12-08 16:01; the routed gate / up kernel reads its IQ4_XS codebook from shared memory
+  instead of a table the compiler had put in device memory, one load per weight; the routed down kernel
+  converts masked bytes): a 3-column window −2.7 … −3.0 %; through the endpoint (131072, warm, 5 seeds,
+  old against new on one build, the same text on 25 / 25) pooled copy 301.2 → 304.2, long 295.3 → 298.9,
+  reason 284.9 → 289.7, qwen-toolcall 357.5 → 363.1, qwen-patch 316.8 → 322.9 tok/s (+1.0 … +1.9 %);
+  median reason 285.6 / 294.6 → 299.4 / 297.2. No B7 protocol run of this build.
+- Before the update: decode through the endpoint, frozen baseline B7 (131072 ctx, Q8_0 K/V, depth 2 with margins 0.5 / 1, level
+  `high`, 5 seeds, empty VRAM): **copy 246.1, long 240.3, reason 242.1 tok/s** (median; llama.cpp 136 / 143 /
+  147); 80K depth 230.5, 128K depth 202.2; Qwen Code turns 217–243. Plain decode 175 / 164 / 176 (54 % of the roof).
+- Since C4 / Q3 (2026-12-07) the server drafts from the sequence itself inside tool calls (`--suffix auto`)
+  and MTP cache cells only append: qwen-toolcall 275.0, qwen-patch 256.2 tok/s through the endpoint (MTP
+  only, before Q3: 245.6 / 240.4); prose and thinking unchanged.
+- Prefill since X1 step 1 (2026-12-07): **2,619 prompt tok/s** (19,505 tokens in 7.46 s; the same build on the
+  old kernels 2,372), 2,345 at 128K (2,152). Before: 2,401 (8.14 s, B7); closed at M1 by decision. Warm turn 2 of a
+  Qwen Code session: 430 ms to the first token.
+- Quality gate (old 9.1b) met: 7 of 7 sets inside llama.cpp's own spread, pooled Δ NLL +0.0007 ± 0.0028.
+- Verify window: 5.7 / 6.85 / 7.7 / 9.4 ms for 1 / 2 / 3 / 4 columns; draft step ≈ 0.5 ms; draft 1 accepted 81 %.
+
+## Targets
+
+| Milestone | Decode (tok/s) | Status |
+| --- | --- | --- |
+| M1 parity ≥ 140, M2 ≥ 200 | | reached on every prompt in the clean protocol run B7 (M2 even at 128K depth) |
+| M3 ≥ 250 | | reached through the endpoint with the MTP update (M1: 269.0 / 270.1 / 260.8); before it only in-process (B7: 240–246) |
+| **M4 ≥ 300** | **3.33 ms per token; M1's slowest prompt (reason, 260.8) 3.83 → 0.50 ms to remove (−13.1 %)** | open; qwen-toolcall alone is at 303.9 |
+
+Pass condition: the **median** over seeds 1–5 (512 tokens, temp 1.0, 131072 configured context) reaches the
+target **on each** of copy, long and reason. 300 is a goal, not a promise.
+
+**Stop rule (guide p.11):** when optimisation no longer moves the endpoint number, stop and measure the next
+bottleneck. 270–290 tok/s with unchanged quality is better than 300 through hidden quality loss, copy-only
+benchmarks or memory spill.
+
+## Rules
+
+- No GPU workload while a model is loaded or the user is working at the machine: check VRAM, `llm down`,
+  afterwards `llm up`. After an unexplained GPU reset no rerun from the desktop.
+- Tags on every box: `host` = no GPU needed · `card` = needs the free GPU · `console` = from a text console
+  only (it has reset the desktop) · `sudo` = the user runs it.
+- A kernel is not faster until it matches the CPU reference; a change of number format passes
+  `cargo run -p engine --release --example q91b` (the 9.1b gate). Exact changes stay bit-identical in
+  `window_vs_steps`, `mv_cols`, `spec_equals_plain`.
+- Speculation never changes the target distribution: acceptance is "sample the target with the request's RNG
+  and compare"; margins and controllers only choose how much to draft and verify.
+- Model files are fixed (guide p.1): the two downloaded GGUF shards, no other quant, no external drafter, no
+  download. Derived lossless layouts and small local indexes are allowed inside the memory budget.
+  One exception by the user's decision (2026-12-07, M1): the MTP block of shard 1 is Qwen's update of that
+  day (shard 1 SHA-256 `9ac1d6d2…bd1832`; the original `513d029c…` is kept in
+  `~/Downloads/Qwen4-35B-A3B-mtp-20261204/`, loadable through `AMD_ENGINE_MODEL`).
+- Every risky change gets a switch and keeps the plain path. No grid-wide spin barrier between workgroups
+  (guide p.7).
+- Benchmarks: `bench/PROTOCOL.md`; compare only against the frozen baseline, same prompts and seeds. Since
+  M1 that is `bench/results/B7-20261207-181856/` (new MTP block); B7's own run is on the old block.
+- Never modify `~/llama.cpp`, `~/strata-Qwen/repo`'s working tree or the `qwen4-35b` route. hipEngine: ideas
+  only. Everything under `/home`. Context 65536 or 131072.
+
+---
+
+## L — Loose ends (before any speed work)
+
+- [x] L1 `card` **GPU gates for a316a66** — no GPU run of that commit is on record. Shared expert unpack:
+  `--test matvec mv_cols`, `--test moe moe_cols` + `moe_vs_reference`, `--test window window_vs_steps`;
+  prefill scratch aliasing (`ys` = `x16p` | `x16p_lo`): `--test prefill prefill_vs_steps`, `prefill_pad`,
+  `prefill_layers`, `prefill_mtp`; cache changes (park budget, `unpark_prefix`, cancel in the prompt,
+  `cache_prompt: false`): `--test spec slots`, `two_turns`; then e2e `greedy_vs_reference`. Each on F16 and
+  with `KV_Q8=1`, one process at a time with a VRAM wait. (old 8.4 "keep state when cancelled inside the
+  prompt": the code is there, this run closes it.)
+  **Done 2026-12-07 (01:55–02:21, from the desktop at level `auto`, 0 kernel GPU events; logs in
+  `bench/results/L1-20261207/`).** The first run failed: `mv_cols` on `ffn_down_exps` — a shared expert's
+  second and later columns were ≈ 1 ulp off the 1-column kernel on 75 % of the rows (max |d| 2.2e-7), i.e.
+  the window was not bit-identical to plain steps since a316a66. Cause: the compiler contracted the products
+  differently behind the `c < hits` branches. Fix: `precise` on the three sums of `mvr_q4_k.comp` (routed
+  down 7.49 against 7.51 µs per layer; the 1-column output changes in the last bit too). `mvr_iq4_xs` was
+  and is bit-identical. `mv_cols` now names the slots that differ instead of dumping both buffers.
+  After the fix, F16 and `KV_Q8=1` alike: `mv_cols`, `moe_cols` bit-identical; `moe_vs_reference` 614 cases,
+  out 5.5e-7; `window_vs_steps` 0 of 2,400 positions differ (window 5.65 / 6.98 / 8.23 / 10.04 ms for
+  1 … 4 columns); `prefill_vs_steps` F16 KL mean 4.1e-4, top-1 127/128 (Q8_0 reported only: 6.1e-3,
+  123/128); `prefill_pad` 0 of 330 differ; `prefill_layers` (scratch 518.5 MiB), `prefill_mtp` 138/144 pass;
+  `slots` and `two_turns` 0 logits differing, drafts equal; `greedy_vs_reference` F16 768/768, worst KL 1.0e-3.
+  `greedy_vs_reference` with `KV_Q8=1` is not a gate: it compares the Q8_0 cache with the F16 oracle and
+  reported reason 242 + 13 near-ties + **1 "wrong"** (oracle margin 1.20), copy 256, code 255 + 1; the control
+  build of f6f9fe1 on Q8_0 has the same error level (reason 245 + 11 near-ties with margins up to 0.44,
+  logits rel-L2 median 7.3e-2 against 7.0e-2 now, worst KL 1.2e-1 against 1.1e-1) on a different greedy
+  path. The Q8_0 quality gate is `q91b`; its `eq8` dumps predate a316a66 and this fix → rerun them in B7.
+- [x] L2 `host` → `card` Cancel in the middle of a prompt: the only test cancels right after a restored
+  checkpoint (`tests/spec.rs:714`). Add: cancel between two chunks of a fresh prompt, retry resumes at the
+  last finished chunk, first-token logits bit-identical to a fresh run. (Report §1)
+  **Done 2026-12-07:** part 2 of `--test spec slots` cancels a fresh 2,475-token prompt by timer after its
+  first and after its second chunk (20 % / 60 % of the prompt time), depth 0 and 1, F16 and `KV_Q8=1`: the
+  retry reuses 1,024 / 2,048 tokens without a restore (first token after 0.65 / 0.24 s, fresh 1.03 s), first
+  logits 0 differing, tokens and drafts equal in all 8 cases. Logs: `bench/results/L2-20261207/`.
+- [x] L3 `console` `SPEC_MODES=penalties tools/console-repro.sh` (repeat 1.1, frequency 0.2, presence 1.5:
+  sampled spec = plain, with forced rejections). Also record draft acceptance under presence 1.5 — the
+  non-thinking default; the drafts are greedy and know no penalty. (old 8.2)
+  **Done 2026-12-07 02:49, from the desktop on the user's decision (`--desktop`, 1 run, level `auto`): passed,
+  0 kernel GPU events** (`bench/results/console-repro-20261207-024906/`). Sampled spec = plain at depth
+  1 / 2 / 3, each also with forced rejections, on reason and copy (192 tokens). Draft 1 accepted under
+  the penalties **67 % / 68 %** (77/115, 78/114; 81 % without them), draft 2 26/63 and 28/65, draft 3
+  8/24 and 8/25; tokens per round 1.67 / 1.88 / 1.92 (reason) and 1.68 / 1.96 / 2.00 (copy); depth 1 is
+  the fastest here (213 tok/s against 189–195 at depth 2, in-process, short run). With L4 this closes
+  old 8.2. The penalty costs about 13 points of acceptance → input for S2 / S3 (margins under penalties).
+  This is desktop run 5 of this test: 3 resets, 2 passes (L10 unchanged).
+- [x] L4 `host` `continuation_equals_llama_server`: start the CPU reference server on :8799
+  (`TODO-history.md`, end of Phase 2) and run the 16 requests. Then old 8.2 is closed. (old 8.2)
+  **Done 2026-12-07:** 14 of 16 equal at first; the 2 others were an assistant message without a `content`
+  key (reasoning only), which llama-server refuses ("Assistant message must contain either 'content' or
+  'tool_calls'!") and we continued. `prepare` now refuses it too, and a non-assistant message without
+  `content`; `"content": ""` or `null` with reasoning gives the same prompt on both. The test has 20
+  requests now (13 prompts, 7 refusals), 0 different; `-p server` 15 / 15. Old 8.2 still waits for L3.
+- [x] L5 `host` Tool calls streamed incrementally: today a call is held back until `</tool_call>`, so a long
+  `write_file` shows nothing until it ends (`server/src/text.rs`). Name and `index` first, argument deltas
+  as they arrive; a call cut by the length limit must still end as content. (old 8.3)
+  **Done 2026-12-07 (no GPU):** `server/src/text/call.rs` reads a call as it arrives when the request
+  streams (`TextStream::incremental`); other requests keep the whole-call path (`text/tools.rs`). First
+  fragment: `index`, `id`, name, `"{"`; then the text of the arguments — a value the schema types as a
+  string is streamed escaped (held back: one newline and what may still become `</parameter>`), any other
+  value goes out when it has ended. The pieces add up to the whole-call result for every split size
+  (6 bodies). **Deviation from the box:** a call cut by the length limit ends as content only while its
+  name is not out; after that the fragments cannot be taken back, so it stays an unfinished call (its
+  arguments are no complete JSON, `finish_reason` "length"), and text between the elements that is not
+  in the format is skipped instead of turning the call into content. `-p server`: 11 unit + 15 HTTP tests.
+  Not yet seen by Qwen Code itself (its parser collects fragments by `index`; read, not run) → G2.
+- [x] L6 `card` Run what 8.5 never exercised: `--idle-unload` (card free afterwards, next request reloads),
+  a real refused load → 503 (card busy), and a desktop that grows after the load (the 1 GiB reserve is
+  checked at load only). (old 8.5)
+  **Done 2026-12-07 02:53 (two servers on :8095 / :8096 beside the desktop, router down, 0 kernel GPU
+  events; `bench/results/L6-20261207/`).** `--idle-unload 15`: 21 s after a request `model_loaded` 0 and
+  VRAM back at 1,462 MiB (23,306 loaded); the next request reloads in 1.58 s (first load 2.15 s). Refused
+  load: a second server asked while the first held the card answers **503** "cannot load: heap Device: need
+  20.097 GiB, only 1.062 GiB free in the budget", allocates nothing, and the same process loads (1.97 s)
+  once the card is free. Growth after the load: `vram_probe 16 40 128` took 2 GiB next to the loaded engine;
+  1.125 GiB fitted, the rest of **its** buffers went to GTT (+0.9 GiB), the engine kept its VRAM and its
+  speed (281 tok/s before, 272 / 282 with the hog, 278 after; no hang). So a newcomer pays, not the
+  engine — for a compute client; a compositor that grows was not provoked. Found on the way → L12.
+- [x] L7 `sudo` systemd user unit for the server with `LimitMEMLOCK=infinity` (+ `DefaultLimitMEMLOCK` in
+  `/etc/systemd/user.conf.d/`), then `mlock` the n-gram table so memory pressure cannot evict it (cold rows
+  cost 0.4–1.0 ms per token). While there: cold-cache load time (`drop_caches`). (old 0.8, 8.7)
+  **2026-12-07, half done:** the user installed `/etc/systemd/system/user@.service.d/memlock.conf`
+  (`LimitMEMLOCK=infinity`) and `/etc/systemd/user.conf.d/memlock.conf` (`DefaultLimitMEMLOCK=infinity`);
+  they apply after the next reboot / full logout (`ulimit -Hl` is still 8192). No new unit is needed: the
+  server is a child of `llama-swap.service` and inherits the default. Code: `gguf::Model::lock` / `unlock`
+  (`mlock` of the table's shard), taken by the engine worker on its own thread when the model is loaded and
+  given back on unload (`--idle-unload`, `llm down`); without the limit it logs "n-gram table not locked"
+  and goes on. Built, host tests pass, **not run yet. Open after the reboot:** `ulimit -Hl` = unlimited →
+  one request → the "locked in RAM" line and `VmLck` ≈ 11 GB in `/proc/<pid>/status`, back to 0 after the
+  unload; then the cold-cache load time (`! sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'`).
+  **Done 2026-12-07 11:56–11:59 (after the reboot, from the desktop on the user's decision, 0 kernel GPU
+  events; `bench/results/L7-20261207/`).** The login shell on tty1 still shows `ulimit -Hl` 8192 (PAM, not
+  systemd); the user manager, `llama-swap` and its children have `LimitMEMLOCK` unlimited. Route `amd-engine`
+  through `llm up`: "n-gram table locked in RAM after 0.2 s", `VmLck` 11,250,256 kB. **Cold-cache load: 37.89 s**
+  (first request after the reboot, page cache 2 GiB of 61, so no `drop_caches` was needed; warm 1.45–1.56 s).
+  `--idle-unload 15` on :8095 (`systemd-run --user`, inherits the limit): `VmLck` 0 kB and VRAM back at
+  1.86 GB after the idle unload, the next request reloads (1.45 s) and locks again (11,250,256 kB).
+  Seen on the way: llama-swap's preload logged `failed to preload model amd-engine: status 404` at `llm up`.
+  The preload sends `GET /` after `/health` (captured with a dummy upstream); the server now answers `/` like
+  `/health` (`api.rs`, checked in `tests/http.rs`; a test router with the real binary preloads without the
+  error). As designed, the preload only starts the process; the first chat request loads the model.
+- [x] L8 `host` Benchmark hygiene: reset the shortlist ring per request or report warm reuse as its own
+  condition (it survives `Decoder::reset()`); `--profile 0` when `--spec` is set; time to first token and
+  total request time in the default bench TSV and in the server's `timings`. (old A9)
+  **Done 2026-12-07:** `Decoder::shortlist_clear_ring` (free slots repeat
+  slot 0 and are gathered again before the next draft); `bench` empties the ring before every request and
+  session, `--warm-ring` keeps it, the TSV header says which; `--profile` defaults to 0 with `--spec`; the
+  default TSV ends in `ttft_s`, `total_s`; the server's `timings` have `ttft_ms` and `total_ms` (prompt +
+  generation, without queue and load). `-p server` tests pass. On the card (`bench/results/L8-20261207/`,
+  131072 Q8_0, depth 2 without margins, level `auto`, 3 seeds × 256 tokens, desktop in use): cold and warm
+  ring give the same `tok_hash`, rounds and accepted drafts for every seed (copy 140 / 143 / 139 of 231 /
+  225 / 232, reason 154 / 138 / 136) and the same speed (copy 242.2 against 242.0 median, reason 239.0
+  against 238.9) — on these prompts the ring's history does not matter; `ttft_s` copy 0.594, reason 0.225.
+- [x] L9 `host` `tests/memory.rs`: size the Q8_0 serving layout from `AttnCache::bytes(ctx, true)` and the real
+  prefill scratch instead of hand-computed F16 figures; fix its header. (old A8 remainder)
+  **Done 2026-12-07:** the plan takes `AttnCache::bytes(ctx, q8)` and the new
+  `Decoder::prefill_plan_bytes(ctx)` (the scratch layout without the allocation; 518.5 MiB = what
+  `prefill_layers` reported from the card in L1). `--test memory plan_sizes` prints it without the GPU:
+  serving 2.162 GiB per sequence (caches 1,584.0 MiB, scratch 518.5), parity 2.034 GiB (1,452.0 MiB).
+  `full_footprint` rerun on the card with L6: serving 0.847 GiB free in the budget, parity 0.972 GiB,
+  margin met, GTT +0 MiB.
+- [x] L10 `console` (**parked by the user, 2026-12-07: not pursued now, kept in mind → section X**) GPU resets of `spec_equals_plain` next to the desktop (3 of 4 desktop runs, 0 of 2 console
+  runs): `tools/console-repro.sh --gfx`, then the narrowing steps 2–5 in `TODO-history.md` (end of Phase 7).
+  `sudo systemctl enable --now ~/AMD-Engine/tools/devcoredump-saver.service` first. User's decision whether
+  to pursue; until then that test stays console-only. Related: Resizable BAR in the UEFI would lift the
+  1 GiB host-visible heap.
+- [ ] L11 `host` `logprobs`, `/v1/completions`, `/props` — only if the Qwen Code session (G2) asks for them.
+- [x] L12 `host` → `card` The allocation guard of `Gpu::buffer` (`DEVICE_KEEP`) does not stop an overcommit:
+  radv's budget rises with the process's own use and its "free" never fell below 0.82 GiB while the probe of
+  L6 put 0.9 GiB into GTT (`bench/results/L6-20261207/hog.log`: VRAM stuck at 23.886 GiB, budget 1.06 →
+  2.99 GiB). The check at load is right (1.062 GiB free reported, ≈ 1.1 real), so serving is covered; a
+  process that keeps allocating is not. Take the bound from `mem_info_vram_total − mem_info_vram_used`
+  (minus the visible window) next to the budget, and let `vram_probe` show the refusal.
+  **Done 2026-12-07 12:03 (from the desktop on the user's decision, 0 kernel GPU events;
+  `bench/results/L12-20261207/`).** `Gpu` finds its sysfs node through `VK_EXT_pci_bus_info`;
+  `Gpu::vram_invisible_free()` = (vram_total − vis_total) − (vram_used − vis_used), and `budget(Device)` is
+  capped at our usage + that. At load both agree (21.92 GiB free each, desktop at 1.75 GiB, 0.69 visible).
+  L6's scenario again: engine loaded (1.58 s, cap passed; VRAM 23,650 MiB), `vram_probe 16 30 128` beside
+  it: 3 × 128 MiB fit, the 4th is **refused** ("need 0.375 GiB, only 0.338 GiB free"); GTT stayed at
+  0.144 GiB (L6: +0.9 GiB). Requests before / with / after the probe all served (193–204 tok/s, short
+  stops at level `auto`, not a speed measurement). The visible window's use rose 700 → 845 MiB during the
+  probe (desktop or kernel placement, not told apart). `--test device` (gpu) with the cap not rerun.
+
+- [x] L13 `card` Cold load: read the weights with file reads on 4 streams straight into the staging buffers
+  instead of copying from the mapping (`gguf::Model::read_at`, `Staging::upload_with`; `LOAD_MMAP=1` = the
+  old path). From `research/06-below-the-engine-audit.md`.
+  **Done 2026-12-08 21:20–21:40 (`bench/results/A1-20261208/`, desktop, level `high`, `kernel.log` empty).**
+  Both shards dropped from the page cache before each cold load. Upload of 19.097 GiB, cold: 6.76 / 6.79 s
+  (3.03 GB/s) → **4.33 / 4.33 s (4.74 GB/s)**; warm 1.72 / 1.66 s → 1.45 / 1.43 s (11.9–12.3 → 14.1–14.4 GB/s).
+  Server "model loaded in", cold: 6.78 / 6.80 s → **4.35 / 4.35 s**; warm 1.65 → 1.47 s. Hash gate of all
+  911 tensors on the card passes on both paths; `greedy_vs_reference` passes. Host only (`gguf` example
+  `cold_read`): drive 6.3–6.7 GB/s direct, mapping 3.55 GB/s, 4 streams 5.86 GB/s. L7's 37.89 s after a
+  reboot is not reproduced by a cold page cache alone (6.8 s with the old path): the rest of it was not
+  the disk read. `tools/bench-b7.sh`, `bench-prefill.sh` and `console-prefill.sh` now hold an idle / sleep
+  inhibitor (the desktop's idle daemon suspends after 30 idle minutes).
+
+## B — Baseline and instrumentation (guide pp. 2–3, P0)
+
+Nothing below this section counts as a gain unless it is measured against B7.
+
+- [x] B1 `host` Results as JSONL with an environment block written by the runner, not by hand: git commit +
+  dirty flag (exists), size + SHA-256 of both GGUF shards (cached by size and mtime), chat-template hash,
+  kernel / Mesa / `linux-firmware` versions, power level (exists), CPU governor and EPP, context, KV format,
+  sampling, seed list, speculation mode, VRAM and GTT before / after. For `examples/bench.rs` and for an
+  endpoint runner inside the repo (today `~/Tiel/bench_request.py`; its rows carry no metadata).
+  **Done 2026-12-07 (no GPU):** new crate `crates/benchrun`. `Jsonl::create` writes the block as line 1
+  (`"type": "env"`), rows follow as they are measured (flushed per line), `end()` closes with VRAM / GTT,
+  wall time and the summary. Block: argv, commit + dirty flag + dirty files, both shards' size + SHA-256
+  (cache `~/.cache/amd-engine/sha256.json` by path, size, mtime; 513d029c… / 419b9385…, as in the route's
+  notes), chat-template SHA-256 (50383841…), kernel, `pacman -Q` of linux / mesa / vulkan-radeon /
+  linux-firmware(-amdgpu), VBIOS, PCI address, CPU driver / governor / EPP (one value or the distinct
+  ones), VRAM / visible / GTT and power level (card found by vendor + VRAM size, not `card1`), and `run`.
+  `examples/bench.rs` writes the JSONL beside its TSV (all three modes; `run` = ctx, KV, depth, margins,
+  shortlist, ring, prefill mode, sampling, seeds, VRAM / GTT before and after the load, dispatches).
+  `bench-endpoint` replaces `~/Tiel/bench_request.py` + its loop (same body, warm-up, copy / long /
+  reason × seeds 1–5) for any route; it puts the server's `/v1/models` entry into `run.server` (through
+  `/upstream/<model>/` on llama-swap), and the engine server now reports `meta.engine` there: KV format,
+  depth, margins, shortlist, idle unload, binary path + mtime. `bench-env` prints the block alone (14 s
+  for the first hash from the page cache, instant after). Checked against a mock endpoint (request
+  body identical to the script's; 8 lines: env, 6 rows, end); **not yet run on the card** — the
+  first real use is B7.
+- [x] B2 `host` Statistics: median, p10 / p90 of tok/s and of the per-round latency next to min / max; rates
+  count committed tokens only (check the server's `predicted_per_second` against that definition).
+  **Done 2026-12-07 (no GPU):** `spec::Stats::round_s` = wall time of every round (draft + window) or plain
+  step of the generation. The server's `timings` gain `rounds` and `round_ms` {min, p10, median, p90, max};
+  `benchrun::spread` gives n / min / p10 / median / p90 / max (linear between ranks as numpy, unit-tested;
+  the server uses the same definition). `examples/bench.rs`: per row the request's round spread; per
+  prompt tok/s over the seeds and the round latency pooled over all rounds (console, TSV comment, JSONL
+  `end`). `bench-endpoint`: tok/s spread and the median over requests of each one's round p10 / median /
+  p90 (checked on a mock). **Rate definition checked:** the server's `predicted_per_second` =
+  `tokens.len() / gen_s` — committed tokens only (rejected drafts never enter the sequence; the
+  end-of-generation token counts), clock from the first round on; `--spec` in `bench.rs` is the same.
+  llama-server counts the same tokens but starts its clock after the first (≈ 0.2 % in its favour at
+  512 tokens); `bench.rs` without `--spec` follows llama.cpp (first token's step excluded).
+  The median of an even count is now the mean of the two middle values (5 seeds: unchanged).
+- [x] B3 `host` Workloads besides copy / long / reason: (a) real Qwen Code requests — one tool-call turn, one
+  patch-generation turn — saved as replayable request JSON under `bench/workloads/` (capture them in G2 or
+  from the server log); (b) prompts at populated depth 1K, 16K, 64K (`long80k`) and near 128K with room to
+  generate. Reserved capacity is not context length.
+  **Done 2026-12-07 (no GPU; `bench/workloads/README.md`).** (a) Captured before G2, without the model:
+  `tools/capture-qwen-workloads.sh` runs Qwen Code 0.29.5 headless (`--approval-mode yolo`, the user's
+  `~/.qwen` setup) against `tools/workload-capture.py`, a mock endpoint that records every request and
+  answers the main turns from a script (run the tests, read the file, edit, rerun, summary) on a small
+  Python project with one planted bug; Qwen Code ran the tools for real. Kept: `qwen-toolcall` (turn 1,
+  10,542 prompt tokens), `qwen-patch` (turn 3, file and test output in the history, 12,557) and
+  `qwen-memory` (8,413): **Qwen Code starts a managed-memory subagent after every answer, a sixth request
+  with thinking on and its own system prompt** — for G2, a side query that leaves the live sequence on
+  every turn. (Its provider entry's `baseUrl` beats `--openai-base-url`; a project `.qwen/settings.json`
+  redirects it.) Recapture is identical apart from a workdir hash (±1 token). (b) `long128k`
+  (`tools/build-long128k.py`: llama.cpp memory / KV cache / context source at 7466702 via `git show`, cut to
+  127,998 rendered tokens, 3,074 of room at 131072); 1K / 16K / 64K are `copy` 1,307, `long` 19,505
+  (instead of a new 16K file: the llama.cpp baseline has it) and `long80k` 65,291. `bench-endpoint
+  --prompts` finds names in `bench/workloads/` (`.json` = replay with the protocol's sampling over it,
+  `stream` dropped; `.txt` = one user message) before `~/Tiel/prompts/`, and records path, size and SHA-256
+  of each in `run.workloads` (checked against the mock). `--test http bench_workloads`: the server takes
+  all four at 131072 with the full 512 tokens of room. Not yet run on the card → B7.
+- [x] B4 `host` Per-round host timeline in `spec::Stats`: PLE gather, step-buffer write, submit, wait, readback
+  and compare, commit bookkeeping, stream enqueue (server). Today only draft / trunk / PLE wall time.
+  **Done 2026-12-07 (code host-only; one card check from the desktop on the user's decision, level `auto`,
+  0 kernel GPU events; `bench/results/B4-20261207/`).** `gpu::HostClock` (submit = fence + `vkQueueSubmit`,
+  wait = fence spin, timestamp readback, runs; cumulative in `Gpu::run`), `decode::HostTimes` (step-buffer
+  writes, shortlist syncs, sampler readback), and `spec::Timeline` in `Stats::host`: a `Probe` around every
+  draft / trunk call books its wall time completely, the loop times PLE, params, compare, commit, stream
+  (`on_tokens`, the server's enqueue), checkpoints; `other` = the rest (0.2–0.3 µs per round). Reported as
+  µs per round in `bench.rs` (JSONL `host_us`, console, TSV comment), the server's `timings.host_us` and
+  `bench-endpoint`'s summary. `bench.rs --no-span` runs without GPU timestamps, as the server does.
+  **Numbers** (131072 Q8_0, depth 2 without margins, 3 seeds × 256, copy / reason, `--no-span`,
+  `--no-prefill` because the desktop had grown to 2.1 GiB and the L12 guard refused the 812 MiB prefill
+  scratch): round 9,295 / 9,194 µs = trunk wait 8,368 / 8,286 + draft wait 802 / 798 + **host 125 / 110
+  (1.3 %)**: readback **60.6**, PLE 40.0 / 25.3, submit 21.2 (2 × ≈ 10.5), write 1.4, sync 0.6–0.8, params,
+  compare, commit 0.1–0.2 each. GPU spans cost ≈ 50 µs per round of wait (span run: draft wait +25, trunk
+  wait +27), their readback 0.3 µs. The host's wait exceeds the GPU's own span by ≈ 55 µs per round
+  (≈ 27 µs per submission: launch and fence notice). Exactness: `tok_hash`, rounds and accepted drafts equal
+  to a control build of 0f57174 with the same flags on all 6 requests; tok/s within noise (median copy
+  230.1 control, 231.1 / 232.1 new; reason 250.6, 254.4 / 255.0). The readback finding → B10; PLE → Q5 now
+  has a number (0.3–0.4 % of a round). The server's stream share is not measured yet (B7 / G2).
+- [x] B5 `host` → `card` Expert-overlap telemetry, sampled: per layer the number of distinct experts over the
+  window's columns (read the `ids` buffer back every Nth round). Never measured; it says what the shared
+  unpack of a316a66 is worth and whether overlap can predict round cost (S3).
+  **Done 2026-12-07 (card run from the desktop on the user's decision, 0 kernel GPU events;
+  `bench/results/B5-20261207/`).** `Decoder::set_expert_log(n)`: every nth window with a sampler runs a
+  second recording of the window that also copies each layer's `ids` (cols × 8 u32, after the MoE's
+  barrier, before the next router) into a 5 KiB GTT buffer; all other windows run the unchanged commands.
+  The read asserts 8 distinct ids < 256 per column. `spec::Stats::experts` = per sampled round cols, taken,
+  distinct per layer, window and round wall time; `bench.rs --expert-every N` reports per prompt and width
+  (console, TSV comment, JSONL row + summary; `Decoder::expert_bytes` = 1.704 MB per expert in every
+  layer). Server not wired (no need yet). **Exact:** `tok_hash` equal to the control on all requests
+  (depth 2 + margins at every 1 and every 16, depth 3 at every 1). **Cost:** every 1 ≈ +250 µs per round at
+  depth 2 (40 copies into host memory; not visible at depth 3), every 16 inside the spread of two control
+  runs. Runs: 131072 Q8_0, `--no-span --no-prefill`, copy / reason × 3 seeds × 256, level `auto`.
+  **Numbers** (all rounds of every 1; copy and reason agree within 0.1):
+
+  | cols | distinct / layer | uniform random would be | slot reads saved | expert MB per round shared / unshared | window µs per distinct |
+  | --- | --- | --- | --- | --- | --- |
+  | 2 | 12.7 | 15.75 | 20.6 % | 864 / 1,090 | 2.3–2.8 (r 0.25–0.38) |
+  | 3 | 17.0 | 23.3 | 29.3 % | 1,157 / 1,636 | 2.1–2.5 (r 0.36–0.37) |
+  | 4 (depth 3) | 20.6 | 30.8 | 35.6 % | 1,404 / 2,181 | 2.9 (r 0.34–0.76) |
+
+  Adjacent tokens share far more experts than chance. Overlap is lowest in layers 0, 39, 14 (2 cols: 15.3 /
+  14.6–14.9 / 14.1–14.5) and highest in 19, 24, 20 (10.9–11.5). **What a316a66 is worth:** 227 / 480 /
+  777 MB fewer expert bytes per 2 / 3 / 4-column round, ≤ 0.25 / 0.52 / 0.85 ms at 918 GB/s. That is a
+  bound: before the change the second read of an expert could come from cache. An A/B against the old
+  kernel was not run. **Round cost:** the slope of 2.1–2.9 µs per distinct expert is near the 1.86 µs that
+  1.70 MB costs at 918 GB/s. Within one width the p10 → p90 range of the per-round sum (≈ 90–150 experts)
+  is worth 0.19–0.44 ms (2–4 % of the window), against +1.3 / +1.7 ms per added column. The ids exist only
+  after the router has run inside the window, so S3 cannot use overlap per round: a constant per width
+  (the table) is enough, and S3 needs no expert-union term.
+- [x] B6 `host` Per-round speculation log (opt-in, JSONL): draft source, depth drafted, columns verified,
+  accepted prefix, margins, draft / verify ms. Plus a shortlist-miss counter (target token outside the
+  40,960 + ring list = a certain rejection). `SPEC_MARGINS=1` to stderr is all there is today.
+  **Done 2026-12-07 (code host-only; one card check from the desktop on the user's decision, 0 kernel GPU
+  events; `bench/results/B6-20261207/`).** `spec::Config::round_log` → `Stats::log`: one `RoundLog` per
+  round and plain step (position, `DraftSource` none / mtp, drafts made / verified / accepted, margin of
+  each draft, certain miss, draft / verify / round ms). `Stats::short_miss` is always counted: a rejected
+  draft whose target token `Decoder::in_shortlist` does not hold, checked before the ring takes the
+  round's tokens, so against the list the drafts came from. `spec::check_log` checks the log against
+  the counters and tokens (entries, taken tokens, verified, accepted, misses, positions back to back).
+  `spec_equals_plain` asserts it on every run, `bench.rs --round-log` on every request.
+  Outputs: `bench.rs --round-log` → `<out>.rounds.jsonl`, `short_miss` in the JSONL rows and on the
+  console. The server's `--round-log FILE` appends the same lines (plus time, prompt length, seed) and
+  reports `timings.draft_n_short_miss`; `bench-endpoint` carries it into its rows. The `SPEC_MARGINS`
+  stderr line is removed (the log has its fields). **Card** (131072 Q8_0, depth 2 + margins 0.5 / 1,
+  copy / reason × 3 seeds × 256, `--no-span --no-prefill`): `check_log` passed on all 6 requests
+  (734 lines = 734 rounds), `tok_hash` equal to the control, tok/s unchanged (median copy 244.0 log /
+  243.4 control, reason 265.4 / 264.4). **Certain misses: 7 of 279 rounds with a rejection (2.5 %)** at
+  the 40,960 shortlist + 8,192 ring: the shortlist costs little acceptance, and H2 now has its counter.
+  The margin gate cut 51 % (copy) / 39 % (reason) of the rounds to one draft. Median verify 6.9 / 8.1 ms at
+  2 / 3 columns, draft 0.79 ms.
+- [x] B7 `card` **Frozen baseline on the current build.** Endpoint protocol, level `high`, empty VRAM, 5 seeds,
+  512 tokens, all workloads of B3; cold prefill (`cache_prompt: false`), warm-prefix hit and decode reported
+  apart; speculation off, depth 1, 2, 3 and the margin gate; VRAM with the desktop. Also the two-turn bench
+  with an answer that ends by itself. This run closes old 5.8 (plain decode, % of the 918 GB/s roof),
+  old 6.6 (long at depth 2, 80K depth) and old 6.8 (clean M1 / M2 checkpoint).
+  **Done 2026-12-07 (card run from the desktop on the user's decision, level `high`, 0 kernel amdgpu
+  messages; `bench/results/B7-20261207-150000/`, `tools/bench-b7.sh`, 1,367 s).** Build f9ff6ea + the
+  `bench-endpoint --two-turn` mode below. One fresh server per configuration, 131072 ctx, Q8_0 K/V, 5 seeds
+  × 512 tokens, temp 1.0, every cold request checked for `cache_n` 0 and the workload's rendered count.
+  VRAM: desktop 1.88–2.12 GiB before the load, 23.55–23.72 GiB with the engine; GTT +60 MiB (no spill),
+  1.6 GiB after the two-turn run (parked sequences on the host shelf). **This is the frozen baseline.**
+  Decode tok/s, median (min–max) of 5 seeds; acceptance of drafts:
+
+  | config | copy | long | reason | long80k | rounds ms (copy / long / reason) |
+  | --- | --- | --- | --- | --- | --- |
+  | off (plain) | 174.9 (174.9–175.0) | 163.6 (163.5–163.7) | 176.2 (176.0–176.4) | 153.7 (150.3–154.4) | 5.76 / 6.16 / 5.73 |
+  | depth 1 | 241.1 (231.0–243.2) 82 % | 232.0 (221.8–236.9) 88 % | 231.9 (228.3–244.4) 80 % | | 7.69 / 8.20 / 7.64 |
+  | depth 2 | 240.8 (229.0–246.4) 62 % | 240.0 (211.4–253.7) 68 % | 235.4 (212.2–246.6) 60 % | | 9.34 / 10.02 / 9.42 |
+  | **depth 2 + margins 0.5 / 1 (serving)** | **246.1** (235.2–256.2) 75 % | **240.3** (228.7–253.1) 78 % | **242.1** (225.1–251.7) 69 % | **230.5** (225.0–238.4) 79 % | 9.02 / 9.82 / 9.12 |
+  | depth 3 | 206.5 (190.2–208.5) 45 % | 205.6 (185.4–214.0) 50 % | 202.3 (184.2–218.0) 43 % | | 11.64 / 12.40 / 11.48 |
+
+  Serving config, further workloads: `long128k` **202.2** (192.8–207.3, 73 %); `qwen-toolcall` 242.9
+  (238.8–257.9, 81 %, a tool call after median 161 tokens), `qwen-patch` 239.4 (231.2–242.9, 78 %, tool
+  call after median 242), `qwen-memory` 217.1 (210.4–227.0, 66 %, stops after median 177). Cold prefill
+  (TTFT): reason 1,889 tok/s (224 ms), copy 2,274 (582 ms), long 2,401 (8.14 s), qwen 2,425–2,447 (3.5–5.2 s),
+  long80k 2,308 (28.3 s), long128k 2,172 (58.9 s). `first_decode_ms` (end of prompt → first token) 7.7–9.6.
+  Certain shortlist misses: 18 over the 40 serving requests. Host per round (serving): readback 54.8 µs
+  (→ B10), PLE 23.5, submits 19, stream 2.6; the rest < 2.
+  **Two-turn** (`--two-turn --n1 8192`, same server): `qwen-toolcall` turn 1 ends by itself with a tool call
+  on every seed (median 161 tokens, 243.2 tok/s, TTFT 4.35 s cold); turn 2 = answer + the real `unittest`
+  output: **10,702 tokens from the warm prefix (the whole turn-1 prompt and answer), ≈ 880 new, TTFT 430 ms**,
+  224.1 tok/s (218.2–226.9, 71 %), again a tool call (median 223 tokens). `reason` turn 1 used all 8,192
+  tokens on every seed (230.0 tok/s over 8K tokens, 69 %): its turn 2 reused 8,598 tokens (28 new, TTFT
+  93 ms), 220.6 tok/s. Turn 2 decodes ≈ 8 % slower than a cold request at the same depth: lower acceptance
+  (0.71 / 0.67) and generation checkpoints (`ckpt` 25.6 µs per round) — not investigated.
+  **Closes old 5.8:** plain decode 174.9 / 163.6 / 176.2 tok/s = **54 / 50 / 54 % of the 325 tok/s roof**
+  (3.08 ms at 918 GB/s, old 5.x) — the plain step is 5.73 ms against 3.08. **Old 6.6:** at today's costs
+  the margin gate is best on every prompt (+5.0 / +8.3 / +10.2 tok/s over depth 1 on copy / long / reason), depth 2 without margins ties
+  depth 1, depth 3 loses 35–40 tok/s; long at depth 2 240.3, 80K depth 230.5 (llama.cpp 131). **Old 6.8:**
+  M1 and M2 reached on every prompt in a protocol-clean run, M2 even at 128K depth (202.2). M3 (250) is
+  not reached through the endpoint (240–246); numbers match the pre-a316a66 runs (245.7 / 243.2 / 242.1)
+  within the spread.
+  Built for it (no GPU): `bench-endpoint` is now a module directory (`acc.rs` = one group's rows and
+  summary, `two_turn.rs`); `--two-turn [--n1] [--tool-result FILE] [--followup TEXT]`, a cold-clearing
+  request before every turn 1, turn 1 checked like a cold request; `bench/workloads/qwen-toolcall.result.txt`;
+  checked on a mock endpoint (request sequence and cache flags) and against `amd-engine render` (turn 2's
+  rendering keeps all 10,542 tokens of turn 1 as its prefix). Found on the way: `tools/lint-lines.sh` fails
+  at HEAD — `crates/engine/src/spec.rs` has 481 lines (grown by B4–B6, not in the baseline) → split it
+  before the next change there.
+- [x] B8 `card` Profile of one verify round on that build, at 1K, 20K and 64K depth: time share of draft head,
+  GDN, routed experts, shared experts, mixers, sparse attention, PLE, host sync (`window_profile`,
+  `Decoder::set_span`, `DECODE_SKIP` ablation — per-dispatch timestamps overstate small stages), dispatches
+  and barriers per group, bytes per committed token against the roof (960 GB/s spec = 3.2 GB per token at
+  300 tok/s; measured stream roof 918). An RGP capture (`MESA_VK_TRACE=rgp`) only for a family the spans
+  leave unexplained. **This profile orders sections H–R; reorder them by measured share.**
+  **Done 2026-12-07 (card run from the desktop on the user's decision, level `high`, 0 kernel amdgpu
+  messages; `bench/results/B8-20261207-153617/`, its README).** New `examples/round_profile.rs` and
+  `Decoder::set_skip` (the old `DECODE_SKIP` env ablation as a switch that re-records; now also in the
+  verify window, with MoE split into `routed` / `shared` and a `ple` family; default recordings unchanged)
+  + `Decoder::window_launches`. Per depth: prefill of `long80k`'s prefix, then teacher-forced rounds
+  (draft cols − 1 + window cols, all accepted) at 2 and 3 columns: untimed wall, GPU spans (host = wall −
+  GPU of the same rounds), per-dispatch timestamps, expert log; then the ablation, every family in turn on
+  24 earlier positions (one fixed position runs cache-warm: −0.4–0.8 ms, first run discarded).
+  Family cost = full − without it; run-to-run noise ≈ ± 0.25 ms (mixers 0.70 vs 1.18 ms between the two
+  runs), so families under 0.3 ms are inside it. **Shares of the round wall:**
+
+  | depth / cols | round µs | draft GPU | routed | GDN | attention | mixers | LM head | sampler | PLE | shared | host |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1K / 2 | 7,652 | 428 (5.6 %) | 1,604 (21 %) | 1,634 (21 %) | 1,085 (14 %) | 1,004 (13 %) | 462 (6 %) | 149 | 60 | 62 | 222 (2.9 %) |
+  | 1K / 3 | 9,447 | 846 (9.0 %) | 2,255 (24 %) | 1,837 (19 %) | 1,121 (12 %) | 1,101 (12 %) | 610 (6 %) | 204 | 165 | −95 | 261 (2.8 %) |
+  | 20K / 2 | 8,461 | 506 (6.0 %) | 1,867 (22 %) | 1,874 (22 %) | 1,589 (19 %) | 1,184 (14 %) | 677 (8 %) | 182 | 108 | 332 | 176 (2.1 %) |
+  | 20K / 3 | 10,064 | 1,010 (10 %) | 2,489 (25 %) | 2,101 (21 %) | 1,671 (17 %) | 1,409 (14 %) | 520 (5 %) | 111 | 74 | 20 | 212 (2.1 %) |
+  | 64K / 2 | 8,554 | 560 (6.5 %) | 1,691 (20 %) | 1,712 (20 %) | 1,840 (22 %) | 1,065 (12 %) | 573 (7 %) | 189 | 131 | 157 | 184 (2.2 %) |
+  | 64K / 3 | 10,525 | 1,098 (10 %) | 2,277 (22 %) | 1,859 (18 %) | 1,782 (17 %) | 971 (9 %) | 481 (5 %) | 158 | −7 | −205 | 218 (2.1 %) |
+
+  Every family removed (all 629 barriers kept): 103–107 µs of a 7.5–9.2 ms window — barriers and
+  dispatch count are still not the cost (945 / 949 dispatches at 2 / 3 columns). Host includes the spans'
+  ≈ 50 µs (B4), so ≈ 130–210 µs net; PLE gather 15–29 µs. Families sum to ≈ 85–90 % of the window; the
+  rest (embed, combines, final mixer) is not ablated apart. **Attention is the only depth-dependent
+  family:** `attn_topk` 12 / 391–400 / 593–614 µs and `attn_score` 85 / 123–135 / 203–236 µs per round at
+  1K / 20K / 64K (one workgroup per layer, K4; below 2,052 tokens every block is selected, Q2);
+  `attn_sparse` stays at 360–378. In the draft step `attn_topk` grows 0 → 119–222 µs at 64K.
+  **Weight bytes by class** (GB): routed experts 17.448, GDN 0.795 (qkvz `attn_qkv_gate` Q5_K 0.519 +
+  `ssm_out` Q8_0 0.267), MTP experts 0.554, LM head 0.417, token embedding 0.350, mixers 0.326, attention
+  0.316, shared expert 0.134, router 0.084, PLE 0.042, MTP dense 0.040. Dense read once per window
+  2.113 GB; per draft step 0.140 GB (MTP dense + 8 experts + shortlist rows of the head).
+  **Bytes per round** (dense + distinct experts, 12.8–13.2 / 15.8–17.4 per layer at 2 / 3 columns, +
+  drafts; K/V and state not counted): 3.13–3.15 GB at 2 columns, 3.47–3.58 GB at 3 → **340–413 GB/s over
+  the round wall = 37–45 % of the 918 GB/s roof.** Per family at 20K / 2 columns: GDN 0.795 GB in 1.87 ms
+  (425 GB/s), routed + router 0.96 GB in 1.87 ms (515 GB/s), mixers 0.326 GB in 1.18 ms (276 GB/s,
+  compute-bound), LM head 0.417 GB in 0.68 ms (615 GB/s), draft step 0.140 GB in 0.51 ms (275 GB/s).
+  **Per committed token** at B7's serving mix (long: 2.36 tokens per round, ≈ half the rounds at 2 columns):
+  ≈ 3.35 GB / 2.36 = **1.42 GB per token**, far under the guide's 3.2 GB budget for 300 tok/s; the
+  bandwidth roof for that byte count is ≈ 650 tok/s. **300 tok/s at today's acceptance = 7.87 ms per round
+  instead of 9.82 (−1.95 ms), i.e. ≈ 425 GB/s effective instead of ≈ 340** — the gap is kernel efficiency,
+  not bytes. Sections below reordered by share: K (routed ≈ GDN ≈ 20–25 % each, attention 12–22 % rising
+  with depth, mixers 9–14 %) → H (draft 6–10 %, LM head 5–8 %, sampler ≈ 2 %) → Q (PLE ≈ 1 %) → R
+  (`gdn_delta_win` 340–400 µs ≈ 4 %).
+
+- [x] B9 `host` Memory report at load: bytes per buffer class, heap budgets, checkpoint and parked bytes,
+  scratch high-water mark. Answers the open "what are the fixed ≈ 500 MiB of the prefill scratch".
+  **Done 2026-12-07 (no GPU; first real output with the next card run).** `Gpu::held(heap)`: the process's
+  own tally per heap (live bytes, buffers, high-water mark) kept by `Gpu::buffer` / `free`, so arenas and
+  staging count too. `Decoder::memory_report(&weights)` → `MemoryReport`: (class, heap, bytes) for weights,
+  step buffer, decode / window scratch, GDN states, K/V caches, MTP cache, draft shortlist, snapshots,
+  checkpoints (held and free), expert log, prefill scratch + its BAR buffers; the driver's budget per heap;
+  the tally; park bytes per position; the prefill scratch by region. `lines()` prints it as a class × heap
+  table (MiB) with "listed" against "process holds" (difference = staging and anything else) and the
+  high-water marks. The server logs it after the load (`engine: memory …`); `examples/bench.rs` prints it
+  and writes `run.memory` into its JSONL. Parked bytes are not a load-time quantity: the report gives the
+  per-position cost (12.7 KB at Q8_0) plus the checkpoints a park takes along.
+  First card output (C4's bench run, desktop at 2.1 GiB): weights 19,222 MiB device + 333 MiB BAR, K/V
+  1,440 + MTP 144, draft shortlist 79, window scratch 16, GDN states 63; listed = process holds (20,966
+  MiB device); device budget 21,661, free 696 MiB; BAR 102 MiB free.
+  **The prefill scratch, by region** (`Decoder::prefill_plan(ctx, tokens)`, the plan the allocation uses,
+  now with named regions; `--test memory prefill_regions` prints it without the GPU), 131072 ctx, MiB:
+
+  | chunk | 64 | 256 | 512 | 1,024 (serving) | 2,048 |
+  | --- | --- | --- | --- | --- | --- |
+  | decoded weights / mixer input tiles | 98.0 | 98.0 | 98.0 | 98.0 | 98.0 |
+  | family region (largest family) | 37.5 attn | 49.9 attn | 91.2 MTP | 182.5 MTP | 168.8 MoE |
+  | residual + mixer partials + small + exact-mode | 5.7 | 16.4 | 30.7 | 59.2 | 116.2 |
+  | **total** | **141.2** | 164.2 | 219.9 | **339.6** | 383.0 |
+
+  **Answer:** the scratch is 339.6 MiB today, not the 518.5 of L9: `bc886e9` (prefill scratch aliasing,
+  after L9) shrank it; same figure at HEAD before this change. What does not shrink with the chunk is
+  ≈ 141 MiB: 98 MiB of decoded-weight tiles (2 × 49 MiB `W_BYTES`, f16 hi + lo operands), the attention
+  family's floor (its 33 MiB round buffer: scores and partial sums share it, and the partials of 64 columns
+  × 33 chunks of the 2,051 cells set its size, above the 8 MiB of scores at 131072) and 2.1 MiB of
+  exact-mode inputs. The "≈ 500 MiB fixed" was the layout of 2026-12-05 (910 MiB total). **Found:** at
+  1,024 tokens the unbatched MTP family sets the region (182.5 MiB against 99.4 for attention / MoE: it
+  keeps 64 MiB of f32 concat inputs for the whole chunk); `PF_MTP_BATCH=1` (the default only above 1,024)
+  would make it 279.6 MiB in all (−60 MiB of VRAM), if its prefill speed at 1,024 is equal — not measured.
+- [x] B10 `host` → `card` Sampler readback (from B4): every draft and window column reads the whole 528-byte
+  `SampleOut` (token, n, margin + 64 candidate ids and probabilities) from the BAR-mapped step buffer, ≈ 12 µs
+  each, 60.6 µs per depth-2 round; the round uses only `token` and `margin`. Read the 16-byte head there and
+  the rest only on request (tests, a future `logprobs`). Exact; expected ≈ −55 µs per round (≈ 0.6 %). Gate:
+  `tok_hash` equal, `--test spec` sampled paths, B4's readback part ≈ 5 µs.
+  **Done 2026-12-07 (card check from the desktop on the user's decision, level `high`, 0 kernel amdgpu
+  messages; `bench/results/B10-20261207/`).** `sample::Pick` {token, n, margin} = the first 12 bytes of a
+  `SampleOut`; `Decoder::window` and `Decoder::draft` return `Vec<Pick>` and read only those 12 bytes per
+  column / draft; `Decoder::window_out(col)` / `draft_out(i)` read the whole struct on request. No caller
+  outside the sampler's own test read candidates or probabilities. `Decoder::step` (plain decode, one
+  read per token) unchanged. Unit test `pick_is_the_head`. **Gate** (control = 9856d79, same flags as B6:
+  131072 Q8_0, depth 2 + margins 0.5 / 1, copy / reason × 3 seeds × 256, `--no-span --no-prefill`):
+  `tok_hash`, rounds and accepted drafts equal on all 6 requests; **readback 52.4 / 54.9 → 7.1 / 7.3 µs
+  per round** (copy / reason; ≈ 1.5 µs per 12-byte read instead of ≈ 12 per 528). Decode tok/s inside the
+  run-to-run spread (median copy 233.1 → 234.5, reason 254.3 → 246.2: one seed's GPU wait, identical
+  rounds); a 0.5 % gain is below what 3 seeds resolve. `spec_equals_plain` (sampled paths) not run: it
+  refuses the desktop; this change only shortens a host read of the same bytes.
+
+## S — Speculation scheduler (guide p. 4, P0)
+
+Exact verification, the margin gate (`Config::margins`) and depth up to 3 exist. The guide's controller on
+running averages was built and removed on 2026-12-06 (± 0.5 % against depth 1: an average does not predict
+a single round; old 6.6). Do not rebuild it; the per-round signal is the top-2 margin of the draft head.
+
+- [x] S1 `host` Depth policy as one type (off / fixed n / margins / adaptive) instead of `depth` +
+  `margins`; request API and defaults unchanged; fixed 2 stays the fallback.
+  **Done 2026-12-07 (no GPU).** `spec::Depth` {`Off`, `Fixed(n)`, `Margins([m1, m2])`} replaces
+  `Config::depth` + `Config::margins` (`spec/depth.rs`): `drafts()` = drafts made per round, `verify(margins)`
+  = drafts to verify given their margins, `Depth::SERVING` = margins 0.5 / 1, `Depth::FALLBACK` =
+  `Fixed(2)`, `from_parts(n, margins)` maps the old pair (margins only with 2 drafts). `Adaptive` is left
+  to S3, which defines it. Server: same flags (`--spec`, `--margins`, `--no-margins`) and the same
+  `/v1/models` keys (`spec_depth`, `margins`); its options now hold one `Depth`. Unit test `policies`;
+  server tests (scripted worker) pass. One edge changes, in `examples/bench.rs` only: `--spec 3 --margins`
+  used to apply the margins in the last rounds, where depth clamps to 2; it is now plain `Fixed(3)`
+  (tokens are unaffected either way). Before it: `spec.rs` split into `spec/stats.rs` + `spec/session.rs`
+  (481 → 196 lines) and `sample::Pick` moved to `sample/pick.rs` (B10 had pushed `sample.rs` to 428);
+  `tools/lint-lines.sh` passes again.
+- [x] S2 `card` Depth 3 with a third margin stage at today's column cost (the last depth-3 number, 175–186
+  tok/s, predates the per-column work; an extra column is now ≈ 0.9–1.7 ms). Depth 4 means `MAX_COLS` 5 in
+  every multi-column kernel: build it only if gated depth 3 beats gated depth 2 on B7's workloads.
+  **Done 2026-12-07 (card run from the desktop on the user's decision, level `high`, 0 kernel amdgpu
+  messages; `bench/results/S2-20261207/`, README + `analyze.py`): gated depth 3 loses; depth 4 not built.**
+  `Depth::Margins3([m1, m2, m3])`: draft j is verified while the margins of drafts 1 … j all reach their
+  thresholds (the depth-2 rule one stage further; unit-tested equal to it at two drafts); `--margins` takes
+  three numbers with `--spec 3` (server and `bench.rs`; a count that does not match the depth is ignored,
+  as before). In-process bench, copy / long / reason × 5 seeds × 512, median tok/s:
+
+  | config | copy | long | reason | rounds 1 / 2 / 3 drafts verified |
+  | --- | --- | --- | --- | --- |
+  | **depth 2 + margins 0.5 / 1 (serving)** | **245.5** | **239.0** | **242.0** | 1,524 / 2,026 / – |
+  | depth 3 | 203.9 | 208.2 | 200.2 | – / – / 3,232 |
+  | depth 3 + margins 0.5 / 1 / 1 | 229.3 | 221.4 | 220.8 | 1,499 / 953 / 994 |
+  | depth 3 + margins 0.5 / 1 / 2 | 233.1 | 224.1 | 227.6 | 1,528 / 1,447 / 514 |
+  | depth 3 + margins 0.5 / 1 / 4 | 234.8 | 227.3 | 232.4 | 1,530 / 1,838 / 150 |
+
+  Why: the third draft costs ≈ 0.56 ms in every round (draft call 0.80 → 1.36 ms), and a verified third
+  draft yields only +0.3–0.6 tokens (2.48 → 2.76–3.13 per round) for +1.9 ms of window (8.56 → 10.4–10.6).
+  A replay of gates on the depth-3 log (reproduces gated depth 2 at 245.3 against 244 measured): the
+  third draft made only in rounds that pass the two-stage gate, as its own submission, peaks at 236.5
+  (m3 = 4); an oracle that knows when draft 3 is accepted and gets it for free reaches 251.2 (+2.4 %).
+  Depth 3 pays only if a column gets much cheaper (section K) — rerun `analyze.py`'s replay then.
+  The serving config stays depth 2 + margins 0.5 / 1. Found on the way: the first gated runs used a stale
+  binary (`cargo clippy` / `--no-run` do not relink examples) and a back-to-back process start can fail
+  the weight load with `OutOfBudget` while the driver frees the last process's VRAM: run scripts pause
+  20 s between processes.
+- [x] S3 `host` → `card` Margin → acceptance tables from B6's logs, per draft position and context bucket;
+  per round pick the depth with the best expected committed tokens per measured round time, with
+  hysteresis. No expert-union term: B5 shows it varies by only 2–4 % of a window within one width, and it
+  is not known before the window runs. Measured headroom of a perfect
+  predictor: ≈ 7–8 % over depth 1.
+  **Closed 2026-12-07 by an offline replay (no GPU; `bench/results/S3-20261207/replay.py`): the controller
+  is not built — the margin gate already gets what the margins carry.** Data: S2's depth-3 round log
+  (3,232 rounds, copy / long / reason × 5 seeds × 512; its first two drafts are what depth-2 drafting
+  makes, and all three were verified, so each draft's true acceptance is known), round time = draft call
+  of two drafts + the measured verify time per width and prompt of the same build. Replayed tok/s (all
+  prompts): verify 1 → 221.6, verify 2 → 235.6, **serving gate 0.5 / 1 → 240.6**, best fixed gate in
+  hindsight 240.7 (0.5 / 1.25), per-prompt best gates in hindsight (the bound for context buckets) +0.0 /
+  +0.0 / +0.6, other shapes (min, sum, m2 alone) ≤ 240.6, a 2-D margin table with the marginal-value
+  rule (verify 2 iff P(both accepted) ≥ λ · Δt), cross-validated by seed: 239.8–240.1. **Oracle 256.1
+  (+6.4 %)**: the headroom is real but the draft margins do not predict it. Hysteresis has nothing to
+  hold on to: a round's outcome predicts the next one's barely (same outcome 0.55 against 0.51 if
+  independent). What could: a signal from the target side before the window (none exists today) or a
+  cheaper column (section K, then rerun the replay). Not covered: sampling with penalties (L3: −13 points
+  of draft-1 acceptance; Qwen Code may send them) — replay a penalised log before trusting the gate
+  there. C4's "source selection in the S3 controller" becomes a rule beside the margin gate.
+- [x] S4 `host` Gate tests still missing: end of generation at each window column, a tool-call boundary inside
+  a window, and a CPU unit test of the accept loop on small synthetic distributions (sampled output
+  distribution equal to plain sampling).
+  **Done 2026-12-07 (no GPU).** The round's accept rule and its draws are now pure functions in
+  `spec/accept.rs`, called by the loop in place of its inline code: `verdict(drafts, samples, eog)` →
+  taken tokens, confirmed drafts, the rejected sample (for the shortlist-miss count), end of generation;
+  `column_draws(rng, cols)` (one draw per column from a copy of the request's generator) and
+  `commit_draws(rng, n)` (advance by the produced tokens only). Tests: `end_of_generation_at_each_column`
+  and `rejection_at_each_column` (depth 1–3, every column, the end token drafted or not);
+  `sampled_speculation_equals_plain_sampling` — a synthetic 8-token target (distribution from the last two
+  tokens, an end token) and a greedy drafter that is wrong every fifth position: speculation at depth 1, 2,
+  3 produces exactly the plain sampled sequence for 200 seeds × 64 tokens (equal sequences, so equal
+  distributions); it fails at once when `commit_draws` advances one draw too many (checked). Server:
+  `tool_call_inside_a_round` — the scripted worker hands tokens over in groups of 1 … 4 (`Script::round`,
+  as a round does), and a reply padded by 0 … 3 words puts `</tool_call>` and the end token at every
+  position inside a group; both answer shapes give the same single call with the same arguments and
+  `finish_reason` `tool_calls`. Card check (in C3's session): the refactored loop gives `tok_hash`,
+  rounds and accepted drafts equal to B10's saved run on all 6 requests.
+
+## C — CPU suffix drafter (guide p. 5, P0) — nothing of it exists
+
+Coding turns repeat source, paths, patches and tool-call syntax; a suffix match proposes the continuation
+for free and the trunk verifies it as it verifies MTP drafts.
+
+- [x] C1 `host` Offline first, no engine change: replay saved token streams (bench outputs, B3 traces) and at
+  each position take the longest earlier match of the last 3–8 tokens; report hit rate, match length and
+  how many proposed tokens equal the produced ones, next to MTP's logged acceptance on the same positions.
+  **Go / no-go for C2–C6 on real coding traces.**
+  **Done 2026-12-07 (no GPU; `examples/suffix_replay.rs`, `bench/results/C1-20261207/`): go for C2–C4 on
+  tool-calling sessions; little for chat and reasoning.** Traces: the user's local Qwen Code logs (with
+  consent; aggregates only), 16 sessions, 235,266 produced tokens (thinking 21.6K, answer 36.9K, **tool
+  calls 176.8K = 75 %**: the agent writes and edits files through calls), 527K context tokens, rebuilt in
+  this model's chat format and tokenizer; nearly all from Qwen's cloud coder model (7 turns from this
+  engine), no system prompt / tool definitions in the logs. Per produced position, longest earlier match
+  of the last 3–8 tokens and the accepted length of its continuation (mean, cap 3 / 16):
+
+  | | match ≥ 3 | ≥ 5 | ≥ 8 |
+  | --- | --- | --- | --- |
+  | tool calls | 77.4 %, 2.28 / 8.44 | 64.9 %, 2.47 / 9.53 | 54.9 %, 2.59 / 10.41 |
+  | answer text | 40.4 %, 1.20 / 2.21 | 20.0 %, 1.47 / 3.06 | 9.3 %, 1.77 / 4.01 |
+  | thinking | 31.5 %, 0.92 / 1.56 | 16.3 %, 1.18 / 2.17 | 11.9 %, 1.24 / 2.28 |
+
+  Rounds (a proposal with match ≥ kmin verified, commit accepted + 1): **3 drafts (today's window), k ≥ 5:
+  3.18 tokens per round, 17 % of rounds accept nothing, 53 % of produced tokens**; k ≥ 3: 2.80, 28 %, 67 %;
+  k ≥ 8: 3.42, 12 %, 44 %. Wider windows (C5): 8 drafts 5.12, 16 drafts 6.58 tokens per round at k ≥ 5
+  (23 / 27 % accept nothing). Per session (the six large ones): 18–80 % of positions with k ≥ 5, accepted
+  1.5–2.6 (cap 3); sessions without tool calls 4–11 %. Against MTP serving rounds (≈ 2.3–2.4 tokens in
+  ≈ 9.4–9.8 ms incl. a 0.86 ms draft), a suffix round of 3 drafts (≈ 10.4 ms at 20K, no MTP draft)
+  commits ≈ 3.2 tokens: rough estimate **+10–12 % on tool-call-heavy sessions**, an upper bound — MTP
+  is probably better than its average on exactly these copy-like positions. **Still to measure (card,
+  with C3):** MTP's acceptance on the same positions (teacher-forced drafts over these streams).
+- [x] C2 `host` Request-local index (rolling hash of 3–8-token suffixes or a suffix automaton), bounded in
+  entries and search work, fed by prompt tokens and committed tokens only — never by rejected drafts.
+  Optional per-session index for earlier turns; nothing across sessions.
+  **Done 2026-12-07 (no GPU).** `spec::suffix::SuffixIndex`: one hash map per gram length 3–8 (hash of the
+  gram → position of its last token, most recent wins); `feed(tokens)` is the only input (prompt and
+  committed tokens; there is no API for drafts), `propose(max)` returns the longest suffix's gram length
+  and up to `max` tokens that followed its earlier occurrence, `truncate(len)` for a request that resumes
+  inside the old sequence (maps rebuilt lazily). The grams ending at the last token are indexed only on
+  the next proposal, so the sequence never matches itself. Bounds: one entry per position and gram
+  length (≈ 19 MB of host memory at 131,072 tokens), a proposal = 6 lookups + ≤ 8 token compares;
+  **0.16 µs per token (feed + propose) at 131,072 tokens, rebuild of 65,536 tokens after a cut 5.0 ms**
+  (`cost_at_full_context`, ignored test). Unit tests: longest-then-most-recent match, no self-match,
+  bounds, feed after propose, truncate. `examples/suffix_replay.rs` now runs on it and prints the same
+  C1 numbers byte for byte. The per-session index (earlier turns) is the same object kept in the
+  `Session` beside the live sequence — wired with C3. Nothing across sessions.
+- [x] C3 `card` Proposals through `Decoder::window` (it takes any tokens). The MTP cache must stay current
+  when MTP drafting is skipped (catch-up cells: Q3 makes them cheap); PLE rows of the proposal are known
+  before the submit.
+  **Done 2026-12-07 (card session from the desktop on the user's decision, level `high`, 0 kernel amdgpu
+  messages; `bench/results/C3-20261207/`, README + `analyze.py`): exact; +9.8 % on the tool-call
+  workload, a loss on prose with short matches — the default stays off until C4.** `Config::suffix =
+  Some(k)`: a round whose last ≥ k tokens occurred earlier verifies up to 3 proposed tokens instead of MTP
+  drafts; the MTP block still takes its cache cell (`draft(.., 0)`, 0.40–0.49 ms; Q3 would cut that), the
+  draws and the accept rule are S4's, so the tokens cannot change. `DraftSource::Suffix` in the round log
+  (no margins), `Stats::suffix_rounds` / `suffix_accepted`, `--suffix K` in the server (`/v1/models`
+  key `suffix`) and in `bench.rs`. **Exactness:** `tok_hash` equal to the serving config on all 15
+  requests at k = 3, 5, 8; `check_log` passes on every request. Median tok/s (copy / long / reason ×
+  5 seeds × 512, in-process; Qwen workloads through the endpoint × 5 seeds):
+
+  | | copy | long | reason | qwen-toolcall | qwen-patch |
+  | --- | --- | --- | --- | --- | --- |
+  | serving (suffix off) | 242.8 | 240.9 | 242.9 | 244.7 | 240.4 |
+  | suffix k ≥ 3 | 234.6 (20 % of rounds) | 221.7 (28 %) | 233.4 (15 %) | | |
+  | suffix k ≥ 5 | 244.4 (8 %) | 233.2 (8 %) | 242.2 (4 %) | **268.8** (28 %) | 243.8 |
+  | suffix k ≥ 8 | 248.5 (3 %) | 239.4 (1 %) | 242.3 (2 %) | | |
+
+  Per round: MTP 2.11–2.26 tokens in 9.0–9.6 ms (0.24 tok/ms); suffix rounds 2.12 / 2.38 / 2.93 tokens in
+  ≈ 11.0 ms at k ≥ 3 / 5 / 8 on the prose prompts (0.19 / 0.22 / 0.27 tok/ms) and **3.29 tokens in
+  11.6 ms (0.28 tok/ms) on the Qwen workloads at k ≥ 5**. So a suffix round beats an MTP round only where
+  copies are long: inside tool calls, not in thinking or prose — as C1's split predicted. C4 has to pick
+  the source by context (inside a tool call, match length), Q3 makes each suffix round ≈ 0.4 ms cheaper.
+  qwen-toolcall at k ≥ 5 is the first endpoint run above 250 (M3) in the protocol's sampling.
+  Also checked here: **S4's refactored loop equals B10's saved run** (`tok_hash`, rounds, accepted drafts
+  on all 6 requests).
+- [x] C4 `host` → `card` Source selection in the S3 controller: suffix, MTP or none by expected tokens per
+  round time; skip the MTP draft (≈ 0.5 ms each) when a productive suffix proposal exists.
+  **Done 2026-12-07 (card session from the desktop on the user's decision, level `high`, 0 kernel amdgpu
+  messages; `bench/results/C4-20261207/`, `analyze.py`): `--suffix auto` is the server default now.** No
+  controller (S3): a rule from C1's replay and C3's costs. A 3-draft suffix round (≈ 11.0 ms) must commit
+  ≥ 2.66 tokens to beat an MTP round (0.242 tokens per ms); the replay's committed tokens by region and
+  exact match length k = 3 … 8: thinking 1.61 … 2.24 (never), answer 1.91 … 2.77 (from 8), tool calls
+  2.18 … 3.59 (2.80 from 6). `spec::suffix::SuffixPolicy` = minimum k per `Region` (thinking / answer /
+  tool call) + the ids of `<think>`, `</think>`, `<tool_call>`, `</tool_call>`; the region is the last of
+  those markers in the sequence, prompt included (a thinking prompt ends inside `<think>`, thinking off
+  renders an empty block). `SuffixPolicy::AUTO` = never / 8 / 6; `uniform(k)` = C3's flat rule.
+  `Config::suffix: Option<SuffixPolicy>`; server `--suffix auto|K` (default auto) and `--no-suffix`,
+  `/v1/models` reports the thresholds; `bench.rs --suffix auto|K` (default off: the in-process runner
+  stays MTP-only unless asked). Unit test `regions`. **Card** (median tok/s, 5 seeds; tokens equal to the
+  serving config on all 15 in-process requests):
+
+  | | copy | long | reason | qwen-toolcall | qwen-patch | qwen-memory |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | serving, MTP only | 247.4 | 241.2 | 238.7 | 245.6 | 240.4 | 214.4 |
+  | `--suffix auto` | 235.8 | 239.3 | 243.5 | **270.1** | **252.3** | 214.6 |
+
+  copy / long / reason: no suffix round at all (thinking, and no answer match ≥ 8 in 512 tokens); identical
+  tokens, identical host time per round (PLE, compare, commit, readback within 1 µs) — the spread of copy
+  and reason is the trunk's GPU wait between two runs (+284 / −138 µs per round), not the policy. Qwen
+  workloads: suffix rounds **3.61–3.64 tokens in 11.6 ms (0.31 tokens per ms)** against MTP's 2.18–2.35
+  in 9.5–9.7 ms; 30 % (toolcall) and 17 % (patch) of the rounds; qwen-memory (thinking side query) none.
+  The region rule beats C3's flat k ≥ 5 on qwen-patch (+5.0 % against +1.4 %): no short-match rounds in
+  thinking. Next for this path: Q3 (the MTP cache cell of a suffix round, 0.40–0.49 ms → ≈ 0.04).
+- [x] C5 `card` Only if C1 shows many matches longer than 3 tokens: windows wider than 4 columns, with
+  micro-benchmarks at N = 8 and 16 and cooperative matrices against multi-column mat-vec for large expert
+  groups (guide p.8 table). Today every multi-column kernel asserts ≤ 4.
+  **Closed 2026-12-07 by measurement (card micro-benchmark from the desktop on the user's decision, level
+  `high`, 0 kernel amdgpu messages; `bench/results/C5-20261207/`, `project.py`): not built — at today's
+  column cost an 8-column window gains nothing.** C1's condition holds: under C4's rule a suffix round
+  commits 3.39 / 4.56 / 5.50 / 7.91 tokens with 3 / 5 / 7 / 15 drafts, and 6.23 with 7 drafts if only
+  tool-call proposals with k ≥ 8 go wide (3.57 with 3). Cost: the mat-vec skeleton takes any column count
+  (`NCOL` is a specialization constant; `MatVec` now allows 16, the decoder stays at `MAX_COLS` 4);
+  `mv_cols` with `MV_COLS_MAX=16` (bit-exact checks pass) — dense mat-vecs of a window (30 GDN + 10
+  attention layers, shared expert, router, LM head) **2.19 / 3.39 / 6.05 / 16.64 ms at 1 / 4 / 8 / 16
+  columns**, +0.57 … 0.75 ms per column past 4 (rising: `attn_q` 31 → 67 → 219 µs, LM head 596 → 1,081 →
+  1,990 µs) — plus ≈ 1.36 ms per column for the rest (routed experts, mixers, GDN recurrence, attention
+  core; the measured 3 → 4 column step of 1.83 ms minus its dense part). An 8-column window ≈ 18.5 ms:
+  a 7-draft tool-call suffix round = 6.23 tokens in ≈ 18.9 ms = **0.330 tokens/ms, the same as today's
+  3-draft round (0.331)**; 5 columns would give 0.341 (+3 % on those rounds, < 1 % overall, for the
+  same change to every multi-column kernel). Wide windows pay once a column costs ≤ ≈ 1.25 ms; then the routed-expert
+  kernel also needs more than one 32-lane ballot for its 8 · cols slots (`inc/expert_slots.glsl`), and
+  cooperative matrices become worth a look for the large expert groups. Rerun `project.py` with the
+  verify times at 3 / 4 columns after section K.
+- [x] C6 `console` Gate: `spec_equals_plain` with suffix proposals incl. forced wrong ones (greedy and
+  sampled), cancellation, two sessions that must not see each other's index, CPU overhead, net tok/s on the
+  coding traces. Reasoning text must fall back to MTP without loss.
+  **Prepared 2026-12-07 (no GPU), to be run from a text console by the user:** `spec_equals_plain` now
+  also runs every depth × forced-rejection × sampling mode with suffix proposals: `SPEC_SUFFIX` (default
+  `3,auto`; flat k ≥ 3 gives the most suffix rounds, `auto` is the serving policy; `""` = MTP only); the
+  forced rejection spoils suffix drafts like MTP ones, tokens must equal plain decoding, MTP drafts the
+  reference pass; the report shows suffix rounds and accepted drafts per run. Run: log out of the compositor,
+  Ctrl+Alt+F3, `~/AMD-Engine/tools/console-repro.sh` (≈ 3× the old runtime). Already settled elsewhere:
+  sessions cannot see each other's index (it lives inside one `generate` call, built from that request's
+  sequence), CPU overhead 0.16 µs per token (C2), net tok/s on the Qwen workloads +10 / +5 % with no loss
+  on reasoning text (C4, Q3). Cancellation (added 2026-12-07 evening, compiled, not run): in the greedy
+  runs with suffix proposals the request is stopped right after its first suffix round (sink returns
+  false) and right before it (cancel flag); the kept tokens must be plain decoding's and a retry on the
+  same session must reuse all of them and produce the rest, starting with that suffix round in the second
+  case. Also the first `spec_equals_plain` on the new MTP block (M1 could not run it).
+  **Done 2026-12-08 14:28–14:40, from the desktop on the user's explicit decision (not the console;
+  `bench/results/C6-desktop-20261208-142849/`, `run.sh`, `test.log`, `verdict.txt`): 2 of 2 runs pass,
+  0 kernel amdgpu lines, build 7798286, level `auto`, the desktop running.** 355 / 347 s
+  per run (the MTP-only test took 116 s). Per run: prompts `reason` (407) and `copy` (1,307), 114
+  speculative runs of 192 tokens (greedy, sampled, penalties × depth 1–3 × forced rejection × MTP only /
+  `SPEC_SUFFIX` 3 / `auto`), every one equal to plain decoding; flat k ≥ 3: 374 suffix rounds over 36 runs
+  with 377 accepted suffix drafts, among them forced-wrong ones. **Cancellation** (12 cases: both prompts ×
+  depth 1–3 × stopped after / before the first suffix round): the kept tokens are plain decoding's, the
+  retry reuses all of them (464 of 465 … 1,319 of 1,320 positions, the last one is the step it computes)
+  and the rest equals plain; the second case resumes with the suffix round. `auto` makes no suffix round
+  on these two thinking texts (6 times "not exercised"), and its rounds, acceptances and tok/s equal the
+  MTP-only run of the same mode: reasoning text falls back to MTP without loss. The two runs printed the
+  same rounds and acceptances line for line. This is also the first `spec_equals_plain` on the new MTP
+  block. Desktop tally of this test now 3 resets in 7 runs (L10 / section X).
+
+- [x] C7 `host` Build the suffix index outside the decode rounds. `SuffixIndex` hashes the whole prompt on
+  the first `propose` (the first round in a region with a threshold): host time outside the booked parts
+  33.8 µs per round (median over 60 requests) with a policy against 0.3 without (M2), i.e. ≈ 1–2 ms per
+  request at 10–12K prompt tokens (0.2–0.3 % of a 640 ms tool-call turn) and ≈ 20 ms at 128K by C2's
+  0.16 µs per token. Build it on a host thread while the GPU runs the prompt, or keep it in the `Session`
+  and `truncate` to the reused prefix. Exact by construction; check with `text_hash` on M2's requests.
+  **Done 2026-12-07 22:47 (one card check from the desktop on the user's decision, level `high`, 46 s,
+  0 kernel amdgpu messages; `bench/results/C7-20261207/`, `check.py`).** `SuffixIndex::over(prompt)` runs
+  on its own thread from the start of `generate_in` and is joined before the first round (inside the
+  prompt time); the region is tracked over the prompt there. Its state is that of an index fed the same
+  tokens (`over_equals_feed`: equal proposals at every length for 7 split points). Host cost of the build:
+  2.12 ms at 12,557 tokens, 13.9 ms at 131,072 (`cost_at_full_context`). Against M2's `auto` run on the
+  same 60 requests (65536 context, `--warm`): **same text and the same rounds (position, source, match
+  length, verified, accepted) on all 60; host time outside the booked parts 33.6 → 2.0 µs per round; the
+  first round outside thinking 11.98 → 9.84 ms.** Prompt time unchanged (2.8 ms even with one new token:
+  the build ran beside it). Pooled tok/s 295.8 → 295.2 and 267.4 → 267.9: 2 ms of a ≈ 600 ms request is
+  below the drift between two runs, the gain is the round. The session-kept index was not built: a cut
+  inside the indexed part needs an exact undo ("most recent wins" overwrites the earlier occurrence), and
+  the thread already hides the build wherever a prompt has GPU work.
+
+## M — MTP update of 2026-12-07 (Qwen's new draft block)
+
+- [x] M1 `host` → `card` **Take the update, gate it, measure old against new on one build.**
+  **Done 2026-12-07 17:50–19:05 (card runs from the desktop on the user's decision, 0 kernel amdgpu messages,
+  GTT flat; `bench/results/MTP-20261207/`, its README, `gates.sh`, `bench.sh`, `analyze.py`).** Qwen replaced
+  the MTP weights without touching the trunk; Unsloth's `MTP/graft_mtp.py` (run unmodified, needs
+  `huggingface_hub` < 1.0) downloaded only the 30 tensors `blk.40.*` (593,886,208 bytes at 19,155,584,096 of
+  shard 1) and patched the file in place after a backup. Shard 1 is now `9ac1d6d2…bd1832` (= Hugging Face),
+  byte-identical to the backup outside that range; header, tensor types and offsets unchanged, no code
+  change. The llama.cpp route `qwen4-35b` reads the same file and gets the new block with its next load.
+  **Gates** (F16 and `KV_Q8=1`): `mtp_vs_reference` 43/43 picks and equal drafts against the CPU oracle;
+  `prefill_mtp` 140/144 and 144/144; `prefill_pad` 0 of 330; `two_turns`, `slots` pass. `spec_equals_plain`
+  not run (console-only). **Exactness:** `tok_hash` equal on all 180 in-process requests, old and new block,
+  every depth — the update changes speed only.
+  **Endpoint, `tools/bench-b7.sh` twice on build c119e61** (new: `B7-20261207-181856`, old block through
+  `AMD_ENGINE_MODEL`: `B7-20261207-184119`), median tok/s of 5 seeds, old → new:
+
+  | config | copy | long | reason |
+  | --- | --- | --- | --- |
+  | **serving (depth 2 + margins 0.5 / 1, `--suffix auto`)** | 243.5 → **269.0** | 241.9 → **270.1** | 242.1 → **260.8** |
+  | off | 175.5 → 175.4 | 164.0 → 164.0 | 176.9 → 176.7 |
+  | depth 1 | 244.0 → 240.4 | 236.0 → 234.2 | 236.7 → 238.8 |
+  | depth 2 | 248.2 → 265.3 | 246.1 → 269.1 | 242.7 → 264.0 |
+  | depth 3 | 211.1 → 252.1 | 209.2 → 263.6 | 206.5 → 244.0 |
+
+  Serving config elsewhere: long80k 232.3 → 260.0, long128k 206.9 → 237.1, qwen-toolcall 276.6 → **303.9**,
+  qwen-patch 254.7 → 273.6, qwen-memory 217.5 → 228.0; two-turn qwen-toolcall 280.7 → 303.5 (turn 1) and
+  252.2 → 258.0 (turn 2). Prefill and TTFT unchanged. **Acceptance per draft** (depth 3, all verified):
+  draft 1 0.812 → 0.803, draft 2 after 1 0.530 → **0.802**, draft 3 after both 0.286 → **0.772**; a depth-3
+  round commits 2.94 tokens instead of 2.37.
+  **Depth (reruns S2 on the new block):** depth 2 + margins 268.0 / 263.1 / 260.8, depth 2 without 265.1 /
+  269.2 / 264.1, depth 3 + margins 0.5 / 1 / 4 264.0 / 268.6 / 258.5 (in-process): all three inside each
+  other's seed spread, so **the serving default stays depth 2 + margins 0.5 / 1**. Gated depth 3 no longer
+  loses (S2: −4 to −5 %) but does not win: the third draft adds 0.50 tokens for +2.3 ms (draft 0.42 + column
+  1.87), 0.22 tokens per ms against the round's 0.27. Depth 4 not built. The replay's oracle is 289.5 tok/s
+  against 267.9 for the best gate (+8 %; S3 found the oracle not predictable from margins on the old block —
+  not rechecked). **What it means for section K:** every ms taken off a window column now buys more; an
+  ungated third draft breaks even at a column of ≈ 1.4 ms (0.50 tokens ÷ 0.27 tokens per ms − 0.42 ms of
+  draft; today 1.87).
+- [x] M2 `host` Suffix thresholds on the new block. An MTP round on the Qwen workloads now commits 0.255
+  tokens per ms (old 0.238), suffix rounds 0.334 (0.326): the break-even of an 11.2 ms suffix round moves
+  from 2.66 to ≈ 2.86 tokens. C1's replay had answer text from 8 matched tokens at 2.77 and tool calls from
+  6 at 2.80 — both now just under it. Rerun `examples/suffix_replay.rs` for the per-k yields and move
+  `SuffixPolicy::AUTO` (`spec/suffix.rs`, its comment still quotes 0.242) only if the endpoint confirms.
+  Expected effect small (the marginal classes are a minority of the 281 suffix rounds).
+  **Host part done 2026-12-07 evening; the decision needs one card run.** The replay does not depend on the
+  MTP block and prints C1's table again: committed tokens of a 3-draft suffix round — answer k = 8+ 2.77
+  (3,422 positions), tool call k = 6 2.80 (5,763), k = 7 2.91 (4,871), k = 8+ 3.59 (97,073). Against
+  ≈ 2.86 the candidate is `[None, None, Some(7)]`, but both dropped classes miss the bar by 2–3 % on
+  traces of another model, and they are ≈ 9 % of the positions under the rule: a gain of a few tenths of
+  a percent at best, below the seed spread of an endpoint A/B. The logs of M1 cannot split suffix rounds
+  by match length (no token ids, no k). So the round log now carries `match_k` (0 = MTP round) and
+  `region` (`think` / `answer` / `call`, when a suffix policy runs) in the server and in
+  `examples/bench.rs`, and `tools/suffix-by-k.py <rounds.jsonl>` prints tokens per ms per region and match
+  length next to the MTP rounds of the same region. **Open (`card`):** the next `tools/bench-b7.sh` run
+  gives that table for free; change `AUTO` only for a class that is below its region's MTP rate there.
+  **Done 2026-12-07 22:25–22:35 (card runs from the desktop on the user's decision, level `high`, 0 kernel
+  amdgpu messages; `bench/results/M2-20261207/`, its README, `run.sh`, `analyze.py`): `AUTO` stays never /
+  8 / 6.** Instead of the region's average, each suffix round is held against the MTP time of **the same
+  tokens**: four servers in turn (`--no-suffix`, `--suffix auto`, `--suffix 3`, `--no-suffix` again) on
+  qwen-toolcall and qwen-patch × 30 seeds; speculation is exact, so all four give the same text on all 60
+  requests (new `text_hash` in `bench-endpoint`'s rows) and the round logs tile the same positions; a
+  round's MTP time = the MTP-only run's rounds over its positions, pro rata. Noise floor (second MTP run
+  against the first): 1.0000 (95 % 0.9985–1.0020). New `bench-endpoint --warm` (`cache_prompt: true`: all
+  but one prompt token reused, 3 ms of prompt time, a request ≈ 0.5–1 s) made 360 requests fit into 5
+  minutes. **65536 context, not 131072:** beside a desktop of 2.04 GiB the 131072 load was refused 0.106
+  GiB short (`refused-131072/`); the comparison is between rounds of one server, the absolute tok/s are
+  not B7's. Suffix time ÷ MTP time of the same tokens (< 1 = the suffix round wins; rounds, tokens per round):
+
+  | match | tool call | answer | thinking |
+  | --- | --- | --- | --- |
+  | 3 | 1.26 (216, 2.68) | 1.23 (29, 2.28) | 1.55 (110, 1.90) |
+  | 4 | 1.02 (108, 3.31) | 1.38 (11) | 1.52 (51, 2.02) |
+  | 5 | 1.27 (28, 2.64) | 1.96 (6) | 1.91 (51, 1.45) |
+  | 6 | **0.86** (44 under `auto`, 3.93; 15 under k ≥ 3: 0.86) | none | 2.03 (32, 1.00) |
+  | 7 | **0.86** (79, 3.96; 99: 0.84) | 1.57 (4) | 1.96 (28, 1.36) |
+  | 8+ | **0.90** (906, 3.77; 949: 0.95) | 2.02 (11, 1.09; 10: 1.83) | 1.04 (16, 3.19; 95 % 0.89–1.28) |
+
+  Tool calls: 6 is the right bar — k = 6 and 7 win by 14 % (intervals 0.83–0.88), more than 8+, where MTP
+  is itself good (0.296 tokens per ms in calls against 0.248 in thinking); 4 is break-even, 3 and 5 lose.
+  The replay's 2.80 tokens for k = 6 was the other model's traces: this model commits 3.93. Thinking: never
+  is right at every length. Answer 8+: 11 rounds, and 8 of them are not answer text but **the round after
+  `</tool_call>`**, which can only commit the end token (11.2 ms; an MTP round there 9.8); the 3 real ones
+  accepted 0, 0 and 1 draft. Too few to move the bar: the class costs +0.13 % here and has no copy-like
+  answer in these workloads. Endpoint, pooled tok/s (warm, 65536): MTP only 284.1 / 261.3, `auto` **295.8 /
+  267.4 (+4.1 % / +2.3 %**; on the old block C4 had +10 / +5 %: MTP caught up), flat k ≥ 3 279.8 / 248.5.
+  28.5 % of `auto`'s rounds are suffix rounds and commit 37 % of the tokens.
+  Found on the way: (a) the end-token round → tried, exact, not kept (table "Tried and dropped");
+  (b) the suffix index is built over the whole prompt inside the first round that may propose → C7;
+  (c) `--suffix K` has no regions, its round log says `answer` everywhere (`analyze.py` takes the region
+  from the `auto` run's round at the same position).
+- [x] M3 `host` llama.cpp cross-check of the CPU oracle's MTP on the new block: `refs/mtp_{chat,code,text}`
+  are dumps of the old block and their prompt ids were not stored. New dumps with
+  `tools/tensor-dump/mtp-dump` (keep the old ones renamed), then `crates/reference/examples/mtp.rs`. The
+  structure is unchanged, so this is a formality; `mtp_vs_reference` (GPU against the oracle) passed.
+  **Done 2026-12-07 evening (CPU only; `bench/results/M3-20261207/`).** New prompts of 26 / 58 / 27 tokens,
+  this time stored (`refs/mtp_*/ids.txt`, `prompt.txt`); the old dumps are `refs/mtp_*-20261204`.
+  llama.cpp-rounding mode: **drafts 1–3 equal on chat, code and text**, catch-up argmax 26/26, 58/58,
+  26/27, worst KL 2.9e-3. F32 oracle: drafts equal on all three, argmax 25/26, 58/58, 27/27, worst KL
+  3.7e-2. Control, the old block on the same prompts: F32 worst KL 0.85 and the text drafts differ (as
+  3.11 found on its chat prompt) — the new block is far less sensitive to activation rounding. The target
+  rows `h_nextn` differ from llama.cpp's by rel. L2 0.10–0.16 in both modes and on both blocks (the dumps'
+  `tgt_h.bin` are byte-equal old / new): a trunk-side difference that predates the update, not looked into.
+- Stale and not ours to edit: the comment block of `~/.config/llm/llama-swap.yaml` (old hash, 246 / 243 /
+  242 tok/s). The llama.cpp baseline of `research/00` (136 / 143 / 147) was measured with the old block;
+  G4 reruns it anyway.
+
+## K — GPU graph and kernels (guide pp. 7–8, P1; old 5.2, 5.4, 5.5, 5.7)
+
+Measured lesson (old 5.2): a step with every kernel family removed and all 629 barriers kept takes
+0.04 ms — dispatch count and barriers are not the cost; each mid-size mat-vec's own speed is. Fuse where a
+profile shows a stage is bound by its start-up or its loads, not to lower a count.
+Per layer today: mixer 2 dispatches, GDN 6, attention 11, MoE 12.
+**B8 (2026-12-07) put this section first:** routed experts 20–25 % and GDN 18–22 % of a round, attention
+12–22 % (rising with depth: `attn_topk` 0.4 / 0.6 ms at 20K / 64K), mixers 9–14 %. The round reads its
+bytes at 37–45 % of the roof; GDN (425 GB/s) and the mixers (276) are furthest from it, the routed
+experts (515) and the LM head (615) closest. Order by gain at the roof: K2 ≈ K3 > K4 > K5.
+**K1 (2026-12-07) refined it: K2 → K6 (4-column dense shape, then the routed `mvr_*` kernels) → K3 → K5;
+K4 first only for deep contexts.**
+
+- Per-column cost is now also the gate for wider windows (C5): a column past 4 costs ≈ 2.0 ms (dense
+  mat-vecs 0.6–0.75, the rest 1.36); suffix rounds of 8 columns pay below ≈ 1.25 ms.
+- [x] K1 `card` Dispatch trace of one verify round (from B8): per group dispatches, barriers and µs for
+  1 … 4 columns; pick the order of K2–K5 from it. **B8 gave 2 and 3 columns** (per-kernel µs and
+  dispatches in `profile.jsonl`, `timed_us`; 945 / 949 dispatches, 629 barriers); 1 and 4 columns:
+  `window_profile`. Barriers per family not split.
+  **Done 2026-12-07 22:36 (card run from the desktop with M2, level `high`, 0 kernel amdgpu messages;
+  `bench/results/K1-20261207/window_profile_groups.log`).** `Timings::barriers` (the recorder notes the
+  barrier count at every timestamp; timed recordings only) and a group per timed operation from the
+  recording order (`tests/window.rs` `groups`); `window_profile` prints per kernel and per group. ≈ 1.6K
+  tokens of context, 65536 F16 K/V, GPU µs per window with timestamps (untimed wall 6.04 / 7.24 / 8.56 /
+  10.30 ms):
+
+  | group | 1 col | 2 | 3 | 4 | per added column | dispatches | barriers |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | MoE (routed 1,071 → 3,006, router + route + combine 572 → 805, shared 88 → 82) | 1,731 | 2,405 | 3,062 | 3,893 | 721 (49 %) | 480 | 240 |
+  | GDN | 1,634 | 1,956 | 2,311 | 2,791 | 386 (26 %) | 180 | 150 |
+  | mixers | 933 | 1,107 | 1,306 | 1,478 | 181 (12 %) | 163 (166 at 4) | 163 |
+  | attention | 1,108 | 1,161 | 1,239 | 1,447 | 113 (8 %) | 110 | 70 |
+  | LM head | 470 | 488 | 565 | 605 | 45 | 1 | 1 |
+  | sampler | 86 | 130 | 134 | 177 | 30 | 3 (12 at 4) | 3 |
+  | PLE | 70 | 77 | 88 | 94 | 8 | 3 | 2 |
+  | **window** | **6,036** | **7,325** | **8,708** | **10,487** | 1,484 | 941 (953) | 629 |
+
+  The split inside the MoE is soft: dispatches between two barriers overlap, a timestamp charges the
+  time to whichever comes later (the shared expert's 200 dispatches show 88 µs). Dispatch and barrier
+  counts do not grow with the columns (only the sampler's and one combine). **Order for the section:
+  K2 (GDN, the largest group at 1–2 columns: `mv_q5_k` 806 µs, `gdn_delta_win` 267, `ssm_out` inside
+  `mv_q8_0`) → the routed kernels `mvr_iq4_xs` / `mvr_q4_k` under K6 (990 → 2,983 µs, 664 per added
+  column = 45 % of it; no K box named them) → K3 → K5; K4 first only for deep contexts (here top-k is 14 µs; B8:
+  0.4 / 0.6 ms at 20K / 64K).** **The fourth column is dearer than the third: +1,289 / +1,383 / +1,779 µs
+  for column 2 / 3 / 4**, and the surplus sits in the dense mat-vecs — `mv_q8_0` +81 / +110 / +274,
+  `mv_q5_k` +169 / +223 / +284, `mv_f32` +54 / +44 / +126 (the attention group, whose own kernels stay
+  flat, +53 / +78 / +208 through its projections) — not in the routed kernels (+626 / +679 / +688
+  together). Same picture in three runs of the profile. M1's break-even for an ungated third draft is a
+  column of ≈ 1.4 ms: a fourth column at the third's price would be there → K6, the 4-column shape of
+  the dense mat-vecs first.
+- [x] K2 `card` GDN (30 layers; qkvz Q5_K is 519 MB per token at 727 GB/s): min-term activation sums once per
+  input instead of per row — written by the producer of x, one 16-byte load per unit (old A6; done for
+  Q4_K in `mvr_q4_k`); `beta_alpha` inside the qkvz dispatch; conv + delta + gnorm in one tile-owning
+  kernel. (old 5.2, 5.5)
+  **Step 1 done 2026-12-07 23:00–23:05 except its endpoint number (card runs from the desktop on the
+  user's decision, level `high`, 0 kernel amdgpu messages; `bench/results/K2-20261207/`, its README,
+  `run.sh`): qkvz with the activations in registers, `kernels/mvd_q5_k.comp`.** The form of
+  `mvr_iq4_xs` with real columns: a lane owns one sub-block (32 columns of K) of a row — five 16-byte
+  loads, the four 5-bit quants of a word built in one shift / mask / or — keeps its 32 activations per
+  column and their sum (the min term, old A6) in registers and walks down the rows; 2 waves per row, 4 row
+  streams, halves joined through shared memory; `precise` sums, so a column is the same arithmetic at any
+  `NCOL`. Step and window both use it (`MatVec::dense_rows`; `MVD=0` = the skeleton, `MVD_RPG` = rows per
+  workgroup). **Gates:** `mvd_q5_k_host` (the kernel's arithmetic on the CPU against the f64 reference,
+  no GPU: 1.4e-8); `matvec_all_types` qkvz 2.25e-8 (worst of all types 9.5e-8); `mv_cols` 2 / 3 / 4
+  columns bit-identical to its 1-column calls, against the skeleton max |d| 1.4e-6 at |y| ≤ 2.19;
+  `gdn_vs_reference` out 1.0e-6, state 1.2e-6; `window_vs_steps` F16 and `KV_Q8=1` 0 of 2,400 positions
+  differ (run at 32 rows per workgroup; the rows' arithmetic does not depend on it).
+  **Cold chain, µs per layer for 1 / 2 / 3 / 4 columns** (min of 25, three runs each within 0.6):
+
+  | qkvz | 1 | 2 | 3 | 4 |
+  | --- | --- | --- | --- | --- |
+  | skeleton (`mv_q5_k`, 16 lanes per row) | 23.7 | 27.3 | 34.3 | 39.0 |
+  | rows, 16 per workgroup | 21.6 | 23.1 | 25.3 | 28.6 |
+  | rows, 32 | 23.3 | 24.1 | 23.6 | 26.4 |
+  | **rows, 64 (default)** | **20.6** | **21.0** | **22.0** | **24.9** |
+  | rows, 128 | 20.5 | 21.7 | 24.2 | 27.2 |
+
+  One column 729 → 840 GB/s; an added column 3.6 / 7.0 / 4.7 → 0.4 / 1.0 / 2.9 µs. **Window (`window_profile`,
+  two runs each, interleaved):** the kernel 808 / 977 / 1,194 / 1,478 → 710 / 736 / 749 / 964 µs; GDN
+  group 1,632 / 1,966 / 2,316 / 2,798 → 1,527 / 1,716 / 1,874 / 2,287; all kernels 6,030 / 7,345 /
+  8,635 / 10,470 → 5,940 / 7,143 / 8,229 / 9,999 (an added column 1,480 → 1,353); **untimed wall 5.97 /
+  7.26 / 8.55 / 10.28 → 5.93 / 6.94 / 8.13 / 9.77 ms (3 columns −0.42 ms = −4.9 %)**. At 32 rows per
+  workgroup `hc_up_q6_k` reads 345 → 420–453 µs for 1–2 columns and the 1-column wall gains nothing
+  (5.93–6.06); not at 16 / 64 / 128 — not looked into.
+  **Through the endpoint (23:11–23:18, `endpoint.sh`, `analyze.py`; same conditions):** first the gates on
+  the shipped shape — `window_vs_steps` 0 of 2,400 positions differ, `greedy_vs_reference` 768 / 768
+  argmax equal, 0 near-ties, worst KL 9.9e-4 — then four servers in turn on one build (`MVD=0`, new, new,
+  `MVD=0`; serving config, 65536 context as in M2, `--warm`, 5 seeds; not B7's protocol, so compare
+  inside the run). Both repeats give the same text on all 25 requests and tok/s within 0.3 %. Old → new,
+  mean of the two servers:
+
+  | | copy | long | reason | qwen-toolcall | qwen-patch |
+  | --- | --- | --- | --- | --- | --- |
+  | median tok/s | 250.6 → 261.0 | 257.6 → 266.5 | 253.3 → 254.2 | 293.8 → 305.6 | 271.5 → 282.2 |
+  | pooled tok/s | 252.1 → **262.9** | 252.4 → **264.5** | 247.1 → **256.9** | 296.3 → **308.6** | 270.0 → **275.3** |
+  | round, ms | 8.96 → 8.62 | 9.64 → 9.29 | 8.94 → 8.60 | 10.23 → 9.82 | 9.97 → 9.53 |
+  | same text, old = new | 0 / 5 | 0 / 5 | 0 / 5 | 5 / 5 | 4 / 5 |
+
+  **A round is 3.6–4.4 % shorter (trunk wait −0.36 … −0.48 ms), pooled decode +4.0 … +4.8 % on copy /
+  long / reason and +4.2 % on qwen-toolcall.** The kernels sum in different orders, so sampled texts part
+  (last bits of the logits): `reason`'s median of five other texts moves by +0.4 % only while its rounds
+  (1,159 in both, by chance) are 3.8 % shorter; qwen-patch has one other text with fewer tokens per round
+  (2.69 → 2.62), hence +2.0 % pooled against +3.9 % median. GTT grows by workload in all four servers
+  alike (353 → 1,945 MiB: parked sequences and checkpoints, `Heap::Host`). The B7 protocol number
+  (131072, cold) is not measured: the next `tools/bench-b7.sh` run gives it.
+  **`beta_alpha` inside the qkvz dispatch: not built.** Its own dispatch runs beside qkvz (no barrier
+  between them) and costs 0.4 µs per layer by timestamp (`gdn_vs_reference`, hot) — ≤ 12 µs per window.
+  **conv + delta + gnorm, bound from the same profiles:** `gdn_conv_win` 62 / 91 / 114 µs and `gdn_gnorm`
+  96 µs per window for 1 / 3 / 4 columns (≈ 160–215 µs, ≈ 2 % of a round) is all a fusion can remove;
+  `gdn_delta_win` (261 / 410 / 484) is state traffic and arithmetic that stay. One kernel that owns a
+  head needs 16 workgroups (q and k of a key head serve two value heads, and the conv window is committed
+  in place) — too few for 96 compute units. Cheaper routes to the same end: (a) the conv as the epilogue
+  of `mvd_q5_k` at 128 rows per workgroup (= one head: lane t then holds channel t exactly as
+  `gdn_conv` does) — but 128 costs 2.2 µs per layer at 3 columns against 64, about what the conv
+  dispatch costs; (b) the gated norm as the prologue of a rows-walking `ssm_out` kernel (Q8_0, K 4096: a
+  lane owns one block = 32 channels, a head = 4 lanes), which is K5's register form for `ssm_out`
+  (≈ 390 µs per window against a roof of 290) with `gdn_gnorm` folded in. (b) changes the summing order
+  of the norm, so the plain step has to run the same kernel. Next: (b), measured on its own.
+  **(b) measured 2026-12-07 23:39–23:49 (card run from the desktop on the user's go-ahead, level `high`,
+  590 s, 0 kernel amdgpu messages; `bench/results/K2b-20261207/`, its README, `run.sh`): the fusion is
+  dropped; the register form of `ssm_out` / `attn_output` alone takes 1.4 % off a 3-column window and
+  passes every exactness gate. Default since the second run (below); K2 closed.**
+  Built: `kernels/inc/rows_q8_0.glsl`, the row walk for Q8_0 with K 4096 — a lane owns one block (34 B,
+  32 columns of K) of a row and keeps its 32 activations per column in registers; 128 lanes = 4 waves per
+  row, one or two row streams (workgroup of 128 or 256 threads), 8 … 64 rows per workgroup; odd blocks sit
+  2 bytes off the 4-byte grid, so a lane loads the 9 aligned words over its block and shifts by 16 bits
+  where its block is even. On it `mvd_q8_0.comp` (a plain mat-vec; `MVD=q5_k,q8_0`, shape `MVD8_RPG` /
+  `MVD8_WG`, default 16 / 256) and `gdn_out_q8_0.comp` (the gated norm as the prologue, the window's
+  store copy as the epilogue: 5 dispatches and 3 barriers per layer instead of 6 and 4; a head = 4
+  neighbouring lanes, y never written to memory, every workgroup computes it again from o and z).
+  **Gates.** Host: `mvd_q8_0_host` 6.7e-9 against f64. Fused kernel, all 8 shapes (`gdn_out_fused`):
+  4.2e-8 against the f64 norm + mat-vec, 2–4 columns bit-identical to 1-column calls, store exact.
+  `mvd_q8_0`: `matvec_all_types` 1.0e-8; `mv_cols` at 4 shapes 2 / 3 / 4 columns bit-identical, against
+  the skeleton max |d| 3.6e-7 at |y| ≤ 2.27 (`ssm_out` and `attn_output`); `gdn_vs_reference` out 1.0e-6,
+  state 1.2e-6 (as before); `window_vs_steps` F16 and `KV_Q8=1` 0 of 2,400 positions differ;
+  `greedy_vs_reference` 768 / 768 argmax equal, 0 near-ties.
+  **GDN output (norm + mat-vec), cold chain, µs per layer for 1 / 2 / 3 / 4 columns** (min of 25):
+
+  | | 1 | 2 | 3 | 4 |
+  | --- | --- | --- | --- | --- |
+  | `gdn_gnorm` + `mv_q8_0` (16 lanes per row) | 13.5 | 15.0 | 16.6 | 18.4 |
+  | **`gdn_gnorm` + `mvd_q8_0`, 16 rows / 256 threads** | **12.8** | **13.6** | **14.8** | **16.0** |
+  | fused, 8 / 128 | 12.0 | 13.8 | 15.4 | 16.6 |
+  | fused, 16 / 128 | 12.0 | 13.5 | 15.4 | 17.4 |
+  | fused, 16 / 256 | 12.0 | 13.9 | 15.8 | 18.5 |
+  | fused, 32 / 256 | 11.7 | 13.7 | 15.3 | 17.2 |
+
+  (fused 8 / 256: 12.2 … 20.9; 32 / 128: 15.5 … 23.9; 64 / 256: 16.8 … 27.8; 64 / 128: 27.3 … 42.1 —
+  32 workgroups leave compute units idle.) The mat-vec alone (`mv_cols`): `ssm_out` 11.7 / 13.3 / 14.9 /
+  16.6 → 11.1 / 11.9 / 13.1 / 14.2 at 16 / 256, 11.0 / 12.0 / 12.5 / 13.6 at 8 / 128, 10.8 / 11.3 / 12.5 /
+  14.3 at 16 / 128, 11.4 / 13.2 / 15.5 / 15.3 at 8 / 256; `attn_output` (10 layers = 89 MB, inside the
+  Infinity Cache: not cold) 6.4 / 8.0 / 10.2 / 12.3 → 6.4 / 8.2 / 10.0 / 11.6 at 16 / 256, **5.2 / 6.3 /
+  7.8 / 9.2 at 8 / 128**, 5.3 / 6.5 / 8.2 / 9.9 at 8 / 256, 7.3 / 9.0 / 10.3 / 12.0 at 16 / 128.
+  **Window (`window_profile`, two passes, 10 configs interleaved; µs per window by timestamps):**
+  `ssm_out` 389 / 416 / 506 / 599 → 359 / 390 / 428 / 472 on `mvd_q8_0` (16 / 256), `attn_output` 135 /
+  168 / 190 / 215 → 132 / 140 / 149 / 158; `gdn_gnorm` 97 at any column count. The fused kernel 432 /
+  510 / 582 / 654 against 456 / 487 / 525 / 566 for the two dispatches on `mvd_q8_0`: **24 µs better at
+  one column, 23 / 57 / 88 µs worse at 2 / 3 / 4** — a column of the prologue (o and z loaded and the norm
+  computed in each of 128–256 workgroups) costs ≈ 2.5 µs per layer against 1.2 in the plain walk, more
+  than the dispatch and barrier it saves. Untimed wall, 1 / 2 / 3 / 4 columns: old 5.91 / 7.02 / 8.03 /
+  9.73 ms; **`mvd_q8_0` 5.87 / 6.94 / 7.92 / 9.52 (3 columns −1.4 %, 4 columns −2.1 %)**; fused without
+  `mvd_q8_0` 0.998 … 1.013 of old at 3 columns over the four shapes, with it 0.991 … 1.014 (`choose.txt`).
+  **Through the endpoint (`MVD=q5_k,q8_0` against the default, four servers in turn, 65536, warm, 5
+  seeds; `analyze.txt`):** a round 1.2–1.5 % shorter on reason / qwen-toolcall / qwen-patch (trunk wait
+  −0.10 … −0.15 ms), pooled decode reason 255.9 → 259.4 (+1.4 %), **qwen-toolcall 307.7 → 312.3 (+1.5 %,
+  same text on 5 / 5)**, qwen-patch 274.8 → 278.7 (+1.4 %, 4 / 5). copy and long give other texts with
+  other tokens per round (2.27 → 2.36 and 2.46 → 2.39), so their tok/s (+3.9 % and −1.8 %) are not the
+  kernel; both repeats of each config give the same text on 25 / 25. During the first new server the
+  card held 0.8 GiB more (22.5 → 23.3 GiB, the desktop): its copy rounds are 1.7 % longer than the
+  second's.
+  **Left open by that run:** (1) the distance to the oracle in `greedy_vs_reference` moved more than in
+  step 1 — worst KL reason 9.9e-4 → 1.0e-2, copy 3.5e-6 → 1.5e-3, code 5.6e-5 → 1.2e-6; median logits
+  rel-L2 copy 2.9e-4 → 3.1e-3 — and `attn_output` on the new kernel had only been compared with the
+  skeleton on one layer; (2) 8 / 128 was the better shape in the cold chains and measured in the window
+  only under the fused kernel.
+  **Second run, 2026-12-07 23:59 – 2026-12-08 00:03 (same conditions, 238 s, 0 kernel amdgpu messages;
+  `run2.sh`, `run2/`): both settled, `q8_0` is in the default `MVD` set at 16 rows / 256 threads
+  (`MVD=q5_k` = the skeleton for the two matrices).** (1) `mvd_q8_0_layers`: the kernel against f64 on
+  every matrix it serves, 4 columns (uniform, a few large activations, mostly zeros, small) × 2048 rows —
+  30 `ssm_out` worst 8.8e-8, 10 `attn_output` worst 8.4e-8, the same digits at all four shapes (a row's
+  arithmetic does not depend on the shape). `attn_vs_reference` (800 tokens) without and with the kernel:
+  every printed number equal (out-vs-oracle 8.9e-5, gated 7.3e-5, the same 4,579 / 4,347 / 123 f16 cache
+  entries off the rounded oracle). So no matrix is computed wrongly, and the greedy numbers are the
+  trajectory: the sums differ in the last bits, somewhere a routing or top-k choice falls the other way,
+  the recurrent state carries it (they moved as much between earlier builds: copy 1.2e-4 at L1, 3.5e-6
+  at step 1). That last step is by elimination, the position of the change was not looked for.
+  (2) Window, `MVD=q5_k,q8_0`, three passes interleaved with old (`run2/choose.txt`), untimed wall for
+  1 / 2 / 3 / 4 columns: old 5.90 / 7.03 / 8.05 / 9.74 ms; 8 / 128 5.87 / 6.91 / 7.89 / 9.53; 16 / 128
+  5.86 / 6.89 / 7.90 / 9.51; **16 / 256 5.84 / 6.91 / 7.92 / 9.54 (−1.6 % at 3 columns, −2.1 % at 4)**;
+  8 / 256 5.89 / 6.98 / 8.03 / 9.56. 8 / 128 is 0.42 % under 16 / 256 with passes 0.05–0.14 ms apart:
+  below the 0.5 % set beforehand, so the shape that ran the gates and the endpoint stays.
+  **K2 as a whole:** a 3-column window 8.55 → 7.92 ms (−7 %) with step 1 and (b). Left for other boxes:
+  `ssm_out` alone is at 11.1 µs per layer cold against ≈ 9.7 for its bytes (K6);
+  `gdn_delta_win` 260–470 µs per window is state traffic (R1); the shared expert's Q8_0 mat-vecs (K 2048
+  and 512: other shapes, 382–550 µs per window in `mv_q8_0`) are K5's.
+- [x] K3 `card` MoE: `moe_route` writes the hit-list metadata the expert kernels need; shared expert gate / up
+  on one activation load; `moe_combine` folded into the down epilogue. Dropped before: gate + up + SwiGLU
+  in one kernel, route by rank. (old 5.2)
+  From K6 (third run): the routed kernels are bound by their instructions (165 per row and wave for
+  gate / up, of them 40 the dot), and the shared read lost only because its row loop computes all NCOL
+  columns for every workgroup. One loop per hit count, chosen outside the row loop, keeps the sharing
+  (−7 / −16 µs per layer at 3 / 4 columns in gate + up) without that: ≈ −22 % instructions at 3 columns
+  by the block sizes. Gate: `mv_cols` (the same bits as the 1-column kernel).
+  **Shared read with one row walk per hit count: built, exact, not faster — the default stays a read
+  per column (card run 2026-12-08 01:35, from the desktop on the user's go-ahead, 56 s, 0 kernel amdgpu
+  messages; `bench/results/K3-20261208/`).** `mvr_iq4_xs` / `mvr_q4_k` now take their row walk from
+  `inc/mvr_*_walk.glsl`, instantiated for one and for two columns; `main` picks by the hit count outside
+  the loop (1 → one column, 2 → two at once, 3 → two and then one, 4 → two and two; a second pass reads
+  the rows again). Checked without the card (`tools/shaderstats.sh`): **the 1-column kernels compile to
+  the same code as before, instruction for instruction** (plain steps and the default cannot have
+  changed); row loop 165 / 189 instructions for one / two columns in gate / up; `mvr_q4_k` keeps 16
+  waves per SIMD at every `NCOL`, `mvr_iq4_xs` 12 from `NCOL` 2 on (was 12 / 9 / 8). `mv_cols` with
+  `MVR_DEDUP=1`: experts with 1, 2, 3 and 4 hits bit-identical to the 1-column kernel (the only gate
+  that ran on this form). **Cold chains** (8 / 13 / 17 / 21 distinct experts, µs per layer, 1 … 4
+  columns), a read per column → shared: gate + up 12.7 / 23.0 / 27.7 / 34.8 → 12.4 / 21.6 / 25.7 / 31.9
+  (−6 … −8 %; the old shared form: 32.5 / 44.2 at 3 / 4), down 7.7 / 11.4 / 14.9 / 18.3 → 7.7 / 11.7 /
+  14.6 / 17.2. **Window (`window_ab`, two processes), shared − base: +47 / +6 µs at 2 columns, +216 /
+  +83 at 3, −38 / −80 at 4** (the old form: +100 / +430 / +570): the rule (3 columns at least 0.5 %
+  shorter in both) fails, so no further gates and no endpoint run. The estimate above was wrong twice:
+  the chains give a third of it, because with fewer instructions the kernels meet their memory floor
+  (17 distinct experts = 18.9 MB of gate + up per layer in 25.7 µs = 736 GB/s; the instructions bound
+  them only upward), and the window gives none of it at 2–3 columns — real rounds have ≈ 2 experts per
+  layer that three columns share (B5: 12.7 / 17.0 distinct), whose workgroups take the second pass; why
+  the window loses what the chain gains was not separated. The kernels stay behind `MVR_DEDUP=1`.
+  **`moe_route` in one pass: built, exact, slower — dropped (second run 01:41, `run2.sh`, `run2/`; 42 s,
+  0 kernel amdgpu messages).** Every thread read all 256 logits, counted those before its own in the
+  order (logit descending, index ascending) = its rank, and took their maximum on the way; the sum of
+  the exponentials as before: 3 workgroup barriers instead of 37. `moe_route_scan`: ids and weights of
+  4 columns bit for bit on six logit sets (ties, all equal, ±0, wide), ids against a CPU sort. Alone in
+  hot chains the round-by-round kernel takes **2.9 µs per dispatch, the one-pass form 5.4** (64 loads
+  and ≈ 2,000 instructions per thread cost more than 34 barriers); window +142 … +325 µs at every
+  column count in two processes. Removed from the tree (`run2/tree.patch`, `run2/window_ab.rs`). The
+  5.2 µs that the per-dispatch timestamps show for `moe_route` are 2.9 when it runs alone: the kernel is
+  116 µs per window (40 × 2.9), of which a dispatch floor of 0.8 stays.
+  **Not built, bounded from the profiles:** the shared expert's gate / up on one activation load — the
+  whole shared family costs 76–176 µs per window by ablation (K6, third run), a fused pair could save
+  a part of that, with other result bits (its register form is K5's); `moe_combine` folded into the
+  down epilogue — 88–107 µs per window by timestamps (2.4 µs hot per dispatch; timestamps overstate
+  dependent small kernels, as they did for `moe_route`), and the down kernel's workgroups each own one
+  slot, not the eight a combine needs. Both under 1 % of a window. **K3 closed without a gain:** the
+  routed experts keep the form of K6 (a read per column), which reads its distinct bytes at ≈ 690 GB/s
+  in the chains; what is left above their memory floor is ≈ 0.1–0.2 ms per 3-column window.
+- [x] K4 `card` Attention: top-k is one workgroup (33–59 µs per layer, 10 layers per token) → select in
+  parallel; `attn_combine` runs serially over the chunks (15–24 µs). (old 5.2)
+  **Offline part, 2026-12-08 (no card time; `bench/results/K4-20261208/run.sh` is the card run).** Reading
+  the first top-k: thread 0 walks the 256 bins of each of the 4 radix passes in a row (one shared load and
+  a compare per bin, ≈ 33 µs already at nv 649 = old 5.2's number), every pass re-reads the scores from
+  memory, and the 8-bit top digit puts nearly all keys into 2–3 bins (shared atomics on one address).
+  The first combine walks the chunks twice with one dependent load per step. New forms, meant to give the
+  same bits (same threshold key, same tie rule, same summation order): `attn_topk` loads each thread's
+  contiguous ≤ 32 keys once into registers (nv ≤ 32,768 = context 131072, asserted in
+  `AttnKernels::record_topk`; loads in groups of 8 under a workgroup-uniform condition, index clamped,
+  since a guard per load compiled to a branch and a wait each), selects in 3 passes of 11 / 11 / 10 bits,
+  finds the digit with a workgroup scan over the bins (thread t holds 2 bins), and compacts with one scan
+  of the two counts packed in 16-bit halves. `attn_combine`: thread c loads chunk c's m and l, the
+  workgroup takes the max, e_c goes to shared memory (−1 = empty chunk), and the sums run in chunk order
+  with the acc loads 11 at a time (index clamped; 11 loads before the first wait in the compiled code).
+  No spill (`tools/shaderstats.sh`: 96 VGPRs, LDS 9,216 / 3,072 B). The first forms stay as
+  `kernels/xp_attn_{topk,combine}.comp` (`ATTN_XP=1`, `AttnKernels::with_xp`); decode and prefill record
+  both through `record_topk` / `record_combine`. Test `--test attn attn_xp_same_bits`: top-k at nv 513 …
+  32,768 × 7 score distributions (spread, 8 levels, all zero, few positives, ascending, descending,
+  random bit patterns) × 1–4 columns, new = first form bit for bit = `top_k`; combine with 1 … 33 filled
+  chunks (NaN in the empty ones) × 1–4 columns, bit for bit and against f64; then hot chains of both.
+  Not built: a top-k across several workgroups — with the serial walk gone, one workgroup should be a few
+  µs; only if the card says otherwise. Side note: `tools/lint-lines.sh` fails at HEAD on
+  `crates/engine/src/matvec.rs` (405 lines, from K5), and `cargo fmt` reformats three of K5's files.
+  **Card run 2026-12-08 14:53–15:05 (from the desktop on the user's go-ahead, level `high`;
+  `bench/results/K4-20261208/`, `run.sh`). Stopped after the endpoint's second server by one display-side
+  amdgpu line (`REG_WAIT timeout … dcn32_program_compbuf_size` + HDR metadata, no ring timeout or reset);
+  the control servers new2 / old2 did not run.** **Bits:** 224 top-k cases (7 distributions × 8 positions,
+  nv 513 … 32,768, × 1–4 columns) and 48 combine cases: new = first form bit for bit = the CPU rule
+  (combine vs f64 1.7e-7). Gates with the new kernels pass with the earlier numbers: attention vs oracle
+  (2600 tokens, 6038 active selections, 2 boundary swaps vs the oracle as in old 5.2), window = steps (F16,
+  Q8_0), prefill = steps, greedy = oracle 768/768. **Hot chain, µs per dispatch at 1 / 4 columns** (three
+  passes within 0.1): top-k nv 649: 25.9 / 39.7 → **9.6 / 8.3**; nv 5,000: 34.0 / 43.4 → **9.9 / 8.9**; nv
+  16,383: 49.9 / 55.4 → **11.7 / 11.0**; nv 32,767: 92.5 / 94.4 → **16.4 / 15.8**; combine 14.1 / 16.5 →
+  **3.4 / 3.5**. **Depth (`round_profile`, xp / new / new2 / xp2, µs per round, per-dispatch timestamps):**
+  window `attn_topk` 379–393 → 138–139 at 20K, 600–627 → 163–167 at 64K; window `attn_combine` 158–168 →
+  55–58; draft `attn_topk` at 64K 58 / 112–120 → 16 / 33 (2 / 3 columns). Window GPU per round −479 / −402
+  µs at 20K (2 / 3 columns), −398 / −488 at 64K; draft GPU −28 … −93; round wall −428 … −566 µs.
+  **Endpoint, 131072, warm, 5 seeds, old (`ATTN_XP=1`) → new, pooled decode tok/s:** copy 295.9 → 300.0
+  (+1.4 %), long 273.8 → 297.6 (**+8.7 %**, round 8.72 → 8.03 ms), reason 276.2 → 283.7 (+2.7 %),
+  qwen-toolcall 338.2 → 356.4 (+5.4 %), qwen-patch 300.1 → 317.9 (+5.9 %); same text on 25 / 25. One pair
+  without the drift control, but the gain follows depth as the profile says. The new forms are the default.
+- [x] K5 `card` Mixer remainder: ≈ 6.4 µs per `hc_down` dispatch that no longer moves with the dot; the pair
+  costs 7.5 µs more than its parts (not understood); register form for `mv_q8_0` in the window (`ssm_out`,
+  shared expert: 947 µs over 220 dispatches) and for `hc_up` Q8_0 / Q5_K.
+  (`ssm_out` and `attn_output` done in K2 (b), `mvd_q8_0`; the shared expert's shapes remain.)
+  From K6 (third run): the Q8_0 skeleton with K 2048 at half its lanes (8 for `attn_q`, 16 for the
+  shared gate / up and `attn_k` / `attn_v`) takes 0.25 ms off a 4-column window and costs 0.05 ms at 1–2
+  columns. Build it with two partial sums per lane, joined as the first xor-shuffle step does: the
+  bits of the 32-lane tree, so the lanes may follow the column count (4 columns only).
+  **Offline part, 2026-12-08 (no card time; `bench/results/K5-20261208/run.sh` is the card run).**
+  (a) **The ≈ 6.4 µs per `hc_down` are memory round trips in a row.** Its compiled code
+  (`tools/shaderstats.sh` with `SHADERSTATS_ASM`) waits `vmcnt(0)` 8 times in the prologue (the
+  `if (comb)` around each 16-byte load of `outv` became one branch per load) and then once per row of the
+  walk (one row requested ahead, ≈ nothing to compute in between); 44 workgroups of 8 waves are ≈ 2 waves
+  per SIMD, so no other wave hides the latency. `hc_up_q6_k` does the same with its 4 rows (each row's
+  loads wait for the previous row's shuffles and shared store) and its inject copy at the start (a wait
+  for `fin` before the first weight load). New forms, same arithmetic term for term and in the same
+  order: `hc_down_q8_0` loads all rows of its group (`RPG`, spec constant 2, `HC_DOWN_RPG`, default 6 =
+  44 workgroups for 260 rows) and r / outv / gamma (outv from r's address when there is no combine) in
+  one block, 42 loads before the first wait at one column; `hc_up_q6_k` loads its 4 rows and the
+  epilogue's inputs before anything waits and copies the inject logits last. No spill at 1–4 columns
+  (192 / 192 / 256 / 256 VGPRs for `hc_down` at 6 rows; 7 and 8 rows spill at 4 columns). The first
+  forms stay as `kernels/xp_hc_*.comp` (`HC_XP=1`; `HcShape`, `Decoder::set_hc_shape`). Test:
+  `--test hc hc_xp_same_bits` (fin, residual, mixed, inject bit for bit, 81 mixers × 1–4 columns ×
+  combine × 4 … 8 rows per workgroup; then cold and hot chains of each form — the hot pair against its
+  parts is the "7.5 µs more than its parts" question).
+  (b) **Virtual lanes in the skeleton** (`VLPR`, spec constant 4 of `inc/matvec.glsl`): a lane stands in
+  for VLPR / LPR lanes of the wider form, sums each one's units in that lane's order and joins them as
+  that form's xor shuffles would. `virtual_lanes_host` (CPU, f32, 20,000 rows of mixed magnitudes): bit
+  for bit. Side result of the same algebra: the plain 16-lane loop over a 32-unit row (aₗ + aₗ₊₁₆, then
+  shuffles) already *is* the 32-lane form, so `attn_q` at 16 lanes has the bits of 32. `MV_NARROW`
+  (syntax of `MV_RULES`) from `MV_NARROW_COLS` (default 4) columns on; gate `--test matvec
+  mv_virtual_lanes` (each narrow shape's 1–4 columns = the own form's 1-column bits, then chains).
+  `window_ab` runs the K5 configs by default (`AB_SET=k6` = K6's). Not built: the register form of
+  `hc_up` Q8_0 / Q5_K — it serves only `output_hc` (once per window) and the MTP block's `hc_head`.
+  **Card run 2026-12-08 02:02–02:03 (from the desktop on the user's go-ahead, 55 s, level `high`, 0 kernel
+  amdgpu messages; `bench/results/K5-20261208/`, `run.sh`; a first start stopped after 14 s on a test bug
+  — the MTP mixers are Q5_K — before any comparison failed).** **Bits:** 2,592 cases (81 mixers × combine
+  × 1–4 columns × 6 / 4 / 5 / 8 rows) fin, residual, mixed and inject equal to the first forms; every
+  `MV_NARROW` shape (11) at 1–4 columns equal to its own form's 1-column calls. **Cold chain, µs per
+  mixer for 1 / 2 / 3 / 4 columns** (80 block mixers, minimum of 25, three passes within 0.15): first
+  forms 10.4 / 12.2 / 14.8 / 17.0; new at 6 rows 8.6 / 10.7 / 12.9 / 14.5, **4 rows 8.4 / 10.1 / 11.9 /
+  13.6**, 5 rows 8.6 / 10.4 / 12.5 / 14.0, 8 rows 9.0 / 11.0 / 13.4 / 15.6. **Hot chain** (one mixer ×
+  100): part A 5.3 → 3.1 (6 rows) → 2.7 µs (4 rows), part B 3.35 → 2.75, the pair = its parts within
+  0.1 µs in every form — TODO 5.5's "7.5 µs more than its parts" does not reproduce on this build.
+  `MV_NARROW` chains (µs per matrix, own → narrow, 1 / 4 columns): `attn_q` 21.7 / 35.1 → 8×128 20.6 /
+  26.6, 4×256 20.9 / 27.0, 8×256 20.5 / 28.0; shared gate / up and `attn_k` / `attn_v` 1.70 / 4.6 →
+  16×64 2.05 / 3.4 (8×64 worse); shared down 1.54 / 2.6 → every narrow shape slower.
+  **Window (`window_ab`, two processes, GPU µs, difference to base inside the rounds; base = new at 6
+  rows):** base 5,873 / 6,862 / 7,521 / 9,022; first forms +70 / +69 / +69 / +132 and +76 / +58 / +32 /
+  +138; 4 rows −43 / −103 / −91 / −4 and −65 / −128 / −86 / −124; 5 rows −26 … −148; narrowA (8×256,
+  16×64) at 4 columns −63 / −144, narrowB (4×256, 8×64, shared down 4×256) −57 / −232. **The rule (first
+  forms ≥ 0.5 % above base at 3 columns in both processes) failed: +0.92 % and +0.42 %**, so no gates and
+  no endpoint ran. Noise of this A/B: narrowB runs base's kernels at 1–3 columns and shows +29 / −60 µs
+  at 3. Second run prepared (`run2.sh`, `decide2.py`: base = 4 rows, against the first forms, 3 rows,
+  narrowA / B, 16 rounds per process, the same rule).
+  **Second run 02:06–02:11 (same conditions; `run2/`, `run2.sh`, `decide2.py`; a first start stopped after
+  18 s: 16 rounds need more than the 6,000 prompt tokens `window_ab` took, now 12,000): the new kernels
+  at 4 rows per workgroup and narrowB are the defaults (`HcShape::DEFAULT.down_rpg = 4`,
+  `Shapes::DEFAULT.narrow`; `HC_XP=1` = the first forms, `MV_NARROW=` = no narrow shapes).** Window, GPU µs,
+  base (new, 4 rows) 5,834 / 6,859 / 7,543 / 9,015 and 5,827 / 6,840 / 7,518 / 9,002; **first forms
+  +146 / +117 / +155 / +253 and +123 / +121 / +152 / +253 (+2.0 % at 3 columns in both, +2.1 … 2.5 % at
+  one)**; 3 rows −119 / −93 at 3 columns but +26 / +7 at one (rule: not adopted); narrowA at 4 columns
+  −116 / −26 (fails), **narrowB −178 / −96 (−2.0 / −1.1 %)** — though in the chains its shared-down part
+  (8 → 4 lanes) is slower at every column count (2.6 → 3.3 µs at 4); the rule took the list as written.
+  The mixers' ablation cost: 856 / 776 / 903 / 1,061 and 723 / 760 / 887 / 930 µs (K6: 94 / 79 for the
+  fourth column alone). **Gates with `HC_DOWN_RPG=4` and narrowB:** `hc_fused_vs_reference` 2.0e-7 /
+  2.7e-7 / 3.7e-7 (as before); `hc_fused_cols` 16 cases bit-identical, cold chain 8.48 / 10.09 / 11.84 /
+  13.60 µs per mixer; `window_vs_steps` F16 and `KV_Q8=1` 0 of 2,400 positions differ (windows up to 4
+  columns: narrowB ran); `greedy_vs_reference` 768 / 768 argmax equal, 0 near-ties, worst KL reason
+  1.0e-2, copy 1.5e-3, code 1.2e-6 — K6's numbers, the same bits. **The endpoint did not run:** the
+  script's check stopped on two kernel lines at 02:10:59, "VM memory stats for a desktop client … is non-zero
+  when fini" (a desktop client exiting; no reset, timeout or ring message). `run3.sh` = that endpoint part alone
+  (old = `HC_XP=1` against the new defaults).
+  **Third run 2026-12-08 13:26–13:30 (from the desktop on the user's go-ahead, 205 s, level `high`, 0
+  kernel amdgpu messages; `run3.sh`, `run3/`): the endpoint, old = `HC_XP=1` against the new defaults,
+  four servers in turn old / new / new2 / old2, serving config at 131072 (the load fitted beside the
+  desktop), Q8_0 K/V, warm, 5 seeds.** The same text on 25 / 25 requests old = new, old = old2, new =
+  new2, so tok/s compare directly (tokens per round equal per workload). Both servers of a kind pooled:
+
+  | | copy | long | reason | qwen-toolcall | qwen-patch |
+  | --- | --- | --- | --- | --- | --- |
+  | pooled tok/s | 294.3 → **302.3** | 274.5 → **284.8** | 277.9 → **284.8** | 338.8 → **341.3** | 300.7 → **305.4** |
+  | round, ms | 8.02 → 7.81 | 8.70 → 8.38 | 7.96 → 7.77 | 8.94 → 8.88 | 8.74 → 8.61 |
+
+  **Pooled decode +0.7 … +3.8 %** (median new / old +1.7 … +3.5 %; trunk wait −0.13 … −0.32 ms per
+  round). qwen-toolcall's small gain is new2 alone (336.9 against new's 345.7, a round 0.23 ms longer):
+  drift between servers of the same build is that large there. Not B7's protocol (cold): compare inside
+  the run. **K5 as a whole:** the mixer pair 10.4 → 8.4 µs per mixer at one column in cold chains, a
+  3-column window −2.0 % in `window_ab`, 4-column windows another −1 … −2 % from narrowB; the "pair
+  costs more than its parts" of old 5.5 does not reproduce. Not built: the register form of `hc_up`
+  Q8_0 / Q5_K (once per window plus the MTP head), the shared expert's gate / up on one activation load
+  (K3: under 1 % of a window).
+- [x] K6 `card` Dense mat-vecs to the roof and the shape sweep per kernel (lanes per row, workgroup size,
+  wave32 / 64, VGPR budget) at level `auto` and `high`. Reject shapes that spill. (old 5.5, 5.7)
+  From K1: start with the 4-column form of `mv_q8_0`, `mv_q5_k`, `mv_f32` (the fourth column costs
+  ≈ 0.4 ms more than the third; `RADV_DEBUG=shaderstats` for spilled VGPRs at `NCOL` 4), then the
+  routed kernels `mvr_iq4_xs` / `mvr_q4_k` (664 µs per added column, ≈ 55 % of the roof on the bytes a
+  second column adds).
+  **Offline part, 2026-12-08 (no card time).** `tools/shaderstats.sh` (`crates/gpu/examples/shaderstats.rs`)
+  compiles a kernel at a given shape on RADV's null winsys (`RADV_FORCE_FAMILY=navi31`: no hardware is
+  opened, so it runs while the card is busy) and prints the driver's `shaderstats`. **No mat-vec kernel
+  spills at any column count** (0 spilled VGPRs, 0 scratch bytes, wave32 and wave64): the dear fourth
+  column is not a spill. VGPRs → waves per SIMD (wave32: 1,536 per SIMD in granules of 24, at most 16)
+  for 1 / 2 / 3 / 4 columns:
+
+  | kernel (shipped shape) | VGPRs | waves per SIMD | instructions |
+  | --- | --- | --- | --- |
+  | `mvr_iq4_xs` | 96 / 120 / 168 / 192 | 16 / 12 / 9 / 8 | 336 / 483 / 599 / 707 |
+  | `mvr_q4_k` | 96 / 96 / 144 / 192 | 16 / 16 / 10 / 8 | 340 / 502 / 654 / 782 |
+  | `mvd_q5_k` | 96 / 96 / 168 / 192 | 16 / 16 / 9 / 8 | 296 / 398 / 506 / 603 |
+  | `mvd_q8_0` (256 threads) | 72 / 96 / 120 / 192 | 16 / 16 / 12 / 8 | 247 / 331 / 418 / 488 |
+  | `hc_down_q8_0` | 96 / 96 / 192 / 192 | 16 / 16 / 8 / 8 | 560 / 824 / 1,121 / 1,393 |
+  | `hc_up_q6_k` | 72 / 96 / 96 / 120 | 16 / 16 / 16 / 12 | 779 / 389 / 463 / 526 |
+  | skeleton `mv_q8_0` (16 / 256, 32 / 64, 8 / 64), `mv_q6_k`, `mv_f32`, `mv_bf16` | 48 … 96 | 16 at every column count | `mv_q8_0` 497 / 717 / 802 / 982 |
+
+  The register-form kernels hold 32 activations per column and lane, so their waves per SIMD halve by
+  the third or fourth column; the skeleton's do not. Whether that costs time is the card's to say:
+  `hc_down_q8_0` drops from 16 to 8 waves at the third column with no surplus in the K1 / K2b profiles,
+  and `mvd_q5_k` pays +31 µs per window for 16 → 9 but +214 for 9 → 8. A column adds ≈ 100 instructions
+  per row and lane group to a kernel of ≈ 300 (the dot of a column is already one `mul` + three `fmac`
+  + one add per four weights): the surplus of the fourth column looks like the dense kernels leaving
+  the bandwidth-bound regime, not like one defect. Not measured. (`hc_up_q6_k` compiles to 779
+  instructions at one column and 389 at two — K5.)
+  **Read from the records, to be measured:** the routed kernels cost 577 / 955 / 1,154 / 1,441 µs
+  (`mvr_iq4_xs`) and 355 / 535 / 680 / 840 (`mvr_q4_k`) per window when they were built (old 5.5,
+  2026-12-07 night, every column reading its eight experts itself), and 603 / 1,012 / 1,448 / 1,875 and
+  377 / 615 / 820 / 1,111 since the shared read of a316a66 (`inc/expert_slots.glsl`: K2b profiles; other
+  clock level and context, so only a lead). That commit was never A/B'd for speed (B5 says so), its
+  kernels are the ones that fall to 9 / 8 waves, and their workgroups carry the `c < hits` branches
+  although ≈ 70 % of them serve one column. `MVR_DEDUP=0` runs the 1-column kernel on 8 · columns slots
+  again (the same bits: `mv_cols`).
+  **Built for the card run (nothing changes a default):** the shape knobs are one struct,
+  `matvec::Shapes` (`Shapes::from_env`; `MVR_RPG_IQ4` / `MVR_RPG_Q4K`, `MVR_DEDUP`, `MV_WAVE` = wave
+  size of every mat-vec pipeline, `MV_WG`, `MV_RULES` = skeleton lanes × threads for single matrix
+  shapes, beside the old `MVR`, `MVD`, `MVD_RPG`, `MVD8_*`); `--test mv_shapes` sweeps every kernel of
+  the window in one process (cold chains, 1–4 columns, the window's column strides and far ones, the
+  routed experts on id lists with 8 / 13 / 17 / 21 distinct experts as B5 measured);
+  `bench/results/K6-20261208/run.sh` = sweep at `auto` and `high`, the picked shapes and the dedup in
+  the window, gates and the endpoint on the winner.
+  **Card run 2026-12-08 00:25–00:37 (from the desktop on the user's go-ahead, 667 s, 0 kernel amdgpu
+  messages; `bench/results/K6-20261208/`, its README): the routed experts without the shared read are
+  the default (`Shapes::DEFAULT.dedup = false`, `MVR_DEDUP=1` = a316a66's form); every other shipped
+  shape stays.**
+  **Routed experts.** Window (`window_profile`, three passes interleaved, level `high`), untimed wall
+  for 1 / 2 / 3 / 4 columns: shared read 5.877 / 6.890 / 7.930 / 9.537 ms → **every column reads its
+  experts itself 5.873 / 6.880 / 7.497 / 9.033 (3 columns −5.5 %, 4 columns −5.3 %)**. By timestamps:
+  `mvr_iq4_xs` 602 / 1,010 / 1,458 / 1,876 → 602 / 987 / 1,240 / 1,507 µs, `mvr_q4_k` 381 / 620 / 825 /
+  1,099 → 379 / 572 / 713 / 872, the routed group 1,064 / 1,710 / 2,305 / 2,998 → 1,061 / 1,641 / 2,002 /
+  2,404; no other kernel moves. Cold chains on id lists with 8 / 13 / 17 / 21 distinct experts: gate + up
+  12.7 / 22.3 / 33.7 / 46.8 → 12.7 / 23.1 / 27.7 / 35.5 µs per layer, down 7.7 / 12.5 / 16.4 / 24.7 →
+  7.8 / 11.6 / 15.0 / 19.1. So the 2-column kernel of the shared read (12 waves per SIMD) costs what two
+  reads cost, and the 3- and 4-column kernels (9 / 8 waves) cost more, although they read 480 / 777 MB
+  less per 3 / 4-column round (B5). Why: third run, below. **Gates on `MVR_DEDUP=0`:** `matvec_all_types`
+  worst 9.5e-8; `mv_cols` and `moe_cols` bit-identical; `moe_vs_reference` 614 cases, ids equal, out
+  5.0e-7; `gdn_vs_reference` out 1.0e-6; `attn_vs_reference` (800 tokens) as in K2b; `window_vs_steps`
+  F16 and `KV_Q8=1` 0 of 2,400 positions differ; `greedy_vs_reference` 768 / 768 argmax equal, 0
+  near-ties, worst KL reason 1.0e-2, copy 1.5e-3, code 1.2e-6 — K2b's numbers, as they must be: the
+  outputs are the same bits.
+  **Through the endpoint** (four servers in turn, old / new / new2 / old2, serving config, 65536, warm, 5
+  seeds; `analyze.txt`): the same text on 25 / 25 requests under both, so tok/s compare directly:
+
+  | | copy | long | reason | qwen-toolcall | qwen-patch |
+  | --- | --- | --- | --- | --- | --- |
+  | pooled tok/s | 275.8 → **288.6** | 261.0 → **272.8** | 260.6 → **272.8** | 312.7 → **329.9** | 279.3 → **293.6** |
+  | round, ms | 8.56 → 8.18 | 9.15 → 8.75 | 8.49 → 8.11 | 9.69 → 9.19 | 9.41 → 8.95 |
+
+  **Pooled decode +4.5 … +5.5 %, a round 4.3–5.2 % shorter** (trunk wait −0.36 … −0.51 ms). Not B7's
+  protocol (131072, cold): compare inside the run.
+  **Sweep (`--test mv_shapes`, 231 shapes × 1–4 columns per level; `shapes.txt`).** Level: after the
+  first two chains (clock ramp) `auto` and `high` give the same times within the noise and the same
+  picks. Column strides: back to back (the window) against far apart changes nothing at 1–3 columns;
+  at 4 columns the Q8_0 skeleton with K 2048 is 9–21 % slower back to back, the LM head 10–11 % faster
+  at 2–4. Wave64: slower on the skeleton's small shapes and the head at their shipped lanes (router
+  2.57 / 3.04 / 3.35 / 3.58, shared gate 1.91 / 2.93 / 3.88 / 4.69, head 468 / 522 / 608 / 687; best
+  wave64 shape +8 … +44 % at 3 columns), `attn_q` equal up to 2 columns and slower at 3, gate + up ≈ 10 %
+  slower without the shared read, down equal, the dense rows kernels faster (below); as one switch for
+  all (`MV_WAVE=64`) the window is +0.7 % at 3 columns, −1.1 % at 4.
+  Per kernel, µs per layer for 1 / 2 / 3 / 4 columns, shipped → best other shape:
+  - Router (F32, 32 lanes / 64 threads) 2.38 / 2.70 / 2.84 / 3.03, LM head (32 / 256) 465 / 474 / 552 /
+    653, `sh_down`, `beta_alpha`, both indexer projections: the shipped shape is the best at every
+    column count (fewer lanes: router 3.7 at 16, 6.5 at 8; head 482 / 497 at 16 / 8).
+  - `attn_q` (Q8_0, 8192 rows, 16 lanes) 21.5 / 22.3 / 24.4 / **34.7**; 8 lanes 21.0 / 22.5 / 24.4 / 27.9,
+    4 lanes 21.9 / 22.7 / 24.2 / 25.1, 32 lanes 20.7 / 23.4 / 32.1 / 62.5. Shared gate / up and `attn_k` /
+    `attn_v` (Q8_0, 512 rows, 32 lanes / 64 threads) 1.70 / 2.48 / 3.14 / **4.63**; 16 lanes 1.91 / 2.60 /
+    2.70 / 3.34. **This is the fourth column of `mv_q8_0`**: it costs 0.8 µs more than the third in
+    each of the 100 small dispatches and 8 µs more in each of the 10 `attn_q`, ≈ 165 µs per window (the
+    profiles show 123). The Q8_0 skeleton falls off one column count earlier for every doubling of its
+    lanes per row. Not changed: at 3 columns the gain is ≤ 0.44 µs per small dispatch
+    against +0.21 at one column (every plain step pays that), `attn_q` gains only at 4, and other lanes
+    sum in another order. For 4-column windows (C5, an ungated third draft): `MV_RULES=q8_0/2048/8192=
+    8x256,q8_0/2048/512=16x64` is ≈ −0.2 ms per window by these chains, to be gated when that is built.
+  - `mvd_q5_k` (64 rows per workgroup) 21.1 / 21.1 / 22.7 / 27.0; 16 / 32 / 128 rows are slower from
+    the second column on (26.4 / 24.4 / 25.1 at 3); wave64 20.7 / 21.0 / 22.4 / 25.1. Its fourth column
+    (+4.3 µs × 30 layers) has no shape that removes it.
+  - `mvd_q8_0` (16 rows / 256 threads): `ssm_out` 11.2 / 11.9 / 13.1 / 14.3, `attn_output` 6.5 / 8.1 /
+    10.1 / 11.7; 8 / 128: 11.0 / 11.9 / 12.4 / 13.6 and 5.3 / 6.4 / 7.9 / 9.3 — picked by the rule, in
+    the window −22 µs = −0.2 % at 3 columns (K2b: −0.4 %), under the 0.5 % line again; 8 / 128 at
+    wave64: 10.9 / 11.3 / 11.6 / 12.1 and 5.1 / 6.2 / 7.7 / 8.8.
+  - Routed kernels, rows per workgroup: none beats the shipped 32 / 64 by the rule. Without the shared
+    read at 3 columns: gate + up 30.6 / 28.0 / 27.7 / 27.6 for 8 / 16 / 32 / 64 rows (64 costs +21 % at
+    one column), down 16.0 / 15.0 / 16.8 / 14.8 for 32 / 64 / 128 / 256 (256 costs +19 % at one column).
+  **Second run, 00:41–00:42 (`run2.sh`, `run2/`; same conditions, 51 s, 0 kernel amdgpu messages), on
+  the new default:** `mvd_q8_0` at 8 rows / 128 threads / wave64 (`MVD8_WAVE=64`) alone and with
+  `mvd_q5_k` at wave64 (`MVD_WAVE=64`), three passes. By timestamps `mvd_q8_0` 490 / 528 / 576 / 630 →
+  488 / 500 / 534 / 560 µs and `mvd_q5_k` 746 → 724 at 3 columns; the untimed wall does not show it —
+  base 5.73 / 5.73 / 6.02 ms at one column and 7.30 / 7.34 / 7.87 at three over its passes (the desktop
+  was in use: passes 0.38–0.57 ms apart), the two shapes 7.39–7.47 and 7.27–7.42. Neither passes the
+  rule (0.5 % at 3 columns, not slower at one), so no gates ran and **both shapes stay unadopted;
+  wave64 on these kernels has been timed but never compared with a reference**. An effect of ≤ 70 µs
+  needs a quiet card (text console) or more passes than three.
+  **Third run, 00:55–00:57 (`run3.sh`, `run3/`; same conditions, 52 s, 0 kernel amdgpu messages; timing
+  only, no default changed): what the shared read paid for, and what the fourth column is made of.**
+  New: `--test window_ab` (shape configs interleaved in one process through `Decoder::set_mv_shapes`,
+  GPU span per window, the difference to base taken inside each of 10 rounds; then every family's cost
+  per column count by ablation) — two processes agree within 5–15 µs on most cells and 50–70 on a few,
+  where three passes of `window_profile` were 0.4–0.6 ms apart. Experiment kernels `xp_mvr_iq4_xs`, `xp_mvr_q4_k`,
+  `xp_mvd_q5_k` and `--test xp_ladder` ran once and are not in the tree (sources in `run3/`): the
+  shipped kernels with knobs that add one suspect at a time — `PAD` vec4 held in registers through the
+  row loop (fewer waves per SIMD at the same work; control: the same loads not held), the NCOL-column
+  code with one column in use, the ballot, the sharing. VGPRs of every variant: `run3/xp-stats.txt`.
+  **(1) The shared read** (cold chains, µs per layer, gate + up at 3 / 4 columns of slots; `ladder.txt`):
+  a read per column 27.5 / 34.5 → registers padded to the shared kernel's 9 / 8 waves 34.0 / 46.4, of
+  which the padding's own loads are most (the same loads not held: 33.0 / 48.7 at 12 / 10 waves; held
+  against not held at equal loads over the four paddings: +2.0, +1.9, +1.0, −1.0 µs at 3 columns, +0.8,
+  +5.1, +3.0, −2.3 at 4) → **the NCOL-column
+  code with every slot computing only its own column 39.3 / 59.6** → with the ballot 39.2 / 59.7 → with
+  the sharing 31.9 / 43.6 (the shipped shared read: 32.5 / 44.2). Down: 14.9 / 18.4 → padded 16.8 / 21.8
+  (not held 16.7 / 21.2) → 19.3 / 30.8 → 19.7 / 31.4 → 16.4 / 23.2. **So neither the waves per SIMD (0 … 5
+  µs of gate + up's +12 / +25, ≤ 0.5 of down) nor the ballot (0) was the cost: it is the row loop of the NCOL-column
+  kernel.** In the compiled code (`run3/blocks.txt`) that loop is one block without a branch — the
+  compiler turned the `if (c < hits)` of every column into selects — of 165 / 205 / 243 / 276
+  instructions for `NCOL` 1 … 4 (`mvr_q4_k`: 127 / 167 / 217 / 248): **every workgroup computes all
+  NCOL columns of every row, whatever number it serves (≈ 70 % serve one).** Time follows the block:
+  1.47 × / 1.67 × the instructions against 1.43 × / 1.73 × measured for gate + up. The sharing itself is
+  worth −7 / −16 µs per layer (gate + up) and −3 / −8 (down), less than that loop costs. The routed
+  kernels are therefore bound by their instructions, not by memory: at 4 columns 24 extra loads of
+  cached activations per lane cost +14 µs, 1.67 × the arithmetic +25. A read per column in chains: gate + up
+  12.6 / 23.1 / 27.5 / 34.5 — +10.4 / +4.5 / +7.0 per column for 256 / 512 / 768 / 1,024 workgroups of 8
+  waves; steps at 384 workgroups (96 compute units × 32 waves) would fit that, not checked further.
+  → K3: sharing with one loop per hit count, chosen outside the row loop (`hits` is uniform in a
+  workgroup): by the block sizes ≈ −22 % instructions at 3 columns (say 11 experts with one hit, 5
+  with two, 1 with three against 24 single reads); the registers of the widest loop then cost every
+  workgroup ≤ 2 µs per layer. An estimate, not built.
+  **(2) The fourth column** (`window_ab`, GPU µs per window, 1 / 2 / 3 / 4 columns, runs a / b): base
+  5,971 / 6,950 / 7,704 / 9,266 and 5,982 / 6,858 / 7,727 / 9,280, **fourth column 1,562 / 1,554**.
+  Differences to base inside the rounds:
+
+  | config | 1 col | 2 col | 3 col | 4 col | fourth column |
+  | --- | --- | --- | --- | --- | --- |
+  | `lanes`: Q8_0 skeleton, K 2048, 8 lanes at 8192 rows and 16 at 512 (other bits: time only) | +48 / +51 | +55 / +59 | +14 / +9 | **−259 / −245** | **1,318 / 1,307** |
+  | `w64`: `mvd_q5_k` and `mvd_q8_0` at wave64 | −1 / +6 | −10 / +9 | +15 / −12 | −100 / −86 | 1,507 / 1,509 |
+  | `q8`: `mvd_q8_0` at 8 rows / 128 threads / wave64 | −13 / −10 | −44 / +9 | −60 / −111 | −92 / −89 | 1,581 / 1,559 |
+  | `all`: lanes + w64 with q8's shape | +50 / +33 | −8 / −14 | −43 / −103 | −387 / −318 | 1,320 / 1,351 |
+  | `shared`: the shared read again | +5 / −19 | +105 / +100 | +424 / +430 | +576 / +569 | 1,766 / 1,690 |
+
+  The Q8_0 lanes alone put the fourth column under M1's ≈ 1.4 ms, but they cost ≈ 50 µs in 1- and
+  2-column windows (the chains had said +21), so they have to depend on the column count — which a
+  rule may only do if the bits do not: a lane that keeps two partial sums and joins them as the xor
+  shuffle would (the first shuffle step pairs lane l with l ^ 16, the two halves one such lane holds)
+  gives the 32-lane tree at 16 lanes' loads. → K5: that form, used from 4 columns on, with `mv_cols`
+  as its gate. `mvd_q8_0` at 8 / 128 / wave64 is worth −60 … −110 µs at 3 columns and −90 at 4 (the
+  second run could not resolve it), `mvd_q5_k` at wave64 only at 4; wave64 still needs its gates.
+  By ablation (family = full − window without it; full 5,704 / 6,708 / 7,493 / 9,050 and 5,701 / 6,735 /
+  7,455 / 9,041, columns 2 … 4: 1,004 / 785 / 1,557 and 1,034 / 720 / 1,586) the fourth column is routed
+  496 / 519, attention 191 / 295, GDN 190 / 209, head 89 / 110, mixers 94 / 79, and ≈ 350–470 that shows
+  only with the families together. The routed experts step 1,003 / 1,523 / 1,791 / 2,287: +520 / +270 /
+  +500 (b: +565 / +180 / +520), the chain's pattern above — **the third column is the cheap one, not the
+  fourth the dear one**; no shape of the sweep changes it. `mvd_q5_k`'s fourth column is not occupancy
+  either: padded from 16 to 8 waves it loses ≤ 0.6 µs per layer at 1–2 columns (20.6 → 21.2, 20.9 →
+  21.3) and 0.1–0.4 from 9 to 8 at 3, against +2.5 for the fourth column (21.9 → 24.4) at 9 → 8; at 6
+  waves it loses 2–4.5.
+  **K6 as a whole:** a 3-column window 7.93 → 7.50 ms (−5.5 %), decode through the endpoint +4.5 … +5.5 %,
+  from one switch that leaves every bit as it was. At one column the dense mat-vecs read at 87–98 % of
+  918 GB/s in cold chains (`qkvz` 21.1 µs for 17.3 MB, `ssm_out` 11.2 for 8.9, `attn_q` 21.5 for 17.8,
+  head 465 for 417, router 2.38 for 2.1); what they cost above that is the columns. The fourth column
+  now costs 1.54 ms (9.03 − 7.50; M1's line for an ungated third draft is ≈ 1.4): of it `mv_q8_0`'s
+  share has a shape (third run: −0.25 ms, 1.31 ms left), `mvd_q5_k`'s +0.2 ms and the head's +0.1 ms
+  are arithmetic per column that no shape removes, and the third column costs only 0.62 ms. Left for other boxes: the
+  1-row / 64-row dispatches and the shared expert's shapes (K5), the routed kernels' own form (K3).
+- [x] K10 `card` Instructions per weight in what the compiler makes of the window's mat-vecs (`tools/shaderstats.sh`
+  with `SHADERSTATS_ASM`, RADV's null winsys, no card): the main row loop per 32 weights and lane.
+  **`mvr_iq4_xs` (routed gate / up): 150 instructions (165 with `s_delay_alu`), of them 32 vector memory
+  loads of the codebook** — `KV[nibble]` on a constant array becomes `s_getpc` + a buffer descriptor + one
+  `buffer_load_b32` per weight (bit extract, shift by 2, load: ≈ 97 of the 150), against 2 loads of
+  weight data. `mvr_q4_k` (routed down): 114, its nibbles extracted (`v_bfe_u32`) and converted
+  (`v_cvt_f32_u32`) one by one where `mvd_q5_k` masks a word's four and converts bytes
+  (`v_cvt_f32_ubyteN`). `mvd_q8_0`: ≈ 126, 17 of them the realignment of 34-byte blocks (→ K7);
+  `mvd_q5_k` ≈ 106, at the float floor (≈ 2.5–3 per weight). No other window kernel keeps a table in memory.
+  **Built 2026-12-08, both forms behind switches, the same bits:** `MVR_LUT` (spec constant 1 of
+  `mvr_iq4_xs`): 0 = the constant array, 1 = `KV` in shared memory (16 floats, written by the first 16
+  threads before the walk), 2 = a shared table of all 256 bytes (both nibbles per `ds_load_b64`, 105
+  instructions and 16 shared loads instead of 32 memory loads); `MVR_Q4B` (spec constant 1 of `mvr_q4_k`):
+  mask with `0x0F0F0F0F`, convert bytes (114 → 92 instructions). 1-column kernels at `MVR_LUT=0`,
+  `MVR_Q4B=0` compile to the old code (336 / 340 instructions).
+  **Card run 15:54–16:01 from the desktop on the user's word (`bench/results/K10-20261208/run.sh`, 462 s,
+  desktop 1.8 GiB, 0 kernel amdgpu messages).** `--test matvec mvr_forms_same_bits`: every form against
+  the first forms on all 40 layers' gate / up / down experts, 8 and 32 slots and the shared read at 2–4
+  columns, shared and unique experts mixed: **600 cases bit-identical**. Cold chains, µs per layer at
+  8 / 16 / 24 / 32 slots (3 passes within 0.15): gate `lut0` 8.42 / 10.70 / 14.49 / 19.26 → **`lut1` 7.20
+  / 9.66 / 13.43 / 18.25** (−15 / −10 / −7 / −5 %), `lut2` 7.98 / 11.26 / 14.48 / 19.21 (fewer
+  instructions, but slower than `lut1` from 2 slots on; bank conflicts of 32 lanes over 256 entries are
+  the likely cause, not measured); up the same; down nibbles 7.33 / 10.79 / 14.57 / 17.89 → bytes 7.14 /
+  10.54 / 14.21 / 17.50 (−2.5 %). `window_ab` (`AB_SET=k10`, two processes; base was `lut2` + bytes),
+  gain over the first forms at 1 / 2 / 3 / 4 columns: **`lut1` + bytes +0.18 / +1.82 / +2.70 / +0.26 % and
+  +0.31 / +1.09 / +2.96 / +1.94 %**; `lut2` + bytes −0.56 / +0.41 / +1.18 / −1.77 and −0.34 / −1.85 /
+  +1.57 / −0.24; bytes alone +1.62 / +1.75 at 3. `decide.py` chose `lut1` + bytes; gates with `MVR_LUT=1`:
+  `matvec_all_types`, `mv_cols`, `moe_vs_reference`, `window_vs_steps` (F16 and Q8_0 K/V),
+  `greedy_vs_reference` pass. **Endpoint** (131072, warm, 5 seeds, old = `MVR_LUT=0 MVR_Q4B=0` / new /
+  new2 / old2, the same text on 25 / 25 everywhere), pooled tok/s old, old2 → new, new2: copy 300.3, 302.1
+  → 301.6, 306.7 (+1.0 %), long 294.7, 295.8 → 298.8, 299.0 (+1.2 %), reason 282.7, 287.0 → 290.4, 289.0
+  (+1.7 %), qwen-toolcall 355.2, 359.8 → 362.9, 363.2 (+1.6 %), qwen-patch 315.2, 318.3 → 322.6, 323.1
+  (+1.9 %); round on reason 7.83 / 7.71 → 7.62 / 7.66 ms. **`MVR_LUT=1` and `MVR_Q4B=1` are the defaults.**
+  Lesson: a constant array indexed by a lane-varying value is a memory load per access on RADV; check the
+  compiled code of every kernel that indexes one (prefill's `w16_iq4_xs` / `w16s_iq4_xs` and
+  `unit_iq4_xs` use `KV` the same way, not examined).
+- [ ] K7 `card` Lossless repack at load (expert-major, aligned, scales apart) only where a micro-benchmark
+  shows the native block layout is the limit: bit-identical values after the round trip, no second resident
+  copy of the weights, cache keyed by model hash + layout version. (old 5.4)
+- [ ] K8 `host` A runtime switch and a plain path for every fused kernel (the fused mixer has none; routed
+  experts have `MVR=0`, GDN / PLE windows `WIN_PLAIN`).
+- [ ] K9 `card` Integer dot products with int8 activations: a number-format change, behind `q91b`, last.
+
+## P — Outside proposal of 2026-12-08: compiler, megakernel, own driver
+
+A proposal to go below the engine (an AI kernel compiler and autotuner, a weight-major MoE megakernel,
+hand-written RDNA3 assembly, a KFD / HSA runtime or an own driver), checked against the records. User's
+decision: speed only — what can still move the endpoint, no compiler project. Its starting number (260
+tok/s) was stale. Do not re-propose the rows marked "not pursued" without a new measurement.
+
+| Proposal item | What the records say | Verdict |
+| --- | --- | --- |
+| Dump ACO code and stats | `tools/shaderstats.sh` (K6), used in K3–K6 and K10 | built; per-loop summary added in P1 |
+| Hardware profile (RGP) | timestamps, spans, family ablation exist; no RGP capture on record | P2 with the ablation first, RGP only as P3 |
+| Kernel autotuner / superoptimizer | `mv_shapes` (231 shapes), `window_ab`, `Shapes`, `decide*.py`; K6 found one switch, K2–K5 and K10 gained from new kernel forms, which a shape search does not contain | exists as a workflow; no generator crate |
+| Weight-major MoE (MonoMoE) | = the shared expert read `MVR_DEDUP=1`: K6 5.5 % slower at 3 columns, K3 +0.1–0.2 ms; a read per column reads its 24 slots at ≈ the roof in chains | measured twice; reopen only for windows of ≥ 5 columns (C5) |
+| MoE megakernel, persistent kernel | a dependent dispatch costs 0.52–0.80 µs (old 5.1, 5.2), a grid barrier inside a kernel 0.37–0.50 µs (spike C3): ≤ 0.1–0.27 ms per window over 629 stages, and only with the grid-wide spin barrier the rules forbid; spike C2 25.1 against 25.8 µs; three fusions dropped as slower | not pursued; stays in X |
+| Graph compiler, static scheduling | one pre-recorded command buffer per step (old 5.3); host 1.3 % of a round (B4, B10) | built |
+| INT4 / INT8 matrix instructions | no 4-bit cooperative matrix on RADV; int8 dot = K9 | K9; its ceiling per kernel is in P1 |
+| Direct ISA, KFD / HSA, tinygrad AM, own driver | HIP launch 2.4–2.6 µs against 0.11–0.19 on Vulkan; ≈ 27 µs per submission + 21 µs of submit per round is all there is under Vulkan; AM needs the card unbound from `amdgpu`; this RADV build refuses `RADV_DEBUG=llvm` | not pursued |
+| IREE, Mirage | know neither the GGUF block formats nor the window's bit-identity rules | not pursued |
+
+- [x] P1 `host` Instruction classes of every window kernel's loops, from the compiled code.
+  **Done 2026-12-08 (no card; `bench/results/P1-20261208/`, its README).** New `tools/asm-blocks.py`
+  (per kernel case: whole kernel, every loop, the largest block of each inner loop — loads through
+  pointers, table loads, shared-memory loads, waits, float, conversions, bit operations, scalar loads and
+  scalar ALU, dual-issue pairs; `--against` compares two dumps) and `tools/shaderstats.sh window` = the
+  66 cases a window runs in the forms it runs them (the default matrix lacks 19 kernels, ≈ 1.8 of 8.1 ms,
+  and lists the routed kernels at 2–4 columns, which is the `MVR_DEDUP=1` form). The script reproduces
+  K6 / K10's row body of `mvr_iq4_xs` at `MVR_LUT=0` (165 lines, 32 table loads, 5 waits).
+  (1) **No other window kernel keeps a table in memory** — K10's lesson is closed for the window (prefill's
+  `w16_iq4_xs` / `w16s_iq4_xs` / `unit_iq4_xs` not looked at). (2) **`attn_sparse`, score phase: per key
+  block of 32 dims 878 ops, of them 264 float, 64 scalar loads of the query (the same for every lane)
+  and 433 scalar ALU ops that build the 64-bit address of each of those loads** → P4. (3) **`sample_pick`
+  spills 54 VGPRs (4,864 B of scratch)** — the kernel X1 (d) could not name; its loops are scalar walks
+  (284–408 scalar ops, 32–94 branches each) → H3. (4) ACO forms dual-issue pairs in every kernel (10 in
+  the routed gate / up row body, 39–61 in `mvd_q5_k`'s at 3–4 columns); without that scheduler its own
+  throughput estimate is 6–8 % worse for the routed kernels and 13–26 % for `mvd_q5_k`, without the ILP
+  scheduler its latency estimate 20–42 % worse for the rows-walking mat-vecs (estimates, not times).
+  (5) Float arithmetic + weight conversions per row body, the part K9's integer dots would replace:
+  `mvr_iq4_xs` 25 % of 154 ops (the rest is the codebook: 32 shared loads, 67 shifts and extracts),
+  `mvr_q4_k` 80 % of 98, `mvd_q5_k` 63 / 78 % at 1 / 3 columns, `mvd_q8_0` 53 / 71 %, LM head 24 / 35 %,
+  `attn_q` 37 / 41 % — K9 can do least for the routed gate / up. (6) Scalar work ≥ 30 % also in
+  `ple_mix_win` (304 of 734 ops in its outer loop), `gdn_delta_win` (123 of 422), `attn_prep` (104 of 328).
+- [x] P2 `card` Who owns the window time no family owns: full − the eight family costs − the empty window
+  was 330 / 625 / 970 µs at 3 columns in three runs (`K6-20261208/run3/window_ab-a.log`,
+  `K10-20261208/window_ab-{a,b}.log`), more than the "≈ 350–470 µs" K6 noted for the fourth column.
+  **Done 2026-12-08 16:34–16:37 (step 4 of `bench/results/P4-20261208/run.sh`, from the desktop on the
+  user's go-ahead, level `high`, 0 kernel amdgpu lines; its README): it is overlap, closed.** New
+  `--test window_own`: per repetition full, empty, every family out, every family alone, the pairs
+  routed + shared and GDN + mixers out, and three windows under the shared expert read; every row a
+  difference inside one repetition, median of 64, two processes. At 3 columns own (full − empty) 6,798 /
+  6,784 µs; what the removals save adds up to 5,913 / 5,844 (**left +871 / +891**), what the families
+  cost alone to 7,695 / 7,679 (**−702 / −654**; −95 … −736 at 1 … 4 columns). A family costs more alone
+  than its removal saves (routed 2,292 against 1,648, GDN 1,750 / 1,350, mixers 1,198 / 809, shared 397 /
+  114, attention 1,360 / 1,247; head, sampler, PLE equal): dispatches of different families share a
+  barrier interval, so a removal frees only what nobody else was running under. Routed + shared out
+  together save 331–378 µs more than the two removals. Read ablation costs as lower bounds.
+  **K3's open question:** the shared read (`MVR_DEDUP=1`) costs +241 / +243 µs (± 30–36) per 3-column
+  window, all of it in the routed dispatches (`out` 1,862 / 1,916 against 1,648 / 1,660) — but alone the
+  routed family costs the same under it at 3 columns (2,332 / 2,292 against 2,292 / 2,282) and less at 4
+  (2,771 against 2,862–2,891): it loses only beside the other families. **ACO's schedulers** (16
+  repetitions, no shader cache): without dual issue the 3-column window is +82 µs (+1.2 %), without the
+  ILP scheduler +193 (+2.8 %); both are on, P1's estimates of 6–42 % were not times; under the 3 % rule.
+- [x] P3 `console` RGP capture — **not run: P2 left no remainder** (rule of P2). If it is ever wanted: a
+  chain test that uploads one tensor without the model load (pattern: `matvec_all_types`; the existing
+  harnesses issue 382–1,600 submits after the load, a file each with `MESA_VK_TRACE_PER_SUBMIT=1`),
+  instruction timing on the chain only, from the text console with the dump saver on (a driver path never
+  run here), captures moved from `/tmp` under `bench/results/`.
+- [x] P4 `card` `attn_sparse` score phase without the scalar address arithmetic.
+  **Done 2026-12-08 16:23–16:34 (steps 1–3 of `bench/results/P4-20261208/run.sh`; its README): exact,
+  faster in a hot chain, slower in the window — not adopted, the first form is the default.** The form:
+  one query pointer per key block with constant indices behind it, the block's 32 key dims decoded
+  first, then the 8 heads one after the other (a first try with the heads inside the dims spilled 207
+  scalar registers). Compiled: the 8 key blocks unroll, the score phase is 2,802 ops instead of 8 × 878
+  (−60 % executed instructions), 120 VGPRs, no spill. `--test attn_sparse attn_sparse_same_bits` (no
+  model file): 72 cases bit for bit, chunk maxima vs f64 5.6e-7; `attn_vs_reference`, `window_vs_steps`
+  (F16, `KV_Q8=1`), `prefill_vs_steps`, `greedy_vs_reference` pass with it. Hot chain 24.6–27.4 → 22.6–24.7
+  µs per dispatch (−7 … −10 %). **`round_profile` at 20K and 64K, four processes: `attn_sparse` 359 → 403
+  µs per round at 2 columns and 369–372 → 412–416 at 3 (+41 … +46, the same to the µs in both processes of a
+  kind), draft +4 / +9, window GPU +14 … +117.** No endpoint run (`rp.py`). Why the window loses what the
+  chain gains was not separated (the chain's cache is 4 MB and resident; candidates: the first form's
+  scalar address work ran under memory waits, 2.2 × the code size). The form stays as
+  `kernels/xp_attn_sparse.comp` behind `ATTN_SPARSE_XP=1` (`AttnKernels::with_forms`; the names were
+  the other way round during the run). **Lesson, with K3 and P1 (4): fewer instructions by the compiled
+  code and a faster hot chain do not predict the window; only the window does.**
+
+## E — Outside proposal of 2026-12-08 (2): "certified lazy inference"
+
+A proposal to do less arithmetic with exact certificates (upper bounds that prove a vocabulary row or a
+group of indexer blocks cannot win, sampling inside the head, closed-form GDN recurrences, grammar-forced
+tokens), checked against the records and, where the records had no number, measured on the CPU (E1, E2).
+Nothing in it was measured on this engine. Do not re-propose the rows marked "not pursued" or "dropped"
+without a new measurement. The two papers dated August 2026 (Bole, TreeWY) were not read.
+
+| Proposal item | What the records and E1 / E2 say | Verdict |
+| --- | --- | --- |
+| Early exit | the proposal itself advises against it (MoE + state-space) | not pursued |
+| Certified lazy LM head (Cauchy–Schwarz on the unread part of a row) | head 462–677 µs per round = 5–8 % (B8), the family closest to the roof; the sampler needs the exact top 64. E1: the best logit sits at a cosine of 0.145 to its row (17.5 of `‖w‖‖h‖` = 98), so the bound of the unread part exceeds every gap: with 3/4 of each row read 99.7 % of the rows survive against the 64th logit | dropped (E1) |
+| Certified QSA block elimination (centre + radius per cluster) | score + top-k 402–423 µs per round at 64K = 5–6 % (K4). E1: keys have norm 13.2, groups of 4–32 a radius of 7–11, queries a norm of 12.2 per head: the bound discards 0.0–0.6 % of the blocks, at 103–127 % of the dot products | dropped in this form (E1); the dense form is Q6 |
+| No ranking at ≤ 512 complete blocks | open box Q2 | planned before |
+| FlashSampling (Gumbel-max inside the head) | the sampler is on the GPU (86–177 µs per window, ≈ 2 %), logits are never read back (528 B / 12 B per round); Gumbel noise is another draw than llama.cpp's chain with one mt19937 uniform, which `spec_equals_plain` and the accept rule rest on; top-p / min-p need the sorted set anyway | not pursued; what is left is H3 |
+| Bole / TreeWY (closed-form GDN recurrence, tree verification) | windows are chains of ≤ 4 columns, the state is committed lazily without snapshots, `gdn_delta_win` 317–396 µs per round and flat | not pursued; R3 stays parked |
+| Jump-forward decoding | no grammar in engine or server, tool calls are free text parsed afterwards: no token is forced, and a grammar would change the sampled tokens. The exact form is a verified draft = the suffix drafter. E2: inside tool calls 0.2–0.3 % of a workload's tokens come from one-token rounds | not pursued (E2) |
+
+- [x] E1 `host` How much the proposal's bounds can discard, from the float oracle.
+  **Done 2026-12-08 (no card; `bench/results/E1-20261208/`).** New `crates/reference/examples/bounds.rs`
+  (`head` / `qsa`; every bound asserted ≥ the true value, 1e-5 relative slack) and `Trace::last_layer`
+  (stop the reference after one layer: 9000 tokens through layer 3 in 57 s instead of 580).
+  **Head:** 288 hidden vectors (`result_norm` of the first 96 tokens of `refs/q91b/{code,text,agent}.tok`,
+  logits equal to the reference's), thresholds = the true best and the true 64th logit (no real pass knows
+  them in advance). `‖h‖` 123, `‖w_i‖` 0.795, best logit 17.5 on average = cosine 0.145, best − 64th 7.7.
+  Rows surviving with 256 / 512 / 1024 / 1536 of 2048 dims read, in stored order: 100 / 100 / 100 / 99.7 %
+  against the 64th, 100 / 100 / 99.9 / 79.5 % against the best (median 93 %); head bytes read ≥ 94.9 % on
+  average, no query under 75 %. With the dims ordered by `|h|` per query (the best a split can do, and not
+  a storage order): 78.9 % survive at 1024 against the 64th, 0.64 % at 1536 → 89.5 % and 75.2 % of the
+  bytes. Rule (half the bytes): not met anywhere.
+  **QSA:** `refs/l9000` (layer 3, 2,250 blocks, the longest dump on disk; scores against the dump rel-L2
+  3.3e-5), 111 query tokens, groups = 4 / 8 / 16 / 32 contiguous blocks and k-means clusters of 4 / 16.
+  Oracle (blocks in groups whose true best score is below the threshold; no bound over these groups does
+  better): 31 / 19 / 9 / 3.5 % at rank 512 of ≤ 2,250, and 91 / 85 / 76 / 64 % at the rank with a 64K
+  context's selected share (3.1 %), 95 / 92 / 87 / 78 % at a 128K context's (1.6 %) — both ranks applied
+  to this 9K context, not a long context. The proposal's bound `Σ max(0, q·c + r‖q‖)`: **0.0 % discarded**
+  in every contiguous grouping, 0.4–0.6 % with k-means of 4 (`r‖q‖` ≈ 85–137 per head against scores ≤ 15).
+  So groups without a winner exist at long context, but a norm bound cannot see them; a bound that could
+  would have to follow the RoPE rotation per frequency pair, and its ceiling is the 0.2–0.4 ms of
+  `attn_score` per round that Q6 attacks without a certificate.
+- [x] E2 `host` Tool-call tokens that no draft covers. **Done 2026-12-08 from K10's round logs**
+  (`bench/results/K10-20261208/new{,2}.rounds.jsonl`, region `call`). qwen-toolcall: 75 % of its tokens
+  are inside calls; MTP rounds there take 2.97 tokens (220 of 224 rounds accept every draft), suffix
+  rounds 3.79 (196 of 220); one-token rounds are 0.2 % of the workload's tokens. qwen-patch: 39 % inside
+  calls, 2.96 / 3.75 tokens per round, one-token rounds 0.3 %. Nothing for a schema drafter to predict
+  better; the limit inside calls is the depth (C5: wider windows wait for cheaper columns). The token ids
+  are not in the log, so "template text" was not separated from values.
+
+## H — Draft head and target head (guide p. 6, old 5.6)
+
+Experiments A and B of the guide are built: 40,960 static ids + an 8,192-slot ring of context tokens,
+rows gathered bit for bit, argmax fused (`sample_max1/2`), `--shortlist 0` = full head.
+
+- [ ] H1 `card` Share of the head in a draft step on the current build. If small, stop here (guide's rule).
+  B8: the draft step's `mv_q6_k` (head shortlist rows) is 95 µs of 0.43–0.56 ms GPU per step (≈ 1 % of a
+  round); the step's largest kernel is `mv_q5_k` (126 µs), and at 64K its `attn_topk` (119 µs per step).
+- [ ] H2 `card` Shortlist size 16K / 24K / 32K / 40,960 against the miss counter of B6 and committed tok/s.
+- [ ] H3 `card` Target sampler: 90 µs of bitonic sorts per round. Per-workgroup top-64 inside the head
+  mat-vec, or a per-wave top-k and one merge. A split read of the head only if it stays exact. (old 5.6)
+  From P1: `sample_pick` compiles with 54 spilled VGPRs and 4,864 B of scratch (4,043 instructions, its
+  loops scalar walks of 284–408 scalar ops and 32–94 branches) — the spilling kernel of X1 (d).
+  FlashSampling and a certified split read of the head were proposed on 2026-12-08: section E (the split
+  read is dropped, E1).
+
+## Q — Long context: sparse attention and PLE (guide p. 9, P1)
+
+Built: cells read in place with the Q8_0 decode fused into `attn_sparse`, contiguous pooled keys, an exact
+selection per window column, the n-gram table read into the page cache at load.
+
+- [ ] Q1 `card` Indexer projections, score, top-k, sparse attention and combine timed apart at 1K, 16K, 64K
+  and near 128K populated context (today: 2.6K only). B8 has 1K / 20K / 64K (per-dispatch, window of 2 / 3
+  columns): `attn_topk` 12 / 391–400 / 593–614 µs, `attn_score` 85 / 123–135 / 203–236, `attn_sparse`
+  360–378, `attn_combine` 138–164, `attn_prep` 43–59; near 128K is missing.
+- [ ] Q2 `card` Below 2,052 tokens every block is selected: skip indexer query, score and top-k there; size
+  the `attn_score` grid by position instead of the configured context (512 workgroups at 131072).
+  ≈ 0.1–0.15 ms per token at short context. (old A7)
+- [x] Q3 `card` MTP cache cells that only append K / V (projections + `attn_prep`) instead of the whole
+  attention whose output is thrown away; ≈ 0.04 ms per round, needed by C3. Test across a 4-token pooling
+  boundary and with forced rejections. (old A4; prefill already does it)
+  **Done 2026-12-07 (pulled ahead of C5 by the user; card runs from the desktop on the user's decision,
+  level `high`, 0 kernel amdgpu messages; `bench/results/Q3-20261207/`).** `AttnKernels::record_append`:
+  the k / v / raw-key projections (the same `record_batch` calls as the full path) and `attn_prep`, whose
+  cache writes (workgroups 16, 17, 22) read only those; the query workgroups write scratch nobody reads.
+  The MTP block's `Cell` runs (catch-up cells after every window, the cell of a suffix round) use it;
+  `Decoder::set_mtp_full_cell(true)` / `MTP_FULL_CELL=1` = the whole attention as before. **Gate**
+  `--test mtp cache_append_equals_full`: depth 2 with forced rejections (48 of 94 drafts accepted, 47
+  rounds, 396 positions across 99 pooling boundaries): MTP cache K / V cells, pooled keys and ring
+  (838,400 bytes), tokens and every round's drafts bit-identical between the two recordings. **Speed:**
+  MTP round's draft call 0.874 → 0.761 ms in-process (draft wait −72 / −143 / −87 µs per round on copy /
+  long / reason; tokens equal to C4 on all 15 requests; median 244.3 / 244.0 / 244.2 tok/s against C4's
+  247.4 / 241.2 / 238.7, inside the run-to-run spread); through the server with `--suffix auto`: a suffix
+  round's MTP cell 0.641 → **0.239 ms** (round 11.60 → 11.21 ms), MTP draft 0.894 → 0.803 ms,
+  **qwen-toolcall 270.1 → 275.0, qwen-patch 252.3 → 256.2 tok/s**. The rest of the cell call (≈ 0.24 ms:
+  input norms, eh_proj over 4 streams, the mixer, three projections, prep) is the floor without a fused
+  kernel. The first server run used a stale binary (`stale/`).
+- [ ] Q4 `card` How often two window columns select the same blocks; share cell loads between columns only
+  while every column keeps its own exact set and mask.
+- [ ] Q5 `host` PLE rows in decode: gather while the GPU runs the round (serial today, 0.02 ms warm), a small
+  row cache keyed by row id. Low priority unless B4 shows more.
+- [x] Q6 `card` `attn_score` nearer the roof, after Q1: it reads ≈ 4 MB of pooled keys per layer and column
+  at 64K in 23–26 µs (≈ 170 GB/s, derived from K4's `rp-new`), and every window column reads them again.
+  One read of each key for all columns (4 heads × ≤ 4 columns of queries in registers), the same products
+  in the same order; K4's pattern (old form as `xp_attn_score` under `ATTN_XP`, `attn_xp_same_bits`,
+  `attn_vs_reference`, `window_vs_steps`). Ceiling ≈ 0.2 ms per round at 64K (score 235–260 µs), about
+  twice that near 128K (unmeasured). E1 closed the certified pruning of the same work.
+  **Done 2026-12-08, not adopted as the default (desktop, level `high`, 669 s, 0 kernel amdgpu messages;
+  `bench/results/Q6-20261208/`).** `kernels/attn_score_win.comp` (COLS = 1 … 4 as a specialisation
+  constant: one grid for all columns, each key read once, the queries of every column in registers, the
+  same products, reductions and sums) behind `ATTN_SCORE_WIN=1`; `attn_score` stays the default and the
+  prefill's kernel. **Bits** (`--test attn attn_wide_same_bits`, synthetic keys, no model): 40 cases
+  (10 positions up to 1,048,572 × 1–4 columns) bit-identical to `attn_score`, rel-L2 8.7e-8 against the
+  f64 rule; gates with the switch on: `attn_vs_reference`, `window_vs_steps` (F16, Q8_0),
+  `greedy_vs_reference`. **The premise was wrong:** in a hot chain `attn_score` with one column already
+  reads the keys at the roof (12.0 / 19.4 / 35.7 / 66.8 µs per dispatch at 32,767 / 65,536 / 131,072 /
+  262,143 blocks = 0.70–1.0 GB per ms; the "170 GB/s" above came from per-dispatch timestamps in the
+  window, which overstate small kernels). What is left is the read shared between columns — µs per
+  dispatch at 2 / 3 / 4 columns, old → new: 32,767 blocks 19.8 → 17.1, 26.9 → 23.7, 35.8 → 29.9;
+  65,536: 36.5 → 30.8, 52.7 → 42.8, 68.8 → 54.6; 131,072: 68.8 → 58.2, 102.1 → 80.6, 139.1 → 104.2;
+  262,143: 134.7 → 111.4, 192.3 → 156.7, 261.7 → 202.3 (−13 to −23 %; equal at 1 column and below 16K
+  blocks). **In the window** (`round_profile`, 131072 Q8_0, four processes old / new / new2 / old2):
+  window GPU +96 µs at 20K and −96 at 64K with 2 columns, −21 / −53 with 3 (−1.5 … +1.5 %, the score
+  kernel's own timestamps +39 / +15 at 2 columns, −22 / −44 at 3): inside the spread and of both signs,
+  so no endpoint run (the script's 1 % rule). The scan itself costs ≈ 0.27 µs per 1,000 blocks per
+  layer and column: 10 layers × 3 columns ≈ 0.5 ms per round at a 262144 context, ≈ 1 ms at 524288 —
+  take the form up again there (section T), where the chain's −20 % is ≈ 0.1–0.2 ms per round.
+- [x] Q7 `card` Top-k beyond 32,768 blocks, for contexts above 131072 (section T needs it with Q2 and Q6).
+  `attn_topk` keeps ≤ 32 keys per thread in registers and packs two counts into 16-bit halves. New
+  `attn_topk_wide.comp`: histogram across workgroups, the same 11 / 11 / 10 radix passes, the same tie
+  order (higher score, then lower block) and the same `sel` layout (u32[512] ascending, count at
+  sel + 2048, column stride `TOP_BLOCKS + 4`); recorded only when the context is above 131072, so the
+  131072 path keeps its bits and its speed. Gate: `attn_xp_same_bits`-style against the CPU rule
+  (`tests/attn.rs` `scores_from`, `top_k`) up to nv 262,144 with ties. One script with Q6 and Q2: hot
+  chains of score and top-k at nv 4K / 16K / 32K / 65K / 131K / 262K on a synthetic key buffer, 1–4
+  columns, GB/s against the roof. Pooled keys stay F16 and linear in VRAM (176 / 352 MiB at 262144 /
+  524288 for 11 caches; section T's budget does not need them smaller).
+  **First form measured 2026-12-08 (`bench/results/Q6-20261208/`, same run): exact, too slow.**
+  `kernels/attn_topk_wide.comp` = `attn_topk` with the keys read from memory in every pass and the two
+  compaction counts scanned apart, one workgroup per column; `record_topk` takes it above 32,768
+  blocks. 224 cases (7 distributions × 8 positions up to 1,048,572 × 1–4 columns) equal to the CPU
+  rule, the 112 of them at ≤ 32,768 blocks bit-identical to `attn_topk`. µs per dispatch: 59 at 32,767
+  blocks (`attn_topk` 16), 115 at 65,536, 265 at 131,072, 850 at 262,143, the same at 1–4 columns —
+  ≈ 3.5 ms per 3-column round at a 262144 context. Open: the histogram and the compaction spread over
+  workgroups (the scores of 65,536 blocks are 0.26 MB; a pass at the roof is under 1 µs).
+  **Done 2026-12-08 (desktop, level `high`, 16 s, 0 kernel amdgpu messages; `bench/results/Q7-20261208/`).**
+  `kernels/attn_topk_wide1.comp` (grid columns × slices of 32,768 blocks: each slice's own top 512 with
+  `attn_topk`'s method, written in ascending block order over the head of its score slice — scores at
+  [0, 512), block indices at [512, 1024); short slices pad with score 0 / index 0xFFFFFFFF, which only
+  the last visible slice and those after it can need) and `attn_topk_wide2.comp` (the top 512 of the
+  slices' candidates, whose order is the block order, so the tie rule carries over; ≤ 512 visible
+  blocks → the identity, as `attn_topk`). Every block of the global top 512 is in its slice's top 512.
+  `AttnKernels::record_topk` records the pair whenever the stride is above 32,768 (a multiple of
+  32,768, ≤ 16 slices); **the score array is consumed**. Gate `attn_wide_same_bits`: 392 cases
+  (7 distributions × 14 positions / contexts up to 1,048,572, among them small positions in large
+  contexts × 1–4 columns) equal to the one-workgroup form and the CPU rule, 112 of them also
+  bit-identical to `attn_topk`. µs for the pair, all columns: 14–15 at 4,096 blocks, 21 at 32,767
+  (`attn_topk` 16), 23–25 at 65,536, 25–26 at 131,072, 25–27 at 262,143 — ≈ 0.25 ms per round over
+  10 layers at any context up to 1M. Not run through a decoder: no cache above 131072 exists yet (T2).
+- [x] Q8 `host` Where the selected blocks lie and what K/V bytes compress to, for section T.
+  **Done 2026-12-08 (no card; `bench/results/Q8-20261208/`).** `bounds trace` (`crates/reference/examples/
+  bounds.rs`): one reference pass over `refs/l9000` (9000 tokens, residual forced through layer 3, layers
+  4–39 free, 560 s), all 10 attention layers, statistics over tokens 4500–8999; layer 3 equals the
+  llama.cpp dump on 6,929 of 6,949 tokens (the known rank-512 swaps). **Depth is 9K: 512 of 1,125–2,250
+  visible blocks are selected. T0 then measured 126K depth on the card: the LRU and turnover figures
+  here are upper bounds as expected (there 1× / 2× / 4× hit 57 / 73 / 84 %, turnover 42–43 %), but the
+  positional picture does not carry over — at depth the selection is far more recent (43 % within the
+  last 4K tokens, 80 % within the last 65K), so a ring by position does better there than (1) says.**
+  (1) **Selection is spread over the depth, not recent:** by age decile of the visible context, newest
+  first, layer 3: 22 12 9 8 7 7 7 7 8 12 %; the other layers 16–20 % in the newest tenth and 7–12 % in
+  each other. Selected cells within the last 512 / 1024 / 2048 / 4096 tokens: 14–18 / 22–29 / 37–46 /
+  63–69 %. A ring of the newest 512 / 1024 blocks would hold 37–46 / 63–69 % of the selected ones,
+  i.e. about its share of the context plus 10 points. (2) **It is sticky in time:** 112–147 of the 512
+  blocks are new against the previous token's set (22–29 %), the union over 4 consecutive tokens is
+  769–827 blocks, and an LRU over used blocks of 1× / 2× / 4× the selection hits 37–43 / 93–95 / 100 %.
+  At 9K depth keeping blocks by use serves ≈ 94 % with 1,024 slots where a ring by position needs most
+  of the context; T0's 126K numbers reverse that ranking (see section T), and they are the ones to use. (3) **Q8_0 cells do not compress:** 7.45–7.73 bits per code at order 0,
+  7.26–7.62 per dimension, ideal saving of a cell 3.2–6.5 % / 4.5–8.7 %; `zstd -19` on whole planes
+  3.3–5.9 %, `xz -9` 2.2–5.5 % (`compress.txt`, layers 3 / 19 / 39). Rule (15 %) not met → closed.
+
+## T — Outside proposal of 2026-12-08 (3): context beyond 131072 with a tiered K/V cache
+
+The proposal (HiSparse and others): the whole Q8_0 K/V history in system RAM, only a hot part in VRAM, up to
+the model's 1,048,576. Checked on 2026-12-08: the nine cited papers and repositories exist, but their gains
+are more concurrent requests on data-centre NVIDIA cards, none is a single-user decode result; the nearest
+evidence is Strata's `--kv-resident` (`research/03` §730, `research/04` §392: RTX 4090, 172 tok/s at 126K,
+173 at 252K, 150 at 504K, 129 at 1M; not run here). VRAM is what stops the context: the 11 caches take
+1,584 MiB at 131072 and 470–657 MiB are free. K/V is 11,968 B per token over the 11 caches = 2.9 / 5.8 /
+11.7 GiB of host memory at 262144 / 524288 / 1,048,576; the pooled keys (704 B per token) stay on the card.
+Not taken from the proposal: a pager on the CPU (the selection exists only on the GPU inside the command
+buffer: ≈ 11 more submissions per token), GVR (top-k is 16 µs per dispatch; the scan is what grows),
+attention on the CPU (SplitVerify: level on 16 cores, needs a drafter's verify step), a compact key index
+(keys are pooled already), lossless K/V compression (RAM is not short; ratio from the indexer session).
+
+Design: K/V planes on the card become a ring of `hot` cells (`cell % hot`); a linear `Heap::Host` buffer
+per cache holds every cell and `attn_sparse` / `pf_attn_q8` read a cold cell from it through its device
+address — slower, never a fault, no read-back, the selection untouched. Completed cells are copied card →
+host inside the token's command buffer before the ring overwrites them; a restore refills the overwritten
+ring slots from host. Contexts ≤ 131072 keep today's kernels, bits and speed. `hot` out of today's
+1,584 MiB after the pooled keys: ≈ 118K / 102K / 68K cells at 262144 / 524288 / 1,048,576.
+Any context above 131072 also needs Q7 (top-k past 32,768 blocks) and Q2 (score grid and scratch by
+position); both belong to the indexer work in section Q.
+Q8 (CPU, 9,000 tokens) found the selection spread over the depth and sticky in time; T0 at 126,000
+tokens found it more recent and less sticky than that (below), and a cold cell cheap: the ring (T2) is
+the tier for 262144, the slot map (T3) an addition for 524288.
+Q8 also closes lossless compression (zstd −19 saves 3.3–5.9 % of a Q8_0 plane).
+
+- [x] T0 `card` What a cold cell costs and how many there would be, before anything is built
+  (`bench/results/T0-20261208/run.sh`, one script; `--test kv_host kv_host_vs_device`, `--example
+  sel_trace`).
+  **Done 2026-12-08 (desktop, level `high`, 83 s, 0 kernel amdgpu messages).** The card's link is
+  16.0 GT/s × 16 (PCIe 4.0 x16) at the card and both bridges.
+  **Cold reads:** `attn_sparse` on a synthetic Q8_0 cache of 131072 cells in host memory (`Heap::Host`,
+  read through the device address) gives the partials of the same cells on the card bit for bit. With
+  512 blocks spread over the whole depth, a new draw per dispatch: 24.3 / 25.8 / 29.3 / 32.3 µs per
+  dispatch at 1–4 columns on the card, 97.4 / 163.0 / 241.5 / 320.7 from host memory = **+72–74 µs per
+  layer and column** (2.23 MB at 30–33 GB/s, the link's rate). With the 512 most recent blocks, which
+  the columns share: 96–100 µs at every width — cells read by several columns cost once. Copies card →
+  host / host → card: 14.6 / 18.2 GB/s at 1 MiB, 25.4 / 26.8 at 12 MiB (0.5 ms: the mirror of 1,024
+  tokens of all 11 caches), 27.1 / 28.3 at 64 MiB.
+  **Selections** (`long128k`, 320 counted teacher-forced steps per depth, 10 trunk layers pooled):
+  share of selected blocks within the last H tokens at 126,000: 43.0 % (4K), 47.6 (8K), 52.4 (16K),
+  60.3 (32K), 74.8 (49K), 80.3 (65K), 84.2 (82K), 93.3 (98K), 95.3 (115K); layers 56–67 % at 32K. At
+  64,000: 24.6 (4K), 43.8 (16K), 72.2 (32K), 77.2 (49K). At 32,000: 38.1 (4K), 52.0 (8K), 68.3 (16K).
+  Kept by use (LRU, a block enters when first selected), 1× / 2× / 4× / 8× / 16× / 32× the selection:
+  57.5 / 73.4 / 83.6 / 90.2 / 95.6 / 96.3 % at 126,000 (57.9 / 75.2 / 87.6 / 95.2 / 98.1 / 98.1 at
+  64,000); the last step is blocks never selected in the trace before, which no cache by use holds.
+  Turnover 42–43 % of a step's blocks at every depth (Q8 at 9K: 22–29 %, and 93–95 % at 2×: depth
+  changes both).
+  **Reading:** everything cold = 10 layers × 73 µs ≈ 0.7 ms per token, ≈ −15 % at 128K (3.9 ms per
+  token in B7); a ring over 45 % of the context (262144) leaves ≈ 23 % cold ≈ 0.16 ms ≈ −4 %; by use
+  ≈ 4 % cold ≈ −1 %. At 524288 the ring holds 19 % of the context: ≈ 45 % cold ≈ −8 % (estimate, the
+  trace ends at 126K). Decode predicted for 262144 before the score's growth ≈ 245 tok/s on B7's 255.5
+  at 128K, ≥ 217 with every cell cold: **go**. The ring (T2) is enough for 262144; the slot map (T3)
+  is worth ≈ 3 % there and ≈ 7 % at 524288. What decides the speed above 131072 is the score scan
+  (Q6 / Q7), not the cold cells.
+- [ ] T2 `host` `card` Recency tier. `AttnCache` with `hot` and the host buffer, `bytes()` split by heap
+  (`decode/build.rs`, `decode/memory.rs`, `tests/memory.rs` plan rows for 262144 / 524288); kernel forms
+  of `attn_sparse`, `attn_prep` (ring write) and `pf_attn_q8` used only when the context exceeds `hot`;
+  mirror copies in `attn/record.rs` and `decode/prefill/attn.rs`; ring refill on restore (`ckpt.rs`);
+  the server takes `--ctx 262144`, then 524288. **Gate:** `KV_HOT=4096` at 65536 context with Q8_0 K/V
+  bit-identical to the untiered engine in `window_vs_steps`, `prefill_vs_steps`, `greedy_vs_reference`,
+  `two_turns`, `slots`, and `spec_equals_plain` (console); `q91b` unchanged; the 131072 serving config
+  inside the noise of B7 on copy / long / reason / long128k.
+  **Host and card gate done 2026-12-08, merged (c9193fe), results in `bench/results/T2-20261208/`
+  (desktop, level `high`; the script's last check stopped on one display-side line, `REG_WAIT timeout …
+  dcn32_program_compbuf_size`, after the fifth profile had written its file; no ring timeout, no reset).**
+  Built: `attn_sparse`, `attn_prep` and `pf_attn_q8` with a second constant `HOT` (0 = today's code;
+  otherwise the planes are rings and a cell more than `HOT` − 2,048 positions behind column 0 is read
+  from the host planes `kh` / `vh`); `AttnCache { hot, host }`, `attn::kv_hot` (default ring above
+  131072: 122,880 / 106,496 / 73,728 cells at 262144 / 524288 / 1,048,576, the card memory per sequence
+  does not grow; `KV_HOT=n` for tests), `Decoder::with_tier`; `decode/tier.rs`: per cache group (trunk,
+  MTP) what host memory holds (`m`) and which cells the ring holds (`lo .. hi`), mirror in grains of
+  1,024 cells and refill after a cut back, both as one-off copies before the submission; park / unpark
+  through the host planes. `--lib tier` (no GPU): a model of ring and host through 6,000 random chunks,
+  windows with rejections, restores and park / unpark per ring size — it caught the first version
+  (state = highest position written), which left stale slots after two cut backs in a row.
+  **Gate:** `--test tier tier_equals_plain` (65536 context): prefill of 6,000 tokens, steps, 40 windows
+  with wrong columns, checkpoint, 3,000 more tokens, restore, park / another sequence of 5,000 / unpark,
+  MTP prefill and drafts — 136 logit rows of rings of 4,096 and 8,192 cells (Q8_0) and 4,096 (F16) equal
+  to the plain cache bit for bit. `window_vs_steps`, `prefill_vs_steps`, `two_turns`, `slots` pass with
+  `KV_HOT=4096 KV_Q8=1`; untiered `window_vs_steps` (F16, Q8_0), `prefill_vs_steps`,
+  `greedy_vs_reference` pass. **Speed** (`round_profile`, 131072 Q8_0, base = fb535ef twice, tier twice,
+  ring = `KV_HOT=32768` once): untiered window GPU −36 / −39 µs at 3 columns at 20,000 / 64,000 (no
+  loss). Ring at 64,000 (≈ 30 % of the selected cells cold): window +431 µs at 2 columns, +810 at 3
+  (7,330 → 8,142, +11 %), round wall +1.0 ms, `attn_sparse` 369 → 1,061 µs per 3-column window
+  (≈ 23 µs per layer and column, T0's 73 µs × 0.3); at 20,000 (nothing cold) the ring form alone costs
+  +91–95 µs per window in `attn_sparse`. A round's columns select mostly different cold cells, so a
+  round pays ≈ 3 × T0's per-token figure: ≈ +0.55–0.65 ms per 3-column round at 262144 with the default
+  ring (≈ −8 %), which makes T3 worth ≈ 0.5 ms there.
+  **Through the endpoint 2026-12-08** (branch rebased on fe810ba = the sliced top-k; server `--ctx
+  262144`; `bench/results/T4-20261208/`, 945 s, 0 kernel amdgpu lines; serving config,
+  5 seeds `--warm` on copy / long / reason, 2 seeds cold on the deep prompts; median decode tok/s):
+  131072, master / this tree untiered: copy 305.6 / 305.7, long 296.4 / 296.6, reason 298.9 / 299.0,
+  long128k 299.7 / 300.9, the same text on 32 of 32 requests. **262144** (ring of 122,880 cells, K/V
+  history 2,992 MiB of host memory, device free 419.5 MiB at load): copy 305.7, long 289.8 (−2.3 %),
+  reason 298.3, the same text as at 131072 on 15 of 15; long128k 278.7 (−7.4 %; the same text as the
+  131072 server on both seeds: cold cells and the sliced top-k are exact at depth); `long250k`
+  (249,978 prompt tokens, `tools/build-long128k.py 250000`) 249.6 and 271.2. Prefill 2,483 tok/s over
+  128K (131072: 2,469) and 1,926 tok/s over 250K (130 s).
+  **Serving since 2026-12-08 (user):** the `amd-engine` route of llama-swap starts the server with
+  `--ctx 262144` and Qwen Code's `contextWindowSize` is 262144; the server's default, the tests, gates
+  and benchmarks stay at 131072.
+  **Open:** `spec_equals_plain` with `KV_HOT` (console); a Qwen Code session past 131072 tokens (the
+  memory side query parks and unparks the sequence every turn: through host memory with the tiered
+  cache, not timed yet, T5).
+- [ ] T3 `card` Only if T0 / T2 say cold reads cost too much: a slot map per cache (`u32[ctx / 4]`) for
+  blocks kept on the card by use, not by age; a miss still reads host memory; `attn_sparse` logs missed
+  blocks and the host promotes them between tokens (HiSparse; start at 2× the selection).
+  **First step done 2026-12-08, no slot map yet (desktop, level `high`, 2,013 s, 0 kernel amdgpu lines;
+  `bench/results/T3-20261208/`).** T2 used the ring forms and the sliced top-k at every depth of a
+  tiered cache. Now a submission that ends at or below `attn::shallow_limit` (ring − 2,048 cells, at
+  most 131072: 120,832 on the 262144 route) records the plain kernels of the 131072 path (`attn_prep`,
+  `attn_sparse`, `pf_attn_q8` with `HOT` = 0, `attn_topk` over score arrays 65,536 blocks apart, a score
+  grid of 32,768 blocks): no cell is cold there and slot = cell, the same bytes. `Decoder::tier_before`
+  decides per submission (`attn::shallow_next`; back to plain only 4,096 cells below the limit) and
+  drops the recordings on a change; `KV_SHALLOW=0` = T2's behaviour. **Gates:** `--lib tier` models
+  the plain form too; `--test tier tier_equals_plain` (rings of 4,096 / 8,192 now change form on the
+  way) and the new `shallow_equals_ring` (262144, ring of 122,880: plain forms = ring forms on 136 logit
+  rows); `window_vs_steps`, `prefill_vs_steps`, `two_turns`, `slots` with `KV_HOT=8192 KV_Q8=1`;
+  untiered `window_vs_steps` (Q8_0), `prefill_vs_steps`, `greedy_vs_reference`. **Profile**
+  (`round_profile --ctx`, long128k, 3 columns, µs per window): at 20,000 / 64,000 the ring forms cost
+  +305 / +213 against 131072 (`attn_sparse` +110 / +92, the sliced pair +99 / +96 over `attn_topk`) and
+  the plain forms take all of it back (window 7,149–7,158 against 7,154; 7,352–7,403 against 7,355).
+  At 126,000 (past the limit, both the same): `attn_sparse` 386 → 703–712, top-k 221 → 314–317, draft
+  GPU 821 → 906–914 — but the window's span is not above the one 131072 run (8,054 → 7,999–8,013, round
+  wall 9,227 → 9,072–9,119), so this profile does not show T4's −7.4 % at 128K. **Endpoint** (serving
+  config, median decode tok/s; 131072 / 262144 ring forms / 262144 now): copy 305.4 / 304.1 / 305.8,
+  long 297.3 / 289.2 / 294.3, reason 299.7 / 296.7 / 298.4, long80k 321.8 / 312.8 / 321.0 (−2.8 % →
+  −0.3 %); the same text on 17 of 17 requests in every pair. **Slot map:** its ceiling at 126,000 is
+  the +320 µs of `attn_sparse` per window (≈ 4 % of a round, by per-dispatch timestamps); not built —
+  decide after the Qwen Code session past 131072 (G2). Not profiled at 200K / 250K.
+  G2's session (2026-12-08): 246–254 tok/s in long replies at 120–220K context against 267 at
+  65–120K: the slot map stays unbuilt.
+- [ ] T4 `card` Depth: decode and prefill at ≈ 200K and 256K populated (then 500K), GTT delta, B7 rules;
+  G1's needle test at 256K (512K); a llama.cpp CPU reference at one deep position if RAM and time allow.
+- [ ] T5 `host` Sessions longer than `hot`: park by handing over the host buffer, unpark by a ring
+  refill; `PARK_BUDGET` for such sequences; Qwen Code's memory side query (leaves the live sequence every
+  turn, B3) must cost a ring refill only.
+
+1,048,576 is no box: after T4, with the measured score scan (64 MiB of keys per layer and column there).
+
+## R — Recurrent state (guide p. 10, P1–P2)
+
+Stage A is built: the window leaves the GDN state untouched, columns run in registers, one state read +
+write per layer and round, the accepted prefix is committed by the next round.
+
+- [ ] R1 `card` From B8: state traffic and commit share of a round (`gdn_delta_win`, flush, checkpoints of
+  2.6–3.9 ms every 256 tokens). B8: `gdn_delta_win` (state read + write + commit) 340–400 µs per round
+  (≈ 4 %, flat with depth); checkpoints 25.6 µs per round in B7's two-turn run. Flush not timed.
+- [ ] R2 `host` → `card` Only if R1 shows a real share: ReplaySSM on one GDN layer, CPU reference first (store
+  recent inputs + an older checkpoint, rebuild the state; error growth over long sequences at intervals of
+  2 / 4 / 8 committed steps), then all layers.
+- [ ] R3 Tree verification (TreeWY): parked — only with tree-shaped drafts, which nothing here plans.
+  Proposed again on 2026-12-08 together with Bole (section E): same answer.
+
+## G — Quality and release (guide p. 11, P2; old 9.2–9.6)
+
+The logit gate exists (`--example q91b`). The guide's K/V precision experiment is done (old A8, 9.1b: Q8_0
+costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
+
+- [ ] G1 `card` Long-context checks: needle retrieval at 32K / 64K / 128K, and a tool-calling set. (old 9.2)
+- [ ] G2 `card` A real coding session through Qwen Code (`qwen`); fix what breaks; measure what its side
+  queries cost (each one that leaves the live sequence is a park / unpark or a prefill). (old 9.5)
+  **One session 2026-12-08 (desktop, level `high`, 449 s, 0 kernel amdgpu lines;
+  `bench/results/G2-20261208/`: `run.sh`, `proxy.py` logs every request, `analyze.txt`).** Qwen Code
+  0.29.6 headless (`--approval-mode auto-edit`, `reasoning_effort` high) on the server at 262144, in a
+  copy of `crates/{engine,server,gpu}/src` (567,891 characters): read every file, write
+  `ARCHITECTURE.md`. 124 requests, all of the main conversation (managed memory is off in
+  `~/.qwen/settings.json` since today: no side query, so no park / unpark — T5's question did not
+  arise), context up to 219,960 tokens, 63,084 tokens generated, 1 s in total between requests; nothing
+  broke. Replies of ≥ 200 tokens (generated / whole request time, a lower bound): 267 tok/s at
+  65–120K context, 246 at 120–180K, 254 at 180–220K — no slow-down with depth that a slot map (T3)
+  would have to repair. Tool-call turns: median 0.79 s. **What cost time:** Qwen Code's size clearing
+  (`context.clearContextOnIdle.toolResultsTotalCharsThreshold`, 500,000 characters of tool results,
+  reached at 166,750 tokens) replaced the 32 oldest tool results twice; the changed history was read
+  again from the start (87,282 tokens in 34.2 s, cached 0; 81,181 in 31.9 s) = 66 of 446 s, and the
+  document was written with 64 of the file reads cleared. Streamed replies carry `usage` but no
+  `timings`. Open: a session with edits and shell commands; full compaction (auto at 222,822 tokens)
+  was not reached. Since this session the size threshold is −1 (user): nothing is cleared before
+  the compaction.
+- [ ] G3 `card` Soak: 2 hours of agent traffic; VRAM flat, host memory under the 4 GiB park budget + 24
+  checkpoints, no desktop stutter, clean recovery from cancelled requests. (old 9.4)
+- [ ] G4 `card` Final table against the baseline, both rerun with the same 5 seeds, per workload and context
+  with the spread; into `research/00`. (old 9.3)
+- [ ] G5 `host` `amd-engine` as the default route once G1–G4 pass. (old 9.6)
+
+## X — Later, parked, out of scope
+
+- Parked, keep in mind (user, 2026-12-07): the GPU resets of `spec_equals_plain` next to the desktop (L10;
+  5 desktop runs: 3 resets, 2 passes; 0 of 2 console runs; 2026-12-08 C6: 2 more desktop passes). The test stays console-only by default, the dump
+  saver stays enabled; the narrowing steps are in `TODO-history.md` (end of Phase 7). Reopen on the next reset.
+- Later: vision (mmproj encoder, image tokens); PM4 replay; wave64, persistent kernel, int8 KV with
+  rotation, the desktop on the iGPU; the 12 open spec questions of `research/01` §16.1.
+- [ ] X1 **Optional — prefill speedup toward 3,500 tok/s.** Run this when prefill work is picked up again.
+  The 2026-12-07 cold-prefix rebaseline measured 2,204 tok/s at 19,505 tokens and 1,996 tok/s at
+  127,998, with 1,024-token chunks and serving MTP. See `bench/results/prefill-20261207-125958/summary.txt`.
+  The optimization sweep reached 2,769 tok/s with 1,536-token chunks and activation-only correction.
+  That mode missed the MTP and Q8_0 reference gates. The 2,048-token split-heap experiment hit a
+  compute-ring timeout and was removed. See `bench/results/prefill-optimization-20261207/summary.txt`.
+  - Recheck the final scratch layout from a text console with full split precision and 1,536- and
+    2,048-token chunks. Compare five cold `long` requests at each fitting size against 1,024. Record
+    TTFT, decode throughput, draft acceptance, and VRAM/GTT. Run the F16 logits, MTP draft, and `q91b`
+    gates before changing serving defaults.
+  - **Done 2026-12-07 (steps 1 and 2 below; card runs from the desktop on the user's decision, 0 kernel
+    amdgpu messages; `bench/results/X1-20261207/`, its README): exact weights in two products instead of
+    three**, the default now (`PF_INT2=0` = the old kernels; `PF_INT2_OFF=gu|down|dense` one part).
+    The idea of 7.7 taken further: wherever a weight is an integer an f16 holds exactly times a scale per
+    row and block, only the activation is split, and the scale goes onto the accumulator in registers
+    (component-wise cooperative-matrix multiply, the rows' scales loaded with stride 0 — both work on
+    RADV). (1) Experts' down, Q4_K: integers sc · q per super-block × d, min term against sub-block sums
+    of the input (`inc/gemm_expi.glsl`, `pf_subsum.comp`): 56.8 → 43.0 ms per 1,024-token chunk.
+    (2) Experts' gate and up, IQ4_XS — which 7.7 ruled out — with the scale per 32-column sub-block and
+    the bare table value as the operand (`inc/gemm_exps.glsl`): 104.4 → 72.9 ms. (3) GDN input, Q5_K:
+    integer tiles decoded once per chunk, scale and min term per super-block, the sum kept in the output
+    buffer (`dqi_q5_k.comp`, `gemm_f16i.comp`): 392.6 → 382.7 ms per chunk (3 alternating runs).
+    **Chunk 427 → 374 ms with (1) + (2); endpoint, cold: long 2,372 → 2,619 tok/s (TTFT 8.23 → 7.46 s),
+    copy 2,246 → 2,523, long80k 2,284 → 2,507, long128k 2,152 → 2,345.** Quality: q91b prefill sets
+    (4,000 positions) final against llama.cpp Vulkan mean KL 1.41e-2, top-1 96.8 %, Δ NLL +0.0057 ± 0.0038
+    (old kernels 1.42e-2, 96.5 %, +0.0077 ± 0.0035), every per-set criterion met incl. agent-deep top-1
+    (97.4 %; the old path's 95.9 misses 96.6); `prefill_pad` 0 differ, `prefill_mtp` 144/144 and 139/144,
+    `two_turns` on both caches and `slots` on Q8_0 pass; decode after the prompt unchanged (20 seeds).
+    **Open (`run3.sh` there):** the endpoint with (3) included and three F16-cache gates on the final
+    default (`prefill_layers`, the standard `prefill_vs_steps`, `slots`) — the desktop held 2.5–2.6 GiB
+    and the load was refused; all three passed with (1) + (2).
+    Found: (a) more than 32 KB of workgroup-shared memory halves a kernel's speed (35.8 KB: 67 ms, 19.5
+    KB: 43 ms for the same work) — check `attn` kernels against it (`pf_attn_q8` has 54 KB); (b)
+    `prefill_vs_steps` is one realisation per prompt: the old path itself misses it at 4,096 prompt tokens
+    (worst KL 0.295) and its mean KL moves 4e-4 … 8e-3 with the prompt length — judge number formats by
+    q91b; (c) the GDN input kernel gained only ≈ 10 % from a third fewer products: it is bound by operand
+    loads; (d) one prefill kernel compiles with 54 spilled VGPRs (`RADV_DEBUG=shaderstats`, not
+    identified). Not done: Q8_0 dense products (`ssm_out`; the form with a scale per 32 columns needs the
+    running sums in registers, wave tile 2 × 2), the deep-context item, chunk sizes.
+  - Later, not a priority (user, 2026-12-07): chunks of 3,072 and 4,096 tokens. Needs `PF_MAX` raised from
+    2,048 first (`decode/prefill.rs`: the `pstep` layout, `pf_moe_sort`'s single workgroup, every buffer
+    sized by it), then `tools/console-prefill.sh 3072 4096` from a text console (the script takes the
+    sizes as arguments and skips one whose scratch does not fit). Why 4K and not the 32K ceiling Carnelian
+    names: the scratch grows by ≈ 140 KB per token (estimate from the 1,024 and 2,048 layouts; ≈ 0.7 GiB
+    are free beside the desktop, ≈ 2 GiB more from a console), a chunk is one uninterrupted GPU job
+    (≈ 0.8 s at 2,048), and the gain is bounded by the per-chunk weight decode (≈ 74 ms, ≈ 17 % of a
+    1,024-token chunk; 2,048 recovers about half). An expert reaches full 128-pair work items at ≈ 4K.
+    Expected: 5–10 % on top of 2,048, not measured.
+  - Implement the two-product Q4_K/Q5_K path from `TODO-history.md` 7.7. Start with the routed-expert
+    down projection, then try the GDN input projection. Preserve the quantization scales and minimum
+    terms, and check the product against the float reference before benchmarking the endpoint.
+  - For deep contexts, profile and optimize exact index scoring and top-K with causal masking and the
+    existing tie order. Recheck prefill and resumed-tail latency near 128K. Consider chunk-parallel
+    GDN after the GEMM work and verify outputs and the final recurrent state across chunk boundaries.
+  - Prior art read 2026-12-07 (source only, nothing run; MIT): `android-imdad/Carnelian@rx7900xtx`, a
+    ROCm/HIP fork of Strata, claims 6,016 / 6,379 / 6,299 prompt tok/s at 4K / 16K / 32K on a 7900 XTX with
+    this model (README tables; the repo has no raw result files for Qwen4). Where the 2.5× comes from, by
+    evidence: (1) one FP16 product per multiply (`PF_F16=2`, accepted under a KL ≤ 0.016 check) where our
+    serving mode computes three; (2) a fused expert kernel `native_h11p_kernel`
+    (`engine/src/prefill/moe_fused_iq.cu`): 128 × 128 WMMA tiles, IQ4_XS / Q4_K decoded to FP16 in LDS
+    inside the kernel, grouping by expert on the GPU, empty columns skipped — its commit `3f5d75803` moved
+    the Q4_K down projection onto it (823 → 134 ms at 4K; 4K total 2,763 → 5,949 tok/s); (3) a fused WMMA
+    kernel for hyper-connection down + inject (247 → 31 ms); (4) chunks up to 32,768 tokens (ours 1,024;
+    ≈ 74 ms of our chunk is weight decode that does not shrink with it); (5) a dense GEMM of 128 × 256
+    blocks, BK 32, 8 waves, LDS double buffer, K + 64 row stride against memory-channel camping (19 → 35
+    TFLOPS at K 6144). Its GDN scan is sequential like ours (the chunked form gives +8 % and is off), PLE
+    rows come from the host, MTP K/V only for the rows the drafter can still reach. Rough count: 6,000
+    tok/s needs ≈ 34 TFLOPS of useful products; we deliver ≈ 21 (≈ 10 TMAC/s useful of 31 raw). So the
+    gap is the number format first (our single-f16 runs reached 2,550–2,780 at 512-token chunks and failed
+    the gate at a 1.6-logit flip), then chunk size, then kernel shape.
+- Out of scope under the guide's constraint (p.1, p.11): a Q8_0 n-gram table, other quants, re-quantised
+  or pruned experts, model training, an external draft model.
+
+---
+
+## Already built — do not rebuild
+
+| Item | Where |
+| --- | --- |
+| Report §1 cancel during the prompt keeps the finished prefix | `spec/generate.rs` (a316a66); verified by L1 / L2 |
+| Report §2 parked conversations under a 4 GiB budget; partial hit copies only the prefix | `spec.rs` `PARK_BUDGET`, `decode/ckpt.rs` `unpark_prefix` |
+| Report §3 prefill scratch: `x16p` / `x16p_lo` share `ys` (−94 MiB) | `decode/prefill/layout.rs` |
+| Report §4 BPE with a ranked queue instead of a rescan per merge | `crates/tokenizer/src/bpe.rs` |
+| Report §5, guide p.7: one expert unpack for all window columns that picked it | `kernels/inc/expert_slots.glsl`, `mvr_*.comp`; measured in K6: 5.5 % slower per 3-column window than a read per column, off by default (`MVR_DEDUP=1`) |
+| `cache_prompt: false` honoured | `server/src/api/chat.rs`, `engine_worker.rs` |
+| Guide p.4: exact greedy and sampled verification, margin gate, depth ≤ 3 | `spec/generate.rs`, `--test spec` |
+| Guide p.6: shortlist draft head, context ring, fused argmax, full-head fallback | old 6.2, A5 |
+| Guide p.7: pre-recorded command buffers, no descriptors, expert ids stay on the device (old 5.3) | `gpu/src/record.rs`, `decode/step.rs` |
+| Guide p.7: fused gated-residual (hyper-connection) mixers | `hc/fused.rs`, old 5.2 / 6.6 |
+| Guide p.8: multi-column mat-vec (1–4), activations in registers, required Vulkan features checked at device creation, prefill as tiled cooperative-matrix GEMM with tokens grouped by expert | `inc/matvec.glsl`, `mvr_*`, `gpu/src/lib.rs`, old 7.2–7.4 |
+| Guide p.9: in-place K/V with fused dequant, contiguous index keys, exact selection per column, page-cache read of the n-gram table | `attn_sparse.comp`, `attn.rs`, `gguf/src/model.rs` |
+| Guide p.10 stage A: lazy commit of the recurrent state | `GdnStore`, `gdn_*_win.comp`, old 6.4 |
+| Guide p.11: logit gate, K/V precision experiment, f32 accumulation | old 9.1 / 9.1b, A8 |
+| Batched router for the window (old 6.7) | closed: 79 µs per extra column |
+
+## Tried and dropped — do not repeat (details in `TODO-history.md`)
+
+| What | Result | Where |
+| --- | --- | --- |
+| Depth controller on running acceptance averages | ± 0.5 % against depth 1 | old 6.6, 2026-12-06 |
+| Mesa main (27.0.0-devel, 5734e2284c92) instead of 26.3.1 | gates pass bit for bit; decode 0.7–0.9 % slower (306.9 / 297.9 / 299.7 → 304.7 / 295.3 / 297.5 tok/s, two runs each), 2-column window GPU +13…+143 µs at 20K–126K, prefill equal | L13's run, `bench/results/A1-20261208/` |
+| Raised power cap, higher clocks, undervolt on the card | not measured: ruled out by the user (card lifetime) | `research/06`, 2026-12-08 |
+| Second draft in its own submission when margin 1 is high | the submit costs what the unused draft does | old 6.6, 2026-12-07 |
+| Gate + up + SwiGLU in one expert kernel | 647–673 µs against 577 | old 6.6, 2026-12-07 |
+| `moe_route` by rank, or with fewer barriers | 13.6 / 9.8 µs against 8.0 | old 6.6 |
+| Row-per-lane mat-vec | LM head 2,739 µs against 466 | old 6.6 |
+| Prefetching the next mixer's weights | step 0.28 ms slower | old 5.2 |
+| 64-weight units for IQ4_XS; unrolled K-quant decoders | slower | old 5.5 |
+| WMMA sparse attention on the Q8_0 cache | correct, not faster | old 7.7 |
+| Single-f16 expert GEMMs inside split prefill | fails the gate | old 7.7 |
+| 16-byte LDS stores in the expert GEMM | no difference | old 7.7 |
+| Dense prefill products on the expert kernels (weights decoded in the kernel, 128-token work items) | correct, not faster: 390.9 against 393.7 ms per chunk | X1, 2026-12-07 |
+| Two-product expert kernel with 35.8 KB of shared memory (a whole super-block decoded at a time) | 67 ms against 43 at 19.5 KB | X1, 2026-12-07 |
+| GDN gated norm as the prologue of the rows-walking `ssm_out` (one dispatch for two) | exact; 24 µs per window better at 1 column, 23 / 57 / 88 worse at 2 / 3 / 4: every workgroup computes the norm again | K2 (b), 2026-12-07 |
+| IQ4_XS codebook as a shared table of 256 byte pairs (`MVR_LUT=2`) | exact, 105 instead of 145 loop instructions, but slower than the 16-entry shared table from 2 slots on (gate 11.26 against 9.66 µs per layer); window at 1 column −0.3 … −0.6 % against the first forms | K10, 2026-12-08 |
+| No window column for a draft that is the end token, nor for the drafts behind it | exact (same text on 120 requests), the last round 9.82 → 8.85 ms (MTP) and 11.24 → 11.01 (suffix): ≈ 0.1 % of a tool-call turn, below the endpoint's drift (0.3 %); a round without drafts that goes on is in no gate. Patch: `bench/results/M2-20261207/eog-cut.patch` | M2, 2026-12-07 |
+| Certified lazy LM head and certified QSA pruning (Cauchy–Schwarz / centre + radius bounds) | bounds far above every gap: ≥ 94.9 % of the head's bytes still read, 0.0–0.6 % of indexer blocks discarded | E1, 2026-12-08 |
+| `attn_sparse` score phase with one query pointer per key block (60 % fewer executed instructions) | exact; hot chain −7 … −10 %, in the window +41 … +46 µs per round at 20K and 64K; behind `ATTN_SPARSE_XP=1` | P4, 2026-12-08 |
+| Lossless compression of the Q8_0 K/V cache | 7.3–7.7 bits per code; zstd -19 saves 3.3–5.9 %, an ideal per-dimension coder 4.5–8.7 % | Q8, 2026-12-08 |
+| `attn_score_win` as the window's default score kernel (one key read for all columns) | bit-identical, −13 to −23 % in a hot chain at 2–4 columns, but −1.5 … +1.5 % of the window at 20K / 64K (worse at 2 columns); kept behind `ATTN_SCORE_WIN` for contexts above 131072 | Q6, 2026-12-08 |
+
+## Where the open boxes of the old plan went
+
+| Old box | Now |
+| --- | --- |
+| 0.8, 8.7 memlock, service unit | L7 |
+| 5.2 fusion per layer type | K2, K3, K4, K5 (mixers done) |
+| 5.3 replay of the launch sequence | built (one recorded command buffer per step) |
+| 5.4 repack | K7 |
+| 5.5 dense kernels, 5.7 shape sweep | K2, K6 |
+| 5.6 LM head and sampler | H3 |
+| 5.8, 6.8 checkpoints; 6.6 depth sweep | B7; S2, S3 |
+| 6.7 batched router | closed, not our cost |
+| A4 / A6 / A7 / A9 | Q3 / K2 / Q2 / L8 |
+| 8.2 request mapping | L3, L4 |
+| 8.3 tool calls | L5, G2 |
+| 8.4 cancellation state | L1, L2 |
+| 8.5 idle unload, VRAM guard | L6 |
+| 9.2 / 9.3 / 9.4 / 9.5 / 9.6 | G1 / G4 / G3 / G2 / G5 |
+| Phase 10 (5 items) | X |
+
+## Decisions log (earlier rows: `TODO-history.md`)
+
+| Date | Decision | Reason |
+| --- | --- | --- |
+| 2026-12-07 | New task list; the old plan frozen as `TODO-history.md` | user: collect every open task and the guide's findings, skip what is built |
+| 2026-12-07 | Order: loose ends → guide P0 (baseline, scheduler, suffix drafter) → P1 kernels → P2 release | user |
+| 2026-12-07 | L10 (desktop GPU resets) parked, not closed | user: done for now, keep in mind |
+| 2026-12-07 | Sections reordered K → H → Q → R | B8: routed experts and GDN 18–25 % of a round each, attention 12–22 %, mixers 9–14 %, draft 6–10 %, LM head 5–8 %, PLE / state ≤ 4 % |
+| 2026-12-07 | Depth stays 2 + margins; depth 4 not built | S2: gated depth 3 −4 to −5 % on every prompt; even an oracle third draft at no cost gives +2.4 % |
+| 2026-12-07 | S3 controller not built; serving gate stays 0.5 / 1 | offline replay: tables, buckets and other gate shapes within ±0.3 % of the gate; oracle +6.4 % is not predictable from draft margins |
+| 2026-12-07 | Suffix drafts built, default off | C3: exact; +9.8 % on qwen-toolcall at k ≥ 5, but −3 to −8 % on prose at k ≥ 3; source selection belongs to C4 |
+| 2026-12-07 | `--suffix auto` is the server default (`--no-suffix` = MTP only) | C4: +10.0 % qwen-toolcall, +5.0 % qwen-patch, no loss and no suffix round on prose / thinking, tokens unchanged |
+| 2026-12-07 | Q3 taken before C5; C5 measured, not built | user's order; C5: an 8-column window costs ≈ 18.5 ms, a 7-draft suffix round gives 0.330 tokens/ms against 0.331 with 3 drafts — wait for cheaper columns (K) |
+| 2026-12-07 | S3 without an expert-union term | B5: overlap moves the window by only 2–4 % within one width and is unknown before the window runs |
+| 2026-12-07 | Qwen's MTP update of that day taken (shard 1 patched in place, original kept); the rule "no download" stands otherwise | user; M1: +7.7 to +11.7 % on copy / long / reason through the endpoint, tokens unchanged |
+| 2026-12-07 | Serving stays depth 2 + margins 0.5 / 1 on the new MTP block; depth 4 not built | M1: gated depth 2, plain depth 2 and gated depth 3 inside each other's seed spread; a third draft gives 0.22 tokens per ms against the round's 0.27 |
+| 2026-12-07 | Baseline for later speed work = `bench/results/B7-20261207-181856/` | M1: B7's own run is on the old MTP block |
+| 2026-12-07 | `SuffixPolicy::AUTO` stays never / 8 / 6 on the new MTP block | M2: per class against the MTP time of the same tokens — tool calls from 6 win by 10–14 %, 3–5 lose or tie, thinking loses at every length; answer 8+ has 3 real rounds |
+| 2026-12-07 | Section K order: K2 → K6 (4-column dense mat-vecs, routed `mvr_*`) → K3 → K5; K4 for deep contexts | K1: GDN 27 % of a 1-column window, routed kernels 45 % of every added column, the fourth column +0.4 ms over the third in the dense mat-vecs |
+| 2026-12-07 | Prefill experts and the GDN input run with exact weights in two products by default | X1: +10 % cold prefill through the endpoint, q91b at least as good as the three-product path on every set |
+| 2026-12-08 | `ssm_out` / `attn_output` on `mvd_q8_0` by default; the GDN norm stays its own dispatch | K2 (b): −1.4 % of a 3-column window, rounds −1.2 to −1.5 % through the endpoint, exact on all 40 matrices; the fused norm + `ssm_out` kernel is slower from the second column on |
+| 2026-12-08 | Routed experts: every window column reads its eight experts itself (`MVR_DEDUP=1` = the shared read of a316a66); all other mat-vec shapes stay | K6: 3-column window −5.5 %, endpoint +4.5 to +5.5 % with the same text on 25 / 25; the sweep of 231 shapes found no other shape that passes its rule in the window |
+| 2026-12-08 | K3 closed without a change of default: the shared expert read with a row walk per hit count stays behind `MVR_DEDUP=1`, the one-pass `moe_route` is dropped | K3: both bit-identical; the shared read +0.1 to +0.2 ms at 3 columns in the window (−6 to −8 % in chains), the one-pass routing 5.4 µs against 2.9 |
+| 2026-12-08 | Fused mixer kernels with every load issued before the first wait, 4 rows per `hc_down` workgroup (`HC_XP=1` = the first forms); narrow Q8_0 lanes from 4 columns on (narrowB, `MV_NARROW=` = none) | K5: bit-identical to the first forms and the own 1-column shapes; window −2.0 % at 3 columns; endpoint +0.7 to +3.8 % pooled with the same text on 25 / 25 |
+| 2026-12-08 | C6 run from the desktop, not the console | user's explicit decision after the reset history was stated; 2 of 2 passed, 0 kernel lines |
+| 2026-12-08 | Routed experts: IQ4_XS codebook in shared memory (`MVR_LUT=1`), Q4_K quants converted as masked bytes (`MVR_Q4B=1`) | K10: the same bits on 600 cases, a 3-column window −2.7 … −3.0 %, endpoint +1.0 … +1.9 % pooled with the same text on 25 / 25; the byte-pair table (`MVR_LUT=2`) has fewer instructions but is slower |
+| 2026-12-08 | Outside proposal (AI compiler, MoE megakernel, own assembly / driver): speed only; megakernel, weight-major read, lower-level runtime and external compilers not pursued; P1–P4 added | user; the records bound each at ≤ 0.1–0.27 ms per window or show it measured slower (section P); P1 found the scalar address arithmetic in `attn_sparse` and the spilling `sample_pick` |
+| 2026-12-08 | "Certified lazy inference" proposal: nothing built; Q6 added | E1: the bounds discard nothing (head ≥ 94.9 % of bytes, QSA 0.0–0.6 % of blocks); E2: 0.2–0.3 % one-token rounds inside tool calls; sampler and state already cost ≈ 2 % and ≈ 4 % |
+| 2026-12-08 | Context above 131072 planned as a tiered K/V cache (section T): 262144 first, then 524288; the rule "65536 or 131072" stands until T2 passes its gate; `research/03`'s advice to skip KV streaming reversed | user approved the plan; VRAM is the limit (1,584 MiB of caches, 470–657 MiB free), Strata's numbers show it holding speed to 252K; T0 decides before anything is built |
+| 2026-12-08 | The Qwen Code route serves 262144 (tiered K/V cache); tests, gates and benchmarks stay at 131072 | user, after T2's gate and the endpoint run: 131072 unchanged against master, 262144 exact on long128k, 305.7 / 289.8 / 298.3 tok/s on copy / long / reason, 278.7 at 128K, ≈ 260 at 250K depth |
+| 2026-12-08 | P2 closed as overlap, P3 not run; P4 not adopted (`attn_sparse` keeps its first form) | P2: the families alone add up to 0.65–0.70 ms more than a 3-column window; P4: bit-identical but 41–46 µs per round slower in the window |
+| 2026-12-08 | Indexer above 131072 (Q2, Q6, Q7) belongs to section Q; K/V compression closed | split with section T; Q8: selection is spread over depth but sticky in time (LRU of 2× the selection hits 93–95 % at 9K depth), cells compress by ≤ 6 % |
+| 2026-12-08 | `attn_score` stays the default; `attn_topk_wide` needs a multi-workgroup form before any context above 131072 is fast | Q6: one column already scans at the roof, the window gains nothing measurable at ≤ 64K depth; Q7: 115–850 µs per dispatch at 65K–262K blocks |
+| 2026-12-08 | Top-k above 131072 = a top-k per slice of 32,768 blocks + a merge | Q7: exact in 392 cases, 23–27 µs per layer at 65K–262K blocks against 115–850 for one workgroup |

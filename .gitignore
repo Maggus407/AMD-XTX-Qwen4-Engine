@@ -1,0 +1,16 @@
+target/
+*.hsaco
+*.spv
+*.co
+bench/out/
+spike/out/
+__pycache__/
+refs/
+tools/tensor-dump/tensor-dump
+tools/tensor-dump/mtp-dump
+tools/tensor-dump/tensor-dump-vk
+# raw selection dumps of examples/sel_trace (TODO T0): 7.9 MB each, written again by a run
+bench/results/*/sel-*.bin
+# Claude Code worktrees and scratch
+.claude/worktrees/
+.claude/*.patch

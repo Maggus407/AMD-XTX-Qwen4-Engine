@@ -1,0 +1,38 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+// Integer variant: xq packed int8, per 8 weights reordered on the host as (x0,x2,x4,x6),(x1,x3,x5,x7).
+layout(constant_id = 0) const uint TPR = 32;
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Nib { uvec4 nib[]; };
+layout(std430, binding = 1) readonly buffer Sc { uint sc[]; };
+layout(std430, binding = 2) readonly buffer XQ { uvec4 xq[]; };  // 2 uvec4 per 32-block
+layout(std430, binding = 3) readonly buffer XS { float xs[]; };
+layout(std430, binding = 4) readonly buffer XSUM { int xsum[]; };
+layout(std430, binding = 5) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint row0; uint nrows; };
+void main() {
+    uint lane = gl_LocalInvocationID.x % TPR;
+    uint row = row0 + gl_WorkGroupID.x * (256u / TPR) + gl_LocalInvocationID.x / TPR;
+    float acc = 0.0;
+    if (row < nrows) {
+        for (uint c = lane; c < 64u; c += TPR) {
+            uvec4 q = nib[row * 64u + c];
+            uint si = row * 64u + c;
+            float s = unpackHalf2x16(sc[si >> 1]) [si & 1u];
+            uvec4 xa = xq[c * 2u], xb = xq[c * 2u + 1u];  // xa = (e0,o0,e1,o1), xb = (e2,o2,e3,o3)
+            int d = 0;
+            d = dotPacked4x8AccSatEXT(int(q.x & 0x0F0F0F0Fu), int(xa.x), d);
+            d = dotPacked4x8AccSatEXT(int((q.x >> 4) & 0x0F0F0F0Fu), int(xa.y), d);
+            d = dotPacked4x8AccSatEXT(int(q.y & 0x0F0F0F0Fu), int(xa.z), d);
+            d = dotPacked4x8AccSatEXT(int((q.y >> 4) & 0x0F0F0F0Fu), int(xa.w), d);
+            d = dotPacked4x8AccSatEXT(int(q.z & 0x0F0F0F0Fu), int(xb.x), d);
+            d = dotPacked4x8AccSatEXT(int((q.z >> 4) & 0x0F0F0F0Fu), int(xb.y), d);
+            d = dotPacked4x8AccSatEXT(int(q.w & 0x0F0F0F0Fu), int(xb.z), d);
+            d = dotPacked4x8AccSatEXT(int((q.w >> 4) & 0x0F0F0F0Fu), int(xb.w), d);
+            acc += s * xs[c] * float(d - 8 * xsum[c]);
+        }
+    }
+    for (uint o = TPR / 2u; o > 0u; o >>= 1u) acc += subgroupShuffleXor(acc, o);
+    if (row < nrows && lane == 0u) y[row] = acc;
+}

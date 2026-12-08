@@ -1,0 +1,24 @@
+[package]
+name = "engine"
+description = "GPU decode engine for Qwen4-35B-A3B on the RX 7900 XTX"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gguf = { path = "../gguf" }
+gpu = { path = "../gpu" }
+model = { path = "../model" }
+quant = { path = "../quant" }
+rayon = "1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+benchrun = { path = "../benchrun" }
+reference = { path = "../reference" }
+tokenizer = { path = "../tokenizer" }
+template = { path = "../template" }
+serde_json = { version = "1", features = ["preserve_order"] }

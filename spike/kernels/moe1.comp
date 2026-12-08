@@ -1,0 +1,4 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define STAGE 1
+#include "inc/moe_body.glsl"

@@ -15,6 +15,20 @@ development machine (131072 context, Q8_0 K/V cache, MTP speculation depth 2, 5-
 
 Context sizes: 65536, 131072, or 262144 (the last keeps older K/V history in host memory).
 
+Speed with a full context (one prompt of that length, then 512 generated tokens; 2 seeds each):
+
+| Prompt length | Server context | Decode | Prefill | Time to first token | llama.cpp decode |
+| --- | --- | --- | --- | --- | --- |
+| 64K (65,291 tokens) | 131072 | 322 tok/s | 2,654 tok/s | 25 s | 131 tok/s |
+| 128K (127,998 tokens) | 131072 | 300 tok/s | 2,460 tok/s | 52 s | not measured |
+| 128K (127,998 tokens) | 262144 | 279 tok/s | 2,483 tok/s | 52 s | not measured |
+| 256K (249,978 tokens) | 262144 | 260 tok/s | 1,926 tok/s | 130 s | not measured |
+
+Decode speed depends on the text, because it sets how many speculated tokens are accepted: that is
+why the 64K prompt decodes faster than the short ones above. A 262144 server is as fast as a 131072
+one while the conversation is short, and slower past about 120K tokens, where it starts reading old
+K/V history from host memory.
+
 ## Status: read this first
 
 - **It has only ever run on one machine.** Nothing here was tested on another 7900 XTX, another

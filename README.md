@@ -188,9 +188,9 @@ Branch `7900xt-moe-cache-streaming` adapts this engine for a **20 GiB Radeon RX 
 | Config | KV Cache | `MoeCache` | Prefill (`2,005` tok) | Decode (`200` tok) | Median Round |
 | --- | --- | --- | ---: | ---: | ---: |
 | **Default (`--kv f16`)** | `1,452 MiB` | `519` slots (`843.4 MiB`, `40.5%`) | **`2,801.6 tok/s`** (`715.7 ms`) | **`182.6 tok/s`** (cold) | `12.03 ms` |
-| **`--kv q8 --mmproj`** (`llama-swap` default) | `792 MiB` | **`924` slots** (`1,501.5 MiB`, `72.2%`) | `2,311.8 tok/s` (`867.3 ms`) | **`183.8 tok/s`** (cold) / **`181.1 tok/s`** (warm, `t=0.6`) | **`11.34 ms`** / **`10.83 ms`** |
+| **`--kv q8 --mmproj`** (`llama-swap` default, `[15,19,20,24,27]` spilled) | `792 MiB` | **`924` slots** (`1,501.5 MiB`, `72.2%`) | **`2,713.4 tok/s`** (`738.9 ms`) | `158.6 tok/s` (cold, `ple` warming) / **`173.1 tok/s`** (warm) | `13.90 ms` / `12.05 ms` |
 
-*(With `--kv q8`, `MoeCache` expands from `519` to `924` slots, `ple` on a warm page cache is `6–8 µs/round`, and `--mmproj mmproj-BF16.gguf` runs vision on GPU with weights in `Heap::Host`, borrowing `396 MiB` of prefill scratch.)*
+*(With `--kv q8` and sparse-layer spill order `[15, 19, 20, 24, 27]`, `MoeCache` hits **`90.9%` cold / `92.3%` warm** with `764–847 MiB` DMA (`-42%` misses vs `[35..39]`), `trunk_wait` drops to `10.57 ms/round`, and `--mmproj mmproj-BF16.gguf` runs vision on GPU with weights in `Heap::Host`, borrowing `396 MiB` of prefill scratch.)*
 
 ## Credits & Licence
 

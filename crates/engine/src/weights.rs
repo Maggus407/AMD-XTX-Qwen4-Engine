@@ -163,8 +163,18 @@ pub fn plan_with_budget(model: &Model, bar: bool, device_budget: Option<u64>) ->
             dev_dense.push(i);
         }
     }
-    // Keep MTP block (blk.40) resident ahead of trunk layers when spilling experts.
-    group_order.sort_by_key(|&b| if b == 40 { (0usize, b) } else { (1usize, b) });
+    // Keep MTP block (blk.40) resident first; place broadest trunk layers next so the sparsest
+    // layers (lowest unique expert count / highest LFU hit rate) spill to Host first.
+    const SPARSE_SPILL_ORDER: &[usize] = &[19, 24, 20, 15, 27, 16, 10, 31, 6, 28, 7, 32, 25, 33, 34];
+    group_order.sort_by_key(|&b| {
+        if b == 40 {
+            (0usize, 0usize, b)
+        } else if let Some(pos) = SPARSE_SPILL_ORDER.iter().position(|&x| x == b) {
+            (2usize, SPARSE_SPILL_ORDER.len() - pos, b)
+        } else {
+            (1usize, 0usize, b)
+        }
+    });
 
     let mut arenas: Vec<(Heap, u64)> = Vec::new();
     let mut placements = Vec::new();

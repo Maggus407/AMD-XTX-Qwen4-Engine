@@ -137,9 +137,14 @@ fn serve(
 ) -> Result<(), Failure> {
     let t_load = Instant::now();
     let g = Gpu::new().map_err(failure)?;
-    // Reserve enough VRAM for KV cache, prefill scratch, shortlist, MoE LRU cache, and DEVICE_KEEP.
-    let kv_reserve = if opt.ctx <= 65536 { 3000 << 20 } else { 4000 << 20 };
-    let reserve = opt.reserve.max(kv_reserve);
+    // Dynamically reserve VRAM for KV caches (10 trunk + 1 MTP), prefill scratch, fixed decoder
+    // buffers (~175 MiB), a 900 MiB MoeCache target (enough for n_ring=2 prefill + ~550 LFU slots),
+    // and DEVICE_KEEP.
+    let hot = engine::attn::kv_hot(opt.ctx, opt.kv_q8);
+    let kv_bytes = engine::attn::AttnCache::bytes(hot, opt.kv_q8) * 11;
+    let pf_bytes = Decoder::prefill_plan_bytes(opt.ctx);
+    let dyn_reserve = kv_bytes + pf_bytes + (175 << 20) + (900 << 20) + gpu::DEVICE_KEEP;
+    let reserve = opt.reserve.max(dyn_reserve);
     let (dw, _) = engine::weights::load(&g, &w.model, reserve).map_err(failure)?;
     let mut dec = match Decoder::with_vision(
         &g,

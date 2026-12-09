@@ -78,11 +78,10 @@ impl<'g> Decoder<'g> {
             for side in 0..2 {
                 let mw = if side == 0 { &l.hc_attn } else { &l.hc_ffn };
                 if on("mixers") {
-                    k.hcf.record_cols(
+                    self.record_mixer(
                         &mut r,
+                        true,
                         mw,
-                        &s.hcf,
-                        self.eps,
                         s.res[cur],
                         pending,
                         s.res[1 - cur],
@@ -147,11 +146,10 @@ impl<'g> Decoder<'g> {
                 m += 1;
             }
         }
-        k.hcf.record_cols(
+        self.record_mixer(
             &mut r,
+            true,
             &self.head.mixer,
-            &s.hcf,
-            self.eps,
             s.res[cur],
             pending,
             s.res[1 - cur],

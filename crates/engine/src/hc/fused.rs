@@ -93,6 +93,10 @@ pub struct HcShape {
     pub down_rpg: u32,
     /// `HC_DOWN_G`: row groups of the first form's part A.
     pub down_g: u32,
+    /// `HC_PLAIN=1` (TODO K8): the decoder records no fused kernel at all but the unfused mixer
+    /// ([`Hc::record_mix`], [`Hc::record_combine`]), column by column. Not the same bits as the fused
+    /// forms (another order of the sums); both match the CPU reference (`--test hc`).
+    pub plain: bool,
 }
 
 impl HcShape {
@@ -100,6 +104,7 @@ impl HcShape {
         xp: false,
         down_rpg: 4,
         down_g: 44,
+        plain: false,
     };
 
     /// The defaults with the environment's overrides, read once per process.
@@ -116,6 +121,7 @@ impl HcShape {
                 xp: std::env::var("HC_XP").is_ok_and(|v| v != "0"),
                 down_rpg: num("HC_DOWN_RPG", d.down_rpg),
                 down_g: num("HC_DOWN_G", d.down_g),
+                plain: std::env::var("HC_PLAIN").is_ok_and(|v| v != "0"),
             };
             s.check();
             s

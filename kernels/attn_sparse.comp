@@ -23,6 +23,9 @@ layout(constant_id = 0) const uint KVQ8 = 0;
 // and kh / vh hold every cell in host memory: a cell more than HOT − 2048 positions behind column 0 is
 // read from there (the same bytes; `Decoder::tier_before` keeps both sides valid for this rule).
 layout(constant_id = 1) const uint HOT = 0;
+// Slot cache (TODO T3, kernels/attn_promote.comp): 0 = none. Otherwise a cold cell whose block has a
+// slot (`smap[block]` < SLOTS) is read from the slot planes `sk` / `sv` on the card: the same bytes.
+layout(constant_id = 2) const uint SLOTS = 0;
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer W32 { uint v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer QV4 { vec4 v[]; };
 layout(push_constant, scalar) uniform P {
@@ -39,14 +42,28 @@ layout(push_constant, scalar) uniform P {
     uint pad;
     uint64_t kh;   // host planes, HOT != 0 only
     uint64_t vh;
+    U32Buf smap;   // slot map and slot planes, SLOTS != 0 only
+    uint64_t sk;
+    uint64_t sv;
 } p;
 const uint NONE = 0xFFFFFFFFu;
 const float NINF = -1.0 / 0.0;
-// Address of (cell, kv head j) in a plane of `stride` bytes per kv head: `card` (ring when tiered) or `host`.
-uint64_t cell_at(uint64_t card, uint64_t host, uint cell, uint j, uint64_t stride) {
+// Address of (cell, kv head j) in a plane of `stride` bytes per kv head: `card` (ring when tiered), the
+// block's slot in `slot`, or `host`.
+uint64_t cell_at(uint64_t card, uint64_t host, uint64_t slot, uint cell, uint j, uint64_t stride) {
     if (HOT != 0u) {
-        if (cell + HOT < p.step.v[0] + 2048u) card = host;
-        else cell = cell % HOT;
+        if (cell + HOT < p.step.v[0] + 2048u) {
+            card = host;
+            if (SLOTS != 0u) {
+                uint s = p.smap.v[cell >> 2];
+                if (s < SLOTS) {
+                    card = slot;
+                    cell = s * 4u + (cell & 3u);
+                }
+            }
+        } else {
+            cell = cell % HOT;
+        }
     }
     return card + uint64_t(cell * 2u + j) * stride;
 }
@@ -81,7 +98,7 @@ void main() {
         float s[8];
         [[unroll]] for (uint hh = 0u; hh < 8u; hh++) s[hh] = 0.0;
         if (KVQ8 != 0u) {
-            W32 kw = W32(cell_at(p.kc, p.kh, cc, j, 272ul));
+            W32 kw = W32(cell_at(p.kc, p.kh, p.sk, cc, j, 272ul));
             for (uint b = 0u; b < 8u; b++) {
                 vec2 dd = unpackHalf2x16(kw.v[b >> 1]);
                 float d = (b & 1u) == 0u ? dd.x : dd.y;
@@ -97,7 +114,7 @@ void main() {
                 [[unroll]] for (uint hh = 0u; hh < 8u; hh++) s[hh] += d * t[hh];
             }
         } else {
-            W32 kw = W32(cell_at(p.kc, p.kh, cc, j, 512ul));
+            W32 kw = W32(cell_at(p.kc, p.kh, p.sk, cc, j, 512ul));
             // sums in blocks of 32 dims like the Q8_0 path (one running sum over 256 products was 3× less
             // accurate than attn_sparse's sum over lanes against the CPU softmax)
             for (uint b = 0u; b < 8u; b++) {
@@ -141,7 +158,7 @@ void main() {
             float x[8];
             float d = 1.0;
             if (KVQ8 != 0u) {
-                W32 vw = W32(cell_at(p.vc, p.vh, cell, j, 272ul));
+                W32 vw = W32(cell_at(p.vc, p.vh, p.sv, cell, j, 272ul));
                 vec2 dd = unpackHalf2x16(vw.v[l >> 3]);
                 d = ((l >> 2) & 1u) == 0u ? dd.x : dd.y;
                 int a = int(vw.v[4u + 2u * l]), b = int(vw.v[5u + 2u * l]);
@@ -150,7 +167,7 @@ void main() {
                     x[4u + t] = float(bitfieldExtract(b, int(8u * t), 8));
                 }
             } else {
-                W32 vw = W32(cell_at(p.vc, p.vh, cell, j, 512ul));
+                W32 vw = W32(cell_at(p.vc, p.vh, p.sv, cell, j, 512ul));
                 [[unroll]] for (uint t = 0u; t < 4u; t++) {
                     vec2 v = unpackHalf2x16(vw.v[4u * l + t]);
                     x[2u * t] = v.x;

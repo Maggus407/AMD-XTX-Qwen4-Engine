@@ -146,6 +146,9 @@ impl<'g> Decoder<'g> {
         for b in &self.hosts {
             add("K/V history (host)", b);
         }
+        for b in &self.slotbufs {
+            add("K/V slots", b);
+        }
         add("window scratch", &self.wscratch.buffer);
         if let Some(sl) = &self.short {
             add("draft shortlist", &sl.head);

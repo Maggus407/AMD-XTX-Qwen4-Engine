@@ -1,0 +1,115 @@
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -514,6 +514,94 @@
+    out_stage->layout.mapping = vk_find_struct_const(pNext, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+ }
+ 
++/* Four IQ4 indices in one word become four signed bytes. Match only the
++ * offset expressions emitted for the pinned prefill shader. Later CSE shares
++ * the two permutations between the four consumers of each packed word. */
++static bool
++is_alu_op(nir_scalar s, nir_op op)
++{
++   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == op;
++}
++
++static bool
++is_u32(nir_scalar s, uint32_t value)
++{
++   return nir_scalar_is_const(s) && nir_scalar_as_uint(s) == value;
++}
++
++static bool
++iq4_nibble(nir_scalar index, nir_scalar *word, unsigned *shift)
++{
++   if (is_alu_op(index, nir_op_ubfe)) {
++      nir_scalar offset = nir_scalar_chase_alu_src(index, 1);
++      if (!is_u32(nir_scalar_chase_alu_src(index, 2), 4) || !nir_scalar_is_const(offset))
++         return false;
++      uint64_t bit = nir_scalar_as_uint(offset);
++      if (bit > 28 || bit % 4)
++         return false;
++      *shift = bit;
++      *word = nir_scalar_chase_alu_src(index, 0);
++      return true;
++   }
++
++   nir_scalar part;
++   if (is_alu_op(index, nir_op_iand)) {
++      nir_scalar a = nir_scalar_chase_alu_src(index, 0), b = nir_scalar_chase_alu_src(index, 1);
++      if (!is_u32(a, 15) && !is_u32(b, 15))
++         return false;
++      part = is_u32(a, 15) ? b : a;
++      *shift = 0;
++   } else if (is_alu_op(index, nir_op_ushr) && is_u32(nir_scalar_chase_alu_src(index, 1), 4)) {
++      part = nir_scalar_chase_alu_src(index, 0);
++      if (!is_alu_op(part, nir_op_extract_u8))
++         return false;
++      *shift = 4;
++   } else {
++      return false;
++   }
++
++   *word = part;
++   if (is_alu_op(part, nir_op_extract_u8) || is_alu_op(part, nir_op_extract_u16)) {
++      unsigned bits = nir_scalar_alu_op(part) == nir_op_extract_u8 ? 8 : 16;
++      nir_scalar lane = nir_scalar_chase_alu_src(part, 1);
++      if (!nir_scalar_is_const(lane) || nir_scalar_as_uint(lane) >= 32 / bits)
++         return false;
++      *shift += bits * nir_scalar_as_uint(lane);
++      *word = nir_scalar_chase_alu_src(part, 0);
++   }
++   return true;
++}
++
++static bool
++lower_iq4_lookup(nir_builder *b, nir_intrinsic_instr *load, UNUSED void *data)
++{
++   if (load->intrinsic != nir_intrinsic_load_constant || load->def.num_components != 1 ||
++       load->def.bit_size != 32 || nir_intrinsic_base(load) != 0 || nir_intrinsic_range(load) != 64)
++      return false;
++   nir_scalar offset = nir_get_scalar(load->src[0].ssa, 0);
++   if (is_alu_op(offset, nir_op_iadd) && is_u32(nir_scalar_chase_alu_src(offset, 0), 0))
++      offset = nir_scalar_chase_alu_src(offset, 1);
++   if (!is_alu_op(offset, nir_op_ishl) || !is_u32(nir_scalar_chase_alu_src(offset, 1), 2))
++      return false;
++   nir_scalar word;
++   unsigned shift;
++   if (!iq4_nibble(nir_scalar_chase_alu_src(offset, 0), &word, &shift) || word.def->bit_size != 32)
++      return false;
++
++   b->cursor = nir_before_instr(&load->instr);
++   nir_def *q = nir_channel(b, word.def, word.comp);
++   if (shift & 4)
++      q = nir_ushr_imm(b, q, 4);
++   q = nir_iand_imm(b, q, 0x0f0f0f0f);
++   nir_def *lo = nir_byte_perm_amd(b, nir_imm_int(b, 0x091522cf), nir_imm_int(b, 0x40529881), q);
++   nir_def *hi = nir_byte_perm_amd(b, nir_imm_int(b, 0x8ea6ba35), nir_imm_int(b, 0x26190dfe),
++                                   nir_ixor(b, q, nir_imm_int(b, 0x08080808)));
++   nir_def *value = nir_extract_i8(b, nir_ixor(b, lo, hi), nir_imm_int(b, shift / 8));
++   nir_def_rewrite_uses(&load->def, nir_i2f32(b, value));
++   nir_instr_remove(&load->instr);
++   return true;
++}
++
+ nir_shader *
+ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
+                          const struct radv_spirv_to_nir_options *options, bool is_internal)
+@@ -927,6 +1015,17 @@
+     */
+    NIR_PASS(_, nir, nir_opt_large_constants, glsl_get_natural_size_align_bytes, 16);
+ 
++   static const uint32_t iq4_shader[8] = {0x4170a621, 0x6bd94239, 0x3faffd80, 0x7bd763c7,
++                                          0x90bc879c, 0x04b617ad, 0xcf13027e, 0xbe18a69e};
++   static const float iq4_table[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
++   if (compiler_info->ac->gfx_level == GFX11 && !compiler_info->key.use_llvm &&
++       nir->info.stage == MESA_SHADER_COMPUTE && _mesa_printed_blake3_equal(nir->info.source_blake3, iq4_shader) &&
++       nir->constant_data_size == sizeof(iq4_table) && !memcmp(nir->constant_data, iq4_table, sizeof(iq4_table))) {
++      const bool changed = nir_shader_intrinsics_pass(nir, lower_iq4_lookup, nir_metadata_control_flow, NULL);
++      if (changed && getenv("RADV_IQ4_REPORT"))
++         fputs("iq4-prefill: rewrote the prefill lookup\n", stderr);
++   }
++
+    /* Lower primitive shading rate to match HW requirements. */
+    if ((nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_GEOMETRY ||
+         nir->info.stage == MESA_SHADER_MESH) &&

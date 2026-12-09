@@ -1,0 +1,38 @@
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -514,9 +514,9 @@
+    out_stage->layout.mapping = vk_find_struct_const(pNext, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+ }
+ 
+-/* Four IQ4 indices in one word become four signed bytes. Match only the
++/* Four IQ4 indices in one word become two packed FP16 pairs. Match only the
+  * offset expressions emitted for the pinned prefill shader. Later CSE shares
+- * the two permutations between the four consumers of each packed word. */
++ * the byte lookups between the four consumers of each packed word. */
+ static bool
+ is_alu_op(nir_scalar s, nir_op op)
+ {
+@@ -593,11 +593,18 @@
+    if (shift & 4)
+       q = nir_ushr_imm(b, q, 4);
+    q = nir_iand_imm(b, q, 0x0f0f0f0f);
+-   nir_def *lo = nir_byte_perm_amd(b, nir_imm_int(b, 0x091522cf), nir_imm_int(b, 0x40529881), q);
+-   nir_def *hi = nir_byte_perm_amd(b, nir_imm_int(b, 0x8ea6ba35), nir_imm_int(b, 0x26190dfe),
+-                                   nir_ixor(b, q, nir_imm_int(b, 0x08080808)));
+-   nir_def *value = nir_extract_i8(b, nir_ixor(b, lo, hi), nir_imm_int(b, shift / 8));
+-   nir_def_rewrite_uses(&load->def, nir_i2f32(b, value));
++   /* Encode the FP16 low and high byte tables separately, then interleave them.
++    * Each permute with an immediate selector reconstructs two adjacent FP16 values. */
++   nir_def *other = nir_ixor(b, q, nir_imm_int(b, 0x08080808));
++   nir_def *low_lo = nir_byte_perm_amd(b, nir_imm_int(b, 0xff7f9f20), nir_imm_int(b, 0xefcf80f0), q);
++   nir_def *low_hi = nir_byte_perm_amd(b, nir_imm_int(b, 0xef6fafa0), nir_imm_int(b, 0x3fbf7fff), other);
++   nir_def *low = nir_ixor(b, low_lo, low_hi);
++   nir_def *high_lo = nir_byte_perm_amd(b, nir_imm_int(b, 0x36322fd2), nir_imm_int(b, 0x2b2ad6d7), q);
++   nir_def *high_hi = nir_byte_perm_amd(b, nir_imm_int(b, 0xa8aaab52), nir_imm_int(b, 0x504e4ac3), other);
++   nir_def *high = nir_ixor(b, high_lo, high_hi);
++   nir_def *pair = nir_byte_perm_amd(b, high, low, nir_imm_int(b, shift >= 16 ? 0x07030602 : 0x05010400));
++   nir_def *half = (shift & 8) ? nir_unpack_32_2x16_split_y(b, pair) : nir_unpack_32_2x16_split_x(b, pair);
++   nir_def_rewrite_uses(&load->def, nir_f2f32(b, half));
+    nir_instr_remove(&load->instr);
+    return true;
+ }

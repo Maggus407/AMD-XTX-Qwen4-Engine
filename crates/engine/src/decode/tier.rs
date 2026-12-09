@@ -92,7 +92,22 @@ impl<'g> Decoder<'g> {
             q8: self.kv_q8,
             hot: self.kv_hot,
             host: 0,
+            slots: self.kv_slots,
+            slot: 0,
         }
+    }
+
+    /// Slot cache (TODO T3): empties the maps of the group's caches — no block has a slot then.
+    fn slots_clear(&self, which: usize) -> Result<()> {
+        let c = self.cache_layout();
+        let n = self.slotbufs.len();
+        let group = if which == TRUNK { 0..n - 1 } else { n - 1..n };
+        self.gpu.once(|r| {
+            for b in &self.slotbufs[group] {
+                r.fill(b, 0, 16, 0);
+                r.fill(b, 16, c.s_head_bytes() - 16, u32::MAX);
+            }
+        })
     }
 
     /// Copies the K and V cells `from .. to` (at most a ring) of the group's caches between ring and
@@ -145,6 +160,18 @@ impl<'g> Decoder<'g> {
             a.shallow = shallow;
             self.rerecord_all()?;
         }
+        if self.kv_slots != 0 {
+            // A slot holds a block of the sequence it was filled on. Blocks get slots only when they are
+            // whole below `position of column 0 + HOT_AHEAD − ring`; `slot_top` is the highest such
+            // bound so far. A cut back to a position at or above it rewrites no cell that has a slot;
+            // one below it (or another sequence in host memory, `tier_replaced`) empties the map.
+            if pos < self.slot_top[which] {
+                self.slots_clear(which)?;
+                self.slot_top[which] = 0;
+            }
+            let top = (pos + n + HOT_AHEAD).saturating_sub(self.kv_hot);
+            self.slot_top[which] = self.slot_top[which].max(top);
+        }
         let mut t = self.tier[which];
         let (refill, mirror) = t.before(self.kv_hot, pos, n);
         if let Some((from, to)) = refill {
@@ -172,6 +199,8 @@ impl<'g> Decoder<'g> {
     /// Host memory was given the cells below `len` of another sequence ([`Decoder::unpark`]): the
     /// rings hold nothing of it.
     pub(super) fn tier_replaced(&mut self, len: u32) {
+        // the slots hold blocks of the sequence that was replaced: the next submission empties the maps
+        self.slot_top = [u32::MAX; 2];
         self.tier = [Tier {
             m: len,
             lo: 0,

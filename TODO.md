@@ -242,6 +242,9 @@ benchmarks or memory spill.
   to pursue; until then that test stays console-only. Related: Resizable BAR in the UEFI would lift the
   1 GiB host-visible heap.
 - [ ] L11 `host` `logprobs`, `/v1/completions`, `/props` — only if the Qwen Code session (G2) asks for them.
+  G2's first session (2026-12-08, read-only task) did not: its 125 logged requests are 124 ×
+  `/v1/chat/completions` and 1 × `/v1/models` (`bench/results/G2-20261208/requests.jsonl`). Stays open
+  until G2's session with edits and shell commands has run; nothing to build before that.
 - [x] L12 `host` → `card` The allocation guard of `Gpu::buffer` (`DEVICE_KEEP`) does not stop an overcommit:
   radv's budget rises with the process's own use and its "free" never fell below 0.82 GiB while the probe of
   L6 put 0.9 GiB into GTT (`bench/results/L6-20261207/hog.log`: VRAM stuck at 23.886 GiB, budget 1.06 →
@@ -1521,12 +1524,90 @@ K4 first only for deep contexts.**
   Lesson: a constant array indexed by a lane-varying value is a memory load per access on RADV; check the
   compiled code of every kernel that indexes one (prefill's `w16_iq4_xs` / `w16s_iq4_xs` and
   `unit_iq4_xs` use `KV` the same way, not examined).
-- [ ] K7 `card` Lossless repack at load (expert-major, aligned, scales apart) only where a micro-benchmark
+- [x] K7 `card` Lossless repack at load (expert-major, aligned, scales apart) only where a micro-benchmark
   shows the native block layout is the limit: bit-identical values after the round trip, no second resident
   copy of the weights, cache keyed by model hash + layout version. (old 5.4)
-- [ ] K8 `host` A runtime switch and a plain path for every fused kernel (the fused mixer has none; routed
+  **Closed 2026-12-08 by the micro-benchmark: the native layout is not the limit, no repack is built.**
+  The one layout cost on record is
+  K10's: `mvd_q8_0` (`ssm_out`, `attn_output`; 40 matrices, 356 MB per token) loads 9 words per 34-byte
+  block and shifts every other block by 16 bits. `kernels/xp_mvd_q8_0_rp.comp` = the same kernel
+  (`inc/rows_q8_0.glsl` with `Q8_RP`) on a repacked matrix, quants `i8[rows][4096]` as an aligned
+  plane and scales `f16[rows][128]` apart: 8 words and one 16-bit load per block, no shift, the same
+  arithmetic. Compiled offline (`tools/shaderstats.sh`, whole kernel, wave32, 256 threads): 331 → 313
+  instructions at 2 columns, 418 → 396 at 3, 488 → 473 at 4, VGPRs and waves unchanged; the shipped
+  kernel's SPIR-V is byte-identical to HEAD's. `--test repack`: `repack_round_trip` (host, passes) and
+  `mvd_q8_0_repack` (card): all 40 matrices repacked into a second copy for the test, bits against the
+  shipped kernel at 1–4 columns, then cold chains of both forms. Script:
+  `bench/results/K7-20261208/run.sh`. **Card run (desktop, level `high`, 1.9 GiB desktop, 0 kernel
+  amdgpu lines; `repack.log`):** the repacked form is bit-identical on 160 cases (40 matrices × 1–4
+  columns). Cold chains, µs per matrix (minimum of 25; 3 passes within 0.1), native → repacked: 1
+  column 10.97–11.06 → 10.93–10.96, 2 columns 11.63–11.68 → 11.40–11.43, 3 columns 12.60–12.65 →
+  12.36–12.41, 4 columns 13.83–13.86 → 13.57–13.73: **−0.1 µs at one column, −0.2 … −0.25 µs
+  (≈ 2 %) at 2–4**, × 40 matrices ≈ 9–10 µs of a 7.5 ms window (0.13 %). That is below what the
+  endpoint resolves and does not pay for a second on-disk layout, a cache keyed by model hash and a
+  load path of its own. The other types have no layout cost on record (K10: `mvd_q5_k` at the float
+  floor, Q4_K 144 B and IQ4_XS 136 B blocks are aligned, experts are already expert-major in the
+  file); a repack of one of them needs its own measurement first. The experiment kernel and
+  `--test repack` stay in the tree; nothing in the engine uses them.
+- [x] K8 `host` A runtime switch and a plain path for every fused kernel (the fused mixer has none; routed
   experts have `MVR=0`, GDN / PLE windows `WIN_PLAIN`).
-- [ ] K9 `card` Integer dot products with int8 activations: a number-format change, behind `q91b`, last.
+  **Done 2026-12-08.** `HC_PLAIN=1` (`HcShape::plain`, also
+  `Decoder::set_hc_shape` inside one process): step, windows and the MTP block record the mixer through
+  `Decoder::record_mixer` (`crates/engine/src/decode/mixer.rs`), which then takes the unfused kernels
+  of old 4.6 — a copy of the residual, `hc_combine` in place on the copy, `hc_norm`, mat-vec, `hc_act`,
+  mat-vec, `hc_mix` — column by column, each column on its own `HcScratch` (66 KiB per column added
+  to the step and window scratch, 0.32 MiB in all). Not the bits of the fused forms (another order of
+  the sums); windows and steps of the unfused form agree bit for bit. Host: build, clippy and
+  `cargo test --workspace --release` pass. **Card (desktop, 65536, F16 K/V, 0 kernel amdgpu lines;
+  `bench/results/K8-20261208/`, `run.sh` + one log per gate):** `--test window hc_plain_switch`
+  (new): a step is 941 dispatches fused, 1,263 unfused; over 96 tokens the unfused logits are within
+  1.1e-4 rel-L2 of the fused ones (bound 1e-3), 0 greedy picks differ, 39 unfused windows of 1–4
+  columns = the unfused steps on every column. Default build `greedy_vs_reference`: argmax equal 256 /
+  256 / 256, wrong 0. With `HC_PLAIN=1`: `window_vs_steps` 2,400 tokens, 1,423 windows, 0 positions
+  differ; `greedy_vs_reference` argmax equal 254 / 256 / 255 with 2 / 0 / 1 near-ties, wrong 0, worst
+  KL 1.1e-2 (fused 1.0e-2); `mtp_vs_reference` picks 43 / 43, drafts equal, worst rel-L2 1.7e-5. Cost
+  of the unfused form in the same tests: generated token 5.16–5.18 → 5.68–5.82 ms (incl. logits
+  download), 3-column window 8.88 ms. `spec_equals_plain` not run (console-only).
+  Inventory of the other fused or batched forms and their plain paths (read, not run): routed experts
+  `MVR=0`; dense mat-vecs with activations in registers `MVD=0` (or a list of types); GDN / PLE
+  windows `WIN_PLAIN=gdn,ple` (1-column windows only); window score `ATTN_SCORE_WIN` (off = plain);
+  first forms `HC_XP`, `ATTN_XP`, `ATTN_SPARSE_XP`; tiered attention `KV_SHALLOW=0` / `KV_HOT`; MTP
+  cells `MTP_FULL_CELL=1`; prefill `PF_EXACT=1` (all GEMMs as f32 mat-vecs), `PF_MOE_MV`, `PF_INT2=0`,
+  `PF_ATTN_WMMA`, `PF_F16`. Without a switch: `mtp_in` and the multi-column forms of attention and
+  MoE in windows of 2–4 columns (their plain path is the step itself, which `window_vs_steps` compares).
+  Found on the way, not from this change: `tools/lint-lines.sh` fails at HEAD
+  (`crates/engine/src/matvec.rs` 405 lines, limit 400) and `cargo fmt --all --check` fails on
+  `crates/reference/examples/bounds.rs`, so `check.sh` stops before clippy.
+- [x] K9 `card` Integer dot products with int8 activations: a number-format change, behind `q91b`, last.
+  **Closed 2026-12-08 by the micro-benchmark: integer dots do not buy time here, nothing enters the
+  engine, `q91b` was not run** (speed first; the quality gate only if the speed is there). The toolchain has it: glslang 16.6 takes `GL_EXT_integer_dot_product`
+  (`dotPacked4x8EXT` → `OpSUDot`), the device enables `shaderIntegerDotProduct` already, the card
+  reports the packed 4×8 dots accelerated in every signedness, and ACO emits `v_dot4_i32_iu8` (null
+  winsys). Candidate by P1 (5): the routed down projection, `mvr_q4_k`, where float arithmetic and
+  conversions are 80 % of the row body. `kernels/xp_mvr_q4_k_i8.comp` (`inc/mvr_q4_k_walk.glsl` with
+  `Q4_I8`, one column): a lane turns its 32 activations into int8 once (one scale per lane,
+  max |x| / 127) and takes one integer dot per weight word; the min term keeps the float Σ x.
+  Compiled: **row body 98 → 37 ops** (float 44 → 6, conversions 34 → 3), inner loop 157 → 96, but the
+  whole kernel 287 → 386 ops: the quantisation is a prologue per workgroup, and a workgroup walks
+  only 4 iterations at 64 rows — so the test also runs 128 and 256 rows per workgroup. The shipped
+  kernel's SPIR-V is byte-identical to HEAD's. `--test int8dot mvr_q4_k_int8` (card): rel-L2 of the
+  int8 outputs against the shipped kernel on uniform and on silu(a)·b inputs, then cold chains of
+  both forms at 8–32 slots. Script: `bench/results/K9-20261208/run.sh`.
+  **Card run (desktop, level `high`, 2.0 GiB desktop, 0 kernel amdgpu lines; `int8dot.log`).** Cold
+  chains, µs per layer at 8 / 16 / 24 / 32 slots (minimum of 25; 3 passes within 0.1), float → int8:
+  64 rows per workgroup (shipped) **7.26–7.33 / 12.73–12.78 / 18.73–18.78 / 24.17–24.34 → 6.72–6.82 /
+  12.48–12.57 / 18.37–18.39 / 23.90–24.00** (−7 % at 8 slots, −1.5 … −2 % at 16–32); 128 rows 6.92 /
+  13.78 / 20.35 / 25.41 → 6.81 / 13.18 / 19.5 / 25.0; 256 rows 8.97 / 13.19 / 18.93 / 26.14 → 8.36 /
+  13.03 / 18.8 / 25.6. A row body of 37 instead of 98 ops saves 0.3–0.5 µs per layer: the kernel
+  waits for its loads, not for its arithmetic (K6: the routed read at ≈ the roof in chains). × 40
+  layers ≈ 12–20 µs of a 7.5 ms window, ≈ 0.2 %. **What the format costs:** rel-L2 of a slot's 2,048
+  outputs against the float kernel over 1,280 products: uniform inputs median 6.6e-3, worst 1.9e-2;
+  silu(a)·b inputs median 1.9e-2, 90 % 2.9e-2, worst 4.5e-2 — four orders above the 2e-6 of the float
+  kernels, in every layer's MoE output. 0.2 % of a window does not pay for that, so no switch was
+  built and the KL gate not asked. The dense kernels and the routed gate / up have less to gain (P1 (5),
+  K6) and were not run. Not pursued; reopen only with a kernel whose time is its arithmetic. The
+  experiment kernel and `--test int8dot` stay in the tree; nothing in the engine uses them. Not looked at: the routed
+  gate / up (75 % of its body is the codebook, P1), the dense kernels (memory-bound at one column, K6).
 
 ## P — Outside proposal of 2026-12-08: compiler, megakernel, own driver
 
@@ -1665,29 +1746,118 @@ without a new measurement. The two papers dated August 2026 (Bole, TreeWY) were 
 Experiments A and B of the guide are built: 40,960 static ids + an 8,192-slot ring of context tokens,
 rows gathered bit for bit, argmax fused (`sample_max1/2`), `--shortlist 0` = full head.
 
-- [ ] H1 `card` Share of the head in a draft step on the current build. If small, stop here (guide's rule).
+- [x] H1 `card` Share of the head in a draft step on the current build. If small, stop here (guide's rule).
   B8: the draft step's `mv_q6_k` (head shortlist rows) is 95 µs of 0.43–0.56 ms GPU per step (≈ 1 % of a
   round); the step's largest kernel is `mv_q5_k` (126 µs), and at 64K its `attn_topk` (119 µs per step).
-- [ ] H2 `card` Shortlist size 16K / 24K / 32K / 40,960 against the miss counter of B6 and committed tok/s.
-- [ ] H3 `card` Target sampler: 90 µs of bitonic sorts per round. Per-workgroup top-64 inside the head
+  **Done 2026-12-08 without a new card run: today's `round_profile` of T3 has it
+  (`bench/results/T3-20261208/rp-p131.jsonl`; 131072, Q8_0 K/V, shortlist 40,960 + 8,192, long128k,
+  level `high`; the draft step's kernels have not changed since).** Per draft step, per-dispatch
+  timestamps: `mv_q6_k` (49,152 head rows, 82.6 MB) **95 µs at 20K and 64K (125 at 126K at depth 1,
+  95 at depth 2) of 385–416 µs of GPU per step = 23–25 %**; then `mv_q5_k` 87, `attn_sparse` 36,
+  `hc_down_q5_k` 32, `mvd_q5_k` 29, `hc_up_q5_k` 22, `mtp_in` 19, `attn_topk` 14–23. The draft step
+  got faster since B8 (0.43–0.56 → 0.39–0.42 ms), the head did not: it reads its rows at ≈ 870 GB/s,
+  the roof. Of a round's wall that is **1.4 % with one draft (95 of 6,946 µs at 20K), 2.4 % with two
+  (190 of 8,018)**. Small by the guide's rule: the read itself has nothing left, only fewer rows.
+- [x] H2 `card` Shortlist size 16K / 24K / 32K / 40,960 against the miss counter of B6 and committed tok/s.
+  **Not run, closed by H1's rule (2026-12-08).** Ceiling from H1: a shortlist of half the rows
+  (16,384 + 8,192) saves ≈ 47 µs per draft = 0.7 % of a round with one draft, 1.2 % with two, before
+  any miss — and 40,960 already has certain misses (B6: 7 of 279 rounds with a rejection). Reopen if
+  drafts get deeper than 3 or the round much shorter.
+- [x] H3 `card` Target sampler: 90 µs of bitonic sorts per round. Per-workgroup top-64 inside the head
   mat-vec, or a per-wave top-k and one merge. A split read of the head only if it stays exact. (old 5.6)
   From P1: `sample_pick` compiles with 54 spilled VGPRs and 4,864 B of scratch (4,043 instructions, its
   loops scalar walks of 284–408 scalar ops and 32–94 branches) — the spilling kernel of X1 (d).
   FlashSampling and a certified split read of the head were proposed on 2026-12-08: section E (the split
   read is dropped, E1).
+  **Done 2026-12-08: selection instead of the two sorts, the same bits, the default now.** Where the time is (T3's profile of today, per-dispatch
+  timestamps, per window): `sample_topk` 83–85 µs (61 workgroups, each a bitonic sort of 4,096 keys =
+  78 stages with a barrier, to keep 64), `sample_pick` 43 µs (one more sort of 4,096 over the 3,904
+  candidates, then the chain on lane 0), `sample_pen` 2–3: ≈ 130 µs, 1.8–2.0 % of a round. **Selection
+  instead of sorting, exact** (`sample_top64` in `kernels/inc/sample.glsl`; `sample_topk_sel.comp`,
+  `sample_pick_sel.comp`): a thread keeps its four keys in registers; the 64th largest of 256 bucket
+  maxima (a bucket = 16 keys) is a threshold no key of the best 64 lies below, and only 64 buckets
+  hold keys at or above it, so at most 1,024 candidates; they append themselves through an atomic
+  counter and each counts the candidates above it — its rank, its place. The same 64 keys in the same
+  places as the sort's, in 5 barriers instead of 78 and 19 KB of shared memory instead of 32. Bodies
+  moved to `inc/sample_{topk,pick}_body.glsl`; the sort kernels' SPIR-V is byte-identical to HEAD's.
+  **Switch: `SAMPLE_SEL=0` = the sorts (`Sampler::with_select`); the card run below was made with the
+  sorts as the default and `SAMPLE_SEL=1`, the default was turned afterwards.**
+  Host: `--test sample_select select_model` (the selection's steps on the CPU against a full sort, 26
+  inputs incl. 0–1,025 keys, sorted runs, 64 full buckets on top: at most 919 candidates) passes.
+  Card script `bench/results/H3-20261208/run.sh`: `select_equals_sort` (candidates and outputs byte
+  for byte on 9 logit shapes × 5 parameter sets × 4 draws, then the sampler's GPU time at 1–4 columns
+  per form), the gates with `SAMPLE_SEL=1`, old / new / new2 / old2 through the endpoint.
+  **Card run 23:34–23:44 (desktop on the user's word, level `high`, 575 s, 0 kernel amdgpu messages;
+  `bench/results/H3-20261208/`).** `select_equals_sort`: **180 cases, candidates and outputs byte for
+  byte.** The sampler alone (hot, GPU span, 3 passes within 0.2 µs), sorts → selection: **102.4 → 66.9
+  µs at 1 column, 142.6 → 79.3 at 2, 144.0 → 79.9 at 3, 184.2 → 92.4 at 4** (−35 … −50 %); per
+  dispatch stage 1 41.1 → 13.3 µs, stage 2 60.4 → 52.7. Gates with `SAMPLE_SEL=1`: `head_and_sampler`
+  (7 parameter sets × 440 tokens equal to the CPU chain, 0 at a boundary), `window_vs_steps` F16 and
+  Q8_0 (0 of 2,400 positions differ), `two_turns`, `greedy_vs_reference` pass. **Endpoint** (65536 —
+  the 131072 load was refused beside a desktop of 2,077 MiB —, warm, 5 seeds, old / new / new2 / old2,
+  the same text on 25 / 25 everywhere), median tok/s: copy 306.3 / 309.3 / 307.1 / 299.0, long 298.0 /
+  298.1 / 298.3 / 290.3, reason 299.8 / 300.3 / 300.4 / 293.7, qwen-toolcall 361.8 / 364.1 / 361.8 /
+  356.2, qwen-patch 333.9 / 334.6 / 334.9 / 330.4. `old2`, the last server, ran 1–3 % under `old`
+  on every workload (drift of the run, not the kernels), so the pooled ratio of `analyze.txt` (+0.8 …
+  +1.8 %) overstates it: against `old` alone the new form is **+0.0 … +1.0 %** — the size of the
+  −64 µs per 3-column window (0.8 % of a 7.6 ms round), which this endpoint run cannot resolve.
+  Kept as the default because the bits are the same and the kernel time is not in doubt.
+  **Left:** stage 2 is now the chain, not the selection (52.7 µs per dispatch on lane 0; it still
+  spills 54 VGPRs with its `l` / `e` / `pr` arrays of 64 and sums in f64) — ≈ 50–80 µs per window, the
+  next thing to take in the sampler if it is taken up again.
 
 ## Q — Long context: sparse attention and PLE (guide p. 9, P1)
 
 Built: cells read in place with the Q8_0 decode fused into `attn_sparse`, contiguous pooled keys, an exact
 selection per window column, the n-gram table read into the page cache at load.
 
-- [ ] Q1 `card` Indexer projections, score, top-k, sparse attention and combine timed apart at 1K, 16K, 64K
+- [x] Q1 `card` Indexer projections, score, top-k, sparse attention and combine timed apart at 1K, 16K, 64K
   and near 128K populated context (today: 2.6K only). B8 has 1K / 20K / 64K (per-dispatch, window of 2 / 3
   columns): `attn_topk` 12 / 391–400 / 593–614 µs, `attn_score` 85 / 123–135 / 203–236, `attn_sparse`
   360–378, `attn_combine` 138–164, `attn_prep` 43–59; near 128K is missing.
-- [ ] Q2 `card` Below 2,052 tokens every block is selected: skip indexer query, score and top-k there; size
+  **Done 2026-12-08 without a new card run: T3's `round_profile` of today has the missing depths on
+  the current kernels (`bench/results/T3-20261208/rp-p131.jsonl`; 131072, Q8_0 K/V, long128k, level
+  `high`; per-dispatch timestamps, µs per window over the 10 attention layers, 2 / 3 columns):**
+
+  | populated | `attn_score` | `attn_topk` | `attn_sparse` | `attn_combine` | `attn_prep` | the five | family by ablation |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 20,000 | 121 / 129 | 139 / 138 | 359 / 370 | 56 / 58 | 54 / 59 | 729 / 755 | 1,291 / 1,195 |
+  | 64,000 | 237 / 264 | 165 / 163 | 359 / 368 | 56 / 58 | 53 / 60 | 870 / 912 | 1,411 / 1,391 |
+  | 126,000 | 376 / 452 | 235 / 221 | 358 / 386 | 61 / 68 | 57 / 59 | 1,087 / 1,185 | 1,550 / 1,549 |
+
+  1K: B8's row above (older kernels; top-k 12 µs). **From 20K to 126K the family grows by ≈ 0.26–0.35 ms
+  per window, all of it score (+255 … +323 µs) and top-k (+83 … +96); sparse attention, combine and
+  prep do not move with depth.** Since K4 top-k is 139–235 µs (B8: 391–614), score is the kernel that
+  scales (Q6: it scans at the roof; its shared-read form waits for contexts above 131072). The family
+  by ablation is 0.4–0.56 ms more than its five kernels: the projections (`attn_q` / `k` / `v` /
+  `output`, indexer query; inside `mv_q8_0`, `mvd_q8_0`, `mv_f32`, which the profile does not split by
+  layer kind) and the overlap P2 describes. Not timed apart: those projections.
+- [x] Q2 `card` Below 2,052 tokens every block is selected: skip indexer query, score and top-k there; size
   the `attn_score` grid by position instead of the configured context (512 workgroups at 131072).
   ≈ 0.1–0.15 ms per token at short context. (old A7)
+  **Closed 2026-12-08 by the micro-benchmark: neither part is built.** The step is one recorded command
+  buffer, so a grid by position means recordings per grid size (T3's `tier_before` already drops the
+  recordings on a change of form) — worth it only if the empty workgroups cost something:
+  `attn_score`'s workgroups past the position exit at once. `--test attn_grid score_grid_cost`
+  (synthetic keys, no model): hot chains of 10 dispatches at 1–3 columns, the score over the whole
+  grid against a grid sized to the position (`record_score_grid`, the scores compared) and the
+  top-k, at 1,000 … 126,000 in a 131072 context and … 250,000 in 262144. Script:
+  `bench/results/Q2-20261208/run.sh`. For Qwen Code the skip below 2,052 tokens never applies (its
+  first request is > 10K tokens); it would count for the short benchmark prompts (copy 1,307, reason 407).
+  **Card run 23:47 (desktop, level `high`, 0 kernel amdgpu lines; `attn_grid.log`; the sized grid
+  writes the same scores in all 36 cases).** µs per dispatch, minimum, whole grid → sized grid at
+  1 / 2 / 3 columns, 131072: at 8,000 4.38 → 3.84 / 5.05 → 3.70 / 5.68 → 3.72; at 20,000 4.42 → 3.97 /
+  6.74 → 4.75 / 8.28 → 6.18; at 64,000 and 126,000 equal within 0.3 (8.0 / 11.8 / 14.7 and 12.3 / 19.4 /
+  26.8). 262144 the same (20,000: 8.81 → 6.17 at 3 columns; 250,000: 19.3 / 34.0 / 48.8 either way).
+  **The empty workgroups cost 0.5–2.5 µs per dispatch up to ≈ 20K and nothing beyond: ≤ 5–25 µs per
+  window (≤ 0.3 %), with a floor of ≈ 4 µs per dispatch that no grid removes** — not worth a
+  recording per grid size. **The skip below 2,052 tokens** would save the score (4–5 µs) and the top-k
+  (0.8–0.9 µs at 1,000: it already does nothing there) per layer, ≈ 55 µs per window plus the indexer
+  query projection, ≈ 0.8 % — only on prompts under 2,052 tokens, i.e. the benchmark's copy and
+  reason, never a Qwen Code request. Not built (the stop rule's copy-only gains). Seen on the way:
+  from 2,051 on the top-k is 9–10 µs per dispatch at 131072 and 14–22 at 262144 for the same position
+  (the sliced form: 16.7 against 8.8 µs at 20,000). The 262144 route does not pay that while shallow:
+  `record_topk_tier` records the one-workgroup `attn_topk` there (T3); it pays it past the limit.
 - [x] Q3 `card` MTP cache cells that only append K / V (projections + `attn_prep`) instead of the whole
   attention whose output is thrown away; ≈ 0.04 ms per round, needed by C3. Test across a 4-token pooling
   boundary and with forced rejections. (old A4; prefill already does it)
@@ -1707,10 +1877,26 @@ selection per window column, the n-gram table read into the page cache at load.
   **qwen-toolcall 270.1 → 275.0, qwen-patch 252.3 → 256.2 tok/s**. The rest of the cell call (≈ 0.24 ms:
   input norms, eh_proj over 4 streams, the mixer, three projections, prep) is the floor without a fused
   kernel. The first server run used a stale binary (`stale/`).
-- [ ] Q4 `card` How often two window columns select the same blocks; share cell loads between columns only
+- [x] Q4 `card` How often two window columns select the same blocks; share cell loads between columns only
   while every column keeps its own exact set and mask.
-- [ ] Q5 `host` PLE rows in decode: gather while the GPU runs the round (serial today, 0.02 ms warm), a small
+  **Measured 2026-12-08 without a card run, the shared read not built.** T0's selection dumps
+  (`bench/results/T0-20261208/sel-*.bin`: 384 teacher-forced steps per depth, 10 layers, 512 blocks per
+  layer and step; a window's columns are consecutive positions) through
+  `bench/results/Q4-20261208/analyze.py`, the same at 32K / 64K / 126K and in every layer:
+  two columns have 57–58 % of a column's blocks in common, three 40–43 %, four 30–35 %; a read of the
+  union instead of every column's set would skip **29 % of the block loads at 2 columns, 41–42 % at 3,
+  49 % at 4** (per layer 38–47 % at 3). But the loads are not what `attn_sparse` costs: per window it
+  takes 359 / 370 µs at 2 / 3 columns at 20K, 359 / 368 at 64K, 358 / 386 at 126K (Q1's table) — a
+  third column adds 9–28 µs for its 10 × 1.1 MB of cells, so 42 % of them is ≤ 4–12 µs of a round
+  (≈ 0.1 %), against a kernel that would have to keep a mask per column over a merged list. Not
+  pursued; the overlap figure is there for section T (cold reads: a column's cold cells are mostly
+  another column's too).
+- [x] Q5 `host` PLE rows in decode: gather while the GPU runs the round (serial today, 0.02 ms warm), a small
   row cache keyed by row id. Low priority unless B4 shows more.
+  **Not built, closed by its own condition (2026-12-08):** the gather is 13–15 µs per round with one
+  draft and 21–23 µs with two at 20K–126K (`bench/results/T3-20261208/rp-p131.jsonl`, `wall_us.ple`)
+  = 0.2–0.3 % of a round, the same as B4 / B8 (15–29 µs); the window's rows depend on the drafted
+  tokens, so only a guess could be gathered ahead. Reopen if the host timeline shows more.
 - [x] Q6 `card` `attn_score` nearer the roof, after Q1: it reads ≈ 4 MB of pooled keys per layer and column
   at 64K in 23–26 µs (≈ 170 GB/s, derived from K4's `rp-new`), and every window column reads them again.
   One read of each key for all columns (4 heads × ≤ 4 columns of queries in registers), the same products
@@ -1896,7 +2082,10 @@ Q8 also closes lossless compression (zstd −19 saves 3.3–5.9 % of a Q8_0 plan
   **Open:** `spec_equals_plain` with `KV_HOT` (console); a Qwen Code session past 131072 tokens (the
   memory side query parks and unparks the sequence every turn: through host memory with the tiered
   cache, not timed yet, T5).
-- [ ] T3 `card` Only if T0 / T2 say cold reads cost too much: a slot map per cache (`u32[ctx / 4]`) for
+  2026-12-08, later: the Qwen Code session past 131072 has run (G2: 124 requests up to 219,960
+  tokens, nothing broke; managed memory is off, so no park / unpark happened). **What keeps this box
+  open is `spec_equals_plain` with `KV_HOT` alone, a console run (the user's, as L10).**
+- [x] T3 `card` Only if T0 / T2 say cold reads cost too much: a slot map per cache (`u32[ctx / 4]`) for
   blocks kept on the card by use, not by age; a miss still reads host memory; `attn_sparse` logs missed
   blocks and the host promotes them between tokens (HiSparse; start at 2× the selection).
   **First step done 2026-12-08, no slot map yet (desktop, level `high`, 2,013 s, 0 kernel amdgpu lines;
@@ -1924,13 +2113,198 @@ Q8 also closes lossless compression (zstd −19 saves 3.3–5.9 % of a Q8_0 plan
   decide after the Qwen Code session past 131072 (G2). Not profiled at 200K / 250K.
   G2's session (2026-12-08): 246–254 tok/s in long replies at 120–220K context against 267 at
   65–120K: the slot map stays unbuilt.
-- [ ] T4 `card` Depth: decode and prefill at ≈ 200K and 256K populated (then 500K), GTT delta, B7 rules;
+  Ticked 2026-12-08 on that record: the condition of the box ("only if … cold reads cost too
+  much") is not met at 262144. Reopen with 524288.
+  **Reopened, built and gated 2026-12-09 on the user's word: the slot cache is the default above
+  131072.** T4's profile put the
+  cold reads at +0.79 ms of a 9.8 ms round at 248K. **The slot cache lives on the card alone**
+  (`crates/engine/src/attn/slots.rs`, `kernels/attn_promote.comp`): per cache a block of `slots`
+  blocks (hand, map `u32[ctx / 4]`, owner, K and V slot planes). After the top-k and before
+  `attn_sparse`, in the same command buffer, `attn_promote` copies every selected block whose four
+  cells are cold by `attn_sparse`'s rule and that has no slot from the host planes into the next
+  slot (compare-and-swap on the map entry, one atomic counter: first in, first out; the block that
+  held the slot loses its map entry) — and `attn_sparse` (third constant `SLOTS`) reads a cold cell
+  from its block's slot when the map names one. No miss log, no host work between tokens, no extra
+  submission; a slot holds the block's bytes, so nothing computed changes. The prefill does not give
+  slots (its `attn_sparse` form reads them, `pf_attn_q8` reads host memory as before).
+  **Why first in, first out is enough** (`bench/results/T3b-20261209/simulate.py` on T0's selection
+  dumps, ring scaled to the share it has at 248K): at 126,000 a quarter of the selected blocks are
+  cold; of those a slot cache misses 30.5 / 20.6 / 10.9 / 8.1 % with 1,024 / 2,048 / 4,096 / 8,192
+  slots first in first out and 26.7 / 17.3 / 9.2 / 8.1 % least recently used (at 64,000: 4.0 % and
+  3.4 % with 4,096; the floor is blocks never selected before in a trace of 320 steps).
+  **Defaults:** `kv_slots` = 4,096 above 131072 (`KV_SLOTS=n`, a power of two ≥ 2,048; `KV_SLOTS=0` =
+  the tiered cache without slots, the plain path of this box); the slots come out of the ring's bytes
+  (17.3 MiB per cache): ring 122,880 → 106,496 cells at 262144 (524288: 90,112; 1,048,576: 59,392),
+  so the shallow limit (T3's first step) moves from 120,832 to 104,448 cells and the ring forms start
+  16K earlier. **Validity:** `Decoder::tier_before` keeps per cache group the cell below which
+  blocks may have slots and empties the maps when the sequence is cut back below it or replaced
+  (unpark); a restore above it touches no slotted cell. Host: build, clippy, `--lib tier`,
+  `--test memory tier_sizes` (new ring sizes, card bytes per cache ≤ 131072's) pass; the old forms of
+  `attn_sparse` compile to the same instruction counts (1,924 / 1,969). New gate `--test tier
+  slots_equal_plain` (`KV_SLOTS=2048`, ring of 4,096 at 65536 against the plain cache: 16,000 tokens,
+  160 steps and 40 windows that give out more slots than a cache has, a restore at 3,000 and another
+  text from there). Card script: `bench/results/T3b-20261209/run.sh` (gates; `round_profile` at
+  110,000 / 200,000 / 248,000 without and with slots; long128k and long250k through the endpoint
+  without and with).
+  **Card run 01:03–01:43 (desktop of ≈ 2.0 GiB, level `high`, 2,382 s, 0 kernel amdgpu lines;
+  `run.log`, `summary.txt`).** Gates: `slots_equal_plain` — 380 rows equal to the plain cache bit for
+  bit while every trunk cache gave out 7,952–11,972 slots of its 2,048 (blocks lost their slots four to
+  six times over) and 1,184–1,913 after the cut back had emptied the maps; `tier_equals_plain` with
+  2,048 slots (Q8_0 rings of 4,096 and 8,192, 136 rows each); `shallow_equals_ring` at 262144 with
+  the default ring of 106,496 and 4,096 slots; `window_vs_steps`, `prefill_vs_steps`, `two_turns`,
+  `slots` on a ring of 8,192 with 2,048 slots; untiered `window_vs_steps` (Q8_0) and
+  `greedy_vs_reference`. **Profile** (`round_profile --ctx 262144`, long250k, without → with slots,
+  µs per 3-column window): at 248,000 `attn_sparse` 1,180 → 534 + `attn_promote` 124, **round wall
+  9,906 → 9,302 (−605, −6.1 %)**, draft GPU 952 → 911; at 200,000 `attn_sparse` 907 → 503 + 107,
+  round wall 9,403 → 9,162 (−240, −2.6 %); **at 110,000, between the new shallow limit (104,448) and
+  the old one (120,832), +298 (8,444 → 8,743, +3.5 %)**: the ring forms start earlier there
+  (`attn_sparse` 379 → 498, the sliced top-k 303 against `attn_topk` 205, `attn_promote` 31).
+  **Endpoint** (the route's server, cold, 2 seeds, the same text on 4 of 4): long128k 279.2 / 282.3 →
+  286.4 / 290.5 tok/s (+2.6 / +2.9 %), **long250k 250.5 / 272.6 → 266.5 / 290.4 (+6.4 / +6.5 %)**;
+  prefill 2,222 → 2,200 and 1,749 → 1,713 tok/s (−1 … −2 %: the prefill's Q8_0 kernel reads no slots
+  and the ring is smaller; chunks of 512 tokens in this run, so not T4's 1,860). VRAM 23.55 GiB
+  either way.
+  **Not gated:** F16 cells with slots (the F16 half of `tier_equals_plain` did not fit beside the
+  desktop; serving is Q8_0 and the F16 configuration is untiered), `spec_equals_plain` (console).
+  **What the run cost on the way** (`run-1.log` … `run-4.log`): four stops on card memory beside a
+  desktop of 2.0 GiB, none in the slot cache — the F16 plain decoder at 65536; the prefill scratch
+  for chunks of 1,024 tokens at 262144 (15 MiB over); and twice the second decoder of
+  `shallow_equals_ring`, which found the first one's memory not yet returned. The tier tests now wait
+  for the card's free memory to come back before they build the next decoder (`settle`), and the
+  script prefills in chunks of 512 at 262144.
+  The server binary of this run (built 00:43) also holds another session's uncommitted change to
+  request preparation (`crates/server/src/api/prompt_tokens.rs`, `prepare.rs`, 00:33; in
+  `tree.patch`): the same binary served old and new, so the comparison stands, the absolute numbers
+  are that tree's.
+  **Left open:** the 104–121K zone is ≈ 0.3 ms per round slower than before; slots for the prefill's
+  `pf_attn_q8`; 2,048 slots with a ring of 114,688 was not measured.
+- [x] T4 `card` Depth: decode and prefill at ≈ 200K and 256K populated (then 500K), GTT delta, B7 rules;
   G1's needle test at 256K (512K); a llama.cpp CPU reference at one deep position if RAM and time allow.
+  On record so far: T2's endpoint run (long250k 249.6 and 271.2 tok/s, prefill 1,926 tok/s over 250K,
+  the same text as 131072 on long128k) and G2 (246–254 tok/s at 120–220K). **Second part built
+  2026-12-08, not yet run on the card:** `tools/needle.py` (a passphrase comment line at 90 / 50 / 10 %
+  of a haystack cut from long250k's code to 32K / 64K / 128K / 250K tokens, one user message, greedy;
+  pass = the passphrase is in the answer's content; `--dry` prints the 12 prompts' sizes) — also the
+  needle half of G1 — and `bench/results/T4b-20261208/run.sh`: the route's server (`--ctx 262144`) on
+  the current build, long128k and long250k with 2 seeds cold (decode, prefill, VRAM, GTT per request),
+  the needles on the same server, then `round_profile --ctx 262144` on long250k at 200,000 and 250,000
+  (per kernel; T3 left those depths unprofiled). The server refuses the load beside too much desktop
+  VRAM (131072 was refused at 2,077 MiB today); the script then stops with that message. Not in the
+  script: 500K (the route is 262144), the llama.cpp CPU reference.
+  **Card run 2026-12-08 23:57 – 00:13 (desktop of 1,964 MiB, level `high`, 0 kernel amdgpu lines;
+  steps 1 and 2, `run-1.log`).** The 262144 load fitted: device free 362.7 MiB after it; GTT 377 →
+  3,418 MiB, which is the K/V history in host memory (2,992 MiB) and the staging, no spill (VRAM
+  23.6–23.9 GiB, the same GTT on every request). **Endpoint, cold, 2 seeds:** long128k decode 278.8 /
+  276.4 tok/s, prefill 2,517 / 2,470 tok/s; **long250k decode 250.3 / 272.6 tok/s (2.44 / 2.68 tokens
+  per round), prefill 1,860 / 1,874 tok/s (249,978 tokens in 134 s)** — T2's first run had 249.6 /
+  271.2 and 1,926. **Needles: 12 of 12 found**, each answer the passphrase alone after 73–509
+  characters of reasoning (`needle.jsonl`): 32K, 64K, 128K and 250K tokens with the line at 90 / 50 /
+  10 % of the haystack; at 250K the needle at 10 % lies ≈ 225,000 tokens back, far outside the ring
+  of 122,880 cells, i.e. read from host memory. Their prefill of the uncached part: 2,650–2,710 tok/s
+  at 32K, 2,530–2,630 at 64K, 2,370–2,500 at 128K, 1,730–2,020 at 250K; the prompt cache reused only
+  2,048–16,384 tokens when the needle moved from 90 % to 10 % (the shared prefix) and half the prompt
+  from 90 % to 50 %. **Step 3 did not run:** `round_profile` wants 968 tokens of text beyond its
+  deepest point and long250k has 249,956 — the script now profiles at 200,000 and 248,000
+  (`ONLY_PROFILE=1` skips steps 1 and 2).
+  Second attempt 00:22 (`run-2.log`): refused cleanly at the profiler's prefill scratch, device
+  heap short by 19 MiB (`OutOfBudget`: need 625.1 MB, free 605.8) beside a desktop of 2,119 MiB; the
+  server of the first run fitted at 1,964. A third attempt at 1,980 MiB of desktop was refused the
+  same way (free 603.3 MB): the profiler's own allocation is ≈ 21 MiB over what the card has left,
+  whatever the desktop holds between 1.98 and 2.12 GiB (why the profiler needs more than the server
+  was not looked into). Nothing ran, no kernel line.
+  **Step 3, 00:24 (`run-4.log`, `rp-262.jsonl`; the profiler's prefill in chunks of 768 tokens, 246 s,
+  0 kernel amdgpu lines; prefill to 200,000 in 94.8 s, to 248,000 in 122.9 s).** Per-dispatch
+  timestamps, µs per window at 2 / 3 columns, 262144 with the default ring of 122,880 cells; the
+  126,000 row is T3's 131072 run:
+
+  | populated | window GPU | round wall | `attn_sparse` | `attn_score` | top-k | attention's five | draft GPU |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 126,000 (131072) | 7,444 / 8,054 | 7,974 / 9,227 | 358 / 386 | 376 / 452 | 235 / 221 | 1,087 / 1,185 | 416 / 821 |
+  | 200,000 | 7,523 / 8,364 | 8,182 / 9,466 | 777 / 910 | 468 / 593 | 297 / 293 | 1,644 / 1,912 | 468 / 925 |
+  | 248,000 | 7,711 / 8,731 | 8,459 / 9,800 | 1,106 / 1,173 | 531 / 690 | 311 / 309 | 2,053 / 2,290 | 482 / 955 |
+
+  **From 126K to 248K a 3-column round is 0.57 ms longer (+6 %), and attention is all of it:**
+  `attn_sparse` +0.79 ms (the cold cells from host memory: 386 → 1,173 µs), the score scan +0.24,
+  the sliced top-k +0.09; every other kernel is where it was (`mvr_iq4_xs` 1,134–1,217, `mvd_q5_k`
+  727–733, head 505–507). The draft step pays the same reads: +67 µs per draft (`attn_sparse` 36 → 82).
+  So what a slot map (T3) could take back at 248K is ≤ 0.8 ms of a 9.8 ms round (≈ 8 %), about twice
+  its ceiling at 126K; the shared score read (Q6) ≈ 0.1–0.15 ms. Neither is built.
+  **T4 closed on this:** decode, prefill and memory at 128K and 250K through the endpoint, the
+  needles to 250K, the kernels at 200K and 248K. Not done and not planned here: 500K (the route
+  serves 262144), a llama.cpp CPU reference at depth.
 - [ ] T5 `host` Sessions longer than `hot`: park by handing over the host buffer, unpark by a ring
   refill; `PARK_BUDGET` for such sequences; Qwen Code's memory side query (leaves the live sequence every
   turn, B3) must cost a ring refill only.
+  2026-12-08: read, not built. Today a tiered `park` copies the cells host → host (`decode/ckpt.rs`:
+  `tier_sync`, then `hk` / `hv` of every cache into a new host buffer — ≈ 2.4 GiB at 200K tokens, beside
+  the 2,992 MiB of history planes, against a `PARK_BUDGET` of 4 GiB) and `unpark` copies them back; a
+  handover has to change the planes' device addresses, which the recorded command buffers hold
+  (`rerecord_all` after it). Nothing parks in the user's sessions since managed memory is off (G2: 124
+  requests, one conversation), so there is no workload to time it on: build it when a session parks
+  a sequence longer than `hot` again.
 
 1,048,576 is no box: after T4, with the measured score scan (64 MiB of keys per layer and column there).
+
+## W — Outside proposal of 2026-12-08 (4): less work per task, outside the engine
+
+A report (`research/07-math-and-inference-outside-the-engine.md`) that proposes to finish a task sooner
+by giving the engine less to do: smaller append-only tool results, a typed CPU math tool, a reasoning
+effort per turn, a telemetry fix, and three research pointers. Nothing in it was run on the card; its
+local numbers are recalculated from G2's request log (W1 repeats that). The measure is wall time per
+correctly completed task. Do not re-propose the rows marked "not pursued" without a new measurement.
+None of the eleven cited papers was read yet (W2).
+
+| Proposal item | What the records say | Verdict |
+| --- | --- | --- |
+| The G2 proxy loses `timings` | confirmed by reading: `bench/results/G2-20261208/proxy.py:89-91` takes one event that has `timings` or `usage`; the server sends `timings` on the finish chunk and `usage` on a chunk of its own after it (`crates/server/src/api/chat.rs:306-314`). G2's sentence "Streamed replies carry `usage` but no `timings`" is wrong about the server | W1 |
+| G2 table (14.48M logical / 14.00M cached prompt tokens, 482,651 fresh, 168,463 of them and 66.1 s on the two requests after a clearing, 38,969 tokens in the five longest replies) | G2 has 66 of 446 s and 87,282 + 81,181 tokens; the other figures are not on record | W1 recomputes |
+| Compact first tool results, full result behind an id | the tools are Qwen Code's own; size clearing is already off (threshold −1, G2); G2's log holds no message text, so the share of tool output in the fresh tokens is unknown | W3, mechanism and share first |
+| Typed CPU math tool | G2 contains no arithmetic; no fixture set exists; the report's break-even: avoided decode tokens / decode rate > CPU time + turn overhead + extra fresh tokens / prefill rate | W4, share first |
+| Reasoning effort per turn | the API has Off / Low / High / XHigh (`crates/template/src/lib.rs:13`, `crates/server/src/api/prepare.rs:53`), forced calls only without thinking (`prepare.rs:127`); Qwen Code sends one effort per session; the log does not separate reasoning tokens | W5, share first |
+| Schema grammars (XGrammar-2) | section E: no grammar in engine or server, a mask changes the sampled tokens; E2: 0.2–0.3 % one-token rounds inside calls. The report itself asks for it only if invalid-call retries show up | not pursued |
+| EqiForge (equality saturation over tensor algebra) | section P: no compiler project; its gains are on NVIDIA with generated kernels at a relative error of 0.01, which the bit-identity rules exclude; P4: only the window predicts the window | not pursued |
+| AutoCache (222.6× cache compression) | Q8: cells compress by ≤ 6 %, K/V compression closed; a lossy live state touches sparse attention and GDN. Only a parked snapshot could use it | not pursued; reopen with T5 if restore time asks for it |
+
+- [x] W1 `host` Telemetry first. Recompute the report's G2 table from
+  `bench/results/G2-20261208/requests.jsonl`. A collector under `tools/` (from G2's `proxy.py`; the
+  result directory stays as recorded) that keeps `timings` and `usage` each from its own event, plus
+  message sizes per role and reasoning / content / call tokens where the stream shows them; an offline
+  test with a synthetic finish event and usage event. Then prefill and decode come from `prompt_ms` /
+  `predicted_ms`, not from whole request time. Correct G2's sentence.
+  **Done 2026-12-08 (no card).** `bench/results/W1-20261208/recompute.py` over G2's log gives every
+  figure of the report's table: 124 requests / 445.8 s inside them, 14.48M logical / 14.00M cached
+  prompt tokens (96.7 %), 482,651 fresh, 168,463 of them (34.9 %) and 66.1 s (14.8 %) on requests 59
+  and 88 (87,282 with 0 cached, 81,181 with 8,192 cached), 38,969 tokens (61.8 % of 63,084) in the
+  five longest replies (15,129 / 9,330 / 7,469 / 3,557 / 3,484). 0 of the 124 log lines hold timings.
+  `tools/qwen-proxy.py` (from G2's `proxy.py`, which stays as recorded): reads every event of the
+  stream as it passes, `timings` and `usage` each from the event that carries it; of the request the
+  characters per role, the tool list's size and `reasoning_effort`; of the reply characters and
+  delta events of reasoning, content and call arguments, the number of calls, the finish reason.
+  The stream shows no tokens per part (the server merges deltas), so the parts are shares of
+  `usage.completion_tokens` by characters. `tools/qwen-proxy.py --self-test`: a synthetic stream
+  with the finish event (timings) and the usage event after it, cut into chunks of 1 / 7 / 64 / 1,000
+  bytes, a reply that is not streamed, and a request body — passes (it caught the first version,
+  which decided "stream or not" on a first chunk of one byte). G2's sentence is corrected in its box.
+  Not run against a live session: the next Qwen Code run (W3 / W5, G2's open session) uses it.
+- [ ] W2 `host` Read the eleven cited papers: each exists and says what the report says (Physical Cost
+  of Context: −33.3 % logical prompt, +608.5 % uncached prefill, +36.9 % wall time; CoACT −33 % tokens;
+  SymCode up to +13.6 points; Ares up to −52.7 % reasoning tokens; AutoCache 222.6×; PAL, Beyond
+  Accuracy, Context Has a Price, LLMCompiler, XGrammar-2, EqiForge as cited). Note per row what differs.
+- [ ] W3 `host` → `card` Tool-result size. Offline: which settings or hooks of Qwen Code 0.29.6 can
+  shorten a tool result before it enters the history (and keep it unchanged afterwards), and the share
+  of tool output in the fresh prompt tokens of a session (needs W1's collector). Card A/B only if a
+  mechanism exists and the share is worth it (10K fresh tokens ≈ 4–5 s at T4's deep prefill rates):
+  full against compact results, same task, own cache state per arm, the 262144 route; fresh and cached
+  tokens, recovery reads, time per successful task. Tasks: G2's read-heavy one, an edit-and-test one,
+  one that crosses full compaction (both open from G2).
+- [ ] W4 `host` CPU math tool. First the share: generated tokens spent on arithmetic in a real session
+  (none in G2). Stop if it is under the break-even above. Otherwise fixtures from this repo's own
+  `analyze.py` results (ratios, medians, percentiles, GB / GiB), model alone against the tool, exact
+  answers required, time per correct answer.
+- [ ] W5 `host` → `card` Reasoning effort. Offline: whether a change of effort between turns changes
+  the rendered prefix (`crates/template`) and so the cache hit; whether Qwen Code can set the effort
+  per turn; the reasoning share of generated tokens (W1's collector). Card A/B only then: `high`
+  against `low` on G2's task, same acceptance check, retries and escalations counted.
 
 ## R — Recurrent state (guide p. 10, P1–P2)
 
@@ -1952,6 +2326,9 @@ The logit gate exists (`--example q91b`). The guide's K/V precision experiment i
 costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 
 - [ ] G1 `card` Long-context checks: needle retrieval at 32K / 64K / 128K, and a tool-calling set. (old 9.2)
+  Needle half done 2026-12-08 on the 262144 route (`tools/needle.py`, T4's run,
+  `bench/results/T4b-20261208/needle.jsonl`): 12 of 12 at 32K / 64K / 128K / 250K with the needle at
+  90 / 50 / 10 %, greedy, one haystack (llama.cpp source), one phrasing. Open: the tool-calling set.
 - [ ] G2 `card` A real coding session through Qwen Code (`qwen`); fix what breaks; measure what its side
   queries cost (each one that leaves the live sequence is a park / unpark or a prefill). (old 9.5)
   **One session 2026-12-08 (desktop, level `high`, 449 s, 0 kernel amdgpu lines;
@@ -1967,8 +2344,9 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
   (`context.clearContextOnIdle.toolResultsTotalCharsThreshold`, 500,000 characters of tool results,
   reached at 166,750 tokens) replaced the 32 oldest tool results twice; the changed history was read
   again from the start (87,282 tokens in 34.2 s, cached 0; 81,181 in 31.9 s) = 66 of 446 s, and the
-  document was written with 64 of the file reads cleared. Streamed replies carry `usage` but no
-  `timings`. Open: a session with edits and shell commands; full compaction (auto at 222,822 tokens)
+  document was written with 64 of the file reads cleared. The log has `usage` but no `timings`
+  (corrected 2026-12-08, W1: the server does send `timings`, on the finish chunk; `proxy.py` kept only
+  the last event, which is the `usage` chunk. `tools/qwen-proxy.py` keeps both). Open: a session with edits and shell commands; full compaction (auto at 222,822 tokens)
   was not reached. Since this session the size threshold is −1 (user): nothing is cleared before
   the compaction.
 - [ ] G3 `card` Soak: 2 hours of agent traffic; VRAM flat, host memory under the 4 GiB park budget + 24

@@ -142,6 +142,11 @@ impl<'g> Decoder<'g> {
             } else {
                 self.k.attn.sparse_k(cache.q8)
             };
+            let slot = if cache.slots != 0 && !self.k.attn.shallow() {
+                cache.slot_args()
+            } else {
+                (0, 0, 0)
+            };
             r.dispatch(
                 sparse,
                 [N_CHUNKS, 2 * cols, 1],
@@ -159,6 +164,10 @@ impl<'g> Decoder<'g> {
                     pad: 0,
                     kh: cache.hk(),
                     vh: cache.hv(),
+                    // the ring form of `attn_sparse` reads slots; `pf_attn_q8` has no such fields
+                    smap: slot.0,
+                    sk: slot.1,
+                    sv: slot.2,
                 },
             );
             r.barrier();

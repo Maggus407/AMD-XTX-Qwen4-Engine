@@ -25,8 +25,14 @@ void rows_walk() {
     uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
     uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
     uint iters = (rpg + streams - 1u) / streams;      // uniform
+#ifdef Q8_RP
+    // Experiment (TODO K7): the repacked row, quants and scales apart. p.w = i8[rows][4096] (p.row_bytes
+    // = 4096, 16-byte aligned), p.ws = f16[rows][128]. A lane's block is 8 aligned words, no shift.
+    uint64_t wa = p.w + uint64_t(32u * bk), sa = p.ws + uint64_t(2u * bk);
+#else
     bool odd = (bk & 1u) != 0u;
     uint64_t wa = p.w + uint64_t((34u * bk) & ~3u);
+#endif
     for (uint i = 0u; i < iters; i++) {
         uint slot = stream + streams * i, row = r0 + slot;
         precise float a[NCOL];
@@ -34,13 +40,22 @@ void rows_walk() {
         if (row < rend) {                             // uniform per wave
             uint64_t ra = wa + uint64_t(row) * uint64_t(p.row_bytes);
             uvec4 u0 = W32V4(ra).v[0], u1 = W32V4(ra).v[1];
+#ifdef Q8_RP
+            uint u[8] = uint[8](u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w);
+            float d = unpackHalf2x16(uint(W16(sa + uint64_t(row) * 256ul).v[0])).x;
+#else
             uint u[9] = uint[9](u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w, W32(ra).v[8]);
             float d = unpackHalf2x16(odd ? u[0] >> 16 : u[0]).x;
+#endif
             precise float s[NCOL];
             [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] = 0.0;
             [[unroll]] for (uint g = 0u; g < 8u; g++) {
                 // four signed quants, one per byte
+#ifdef Q8_RP
+                int q = int(u[g]);
+#else
                 int q = int(odd ? u[g + 1u] : (u[g] >> 16) | (u[g + 1u] << 16));
+#endif
                 vec4 wv = vec4(bitfieldExtract(q, 0, 8), bitfieldExtract(q, 8, 8),
                                bitfieldExtract(q, 16, 8), bitfieldExtract(q, 24, 8));
                 [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] += dot(wv, xr[c][g]);

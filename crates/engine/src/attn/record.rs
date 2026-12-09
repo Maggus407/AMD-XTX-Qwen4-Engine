@@ -30,7 +30,7 @@ pub struct AttnKernels {
     /// 0, or the ring size of the tiered caches served (TODO T2, [`AttnKernels::set_hot`]): `ring` then
     /// holds `[prep, sparse]` built with that `HOT`; `prep` / `sparse` stay the plain forms.
     pub hot: u32,
-    pub(crate) ring: Option<[[Kernel; 2]; 2]>,
+    pub(crate) ring: Option<[[Kernel; 2]; 3]>,
     /// Tiered caches only (TODO T3): record the plain forms, which are the same bits while the cells
     /// read and written lie below [`shallow_limit`]. Set by `Decoder::tier_before`.
     pub shallow: bool,
@@ -125,7 +125,7 @@ impl AttnKernels {
     /// [`Self::record_score`] with a grid over the first `scan` blocks only (the columns' score arrays
     /// stay `blocks` apart).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_score_grid(
+    pub fn record_score_grid(
         &self,
         r: &mut Recorder<'_>,
         step: u64,
@@ -235,23 +235,6 @@ impl AttnKernels {
                 nsel,
                 k: TOP_BLOCKS,
                 stride,
-            },
-        );
-    }
-
-    /// Merges `attn_sparse`'s partials `part` [cols][16][N_CHUNKS][258] and gates with `qf` [cols][8192]
-    /// into `o` [cols][4096].
-    pub fn record_combine(&self, r: &mut Recorder<'_>, part: u64, qf: u64, o: u64, cols: u32) {
-        const { assert!(N_CHUNKS <= 256) };
-        r.dispatch(
-            &self.combine,
-            [16, cols, 1],
-            &CombineArgs {
-                part,
-                qf,
-                o,
-                nch: N_CHUNKS,
-                pad: 0,
             },
         );
     }
@@ -372,14 +355,25 @@ impl AttnKernels {
         r.barrier();
         self.record_topk_tier(r, step + STEP_POS, s.score, s.sel, s.nsel(), blocks, cols);
         r.barrier();
+        // slot cache (TODO T3): the selected cold blocks get their slots before they are read
+        let deep_slots = cache.slots != 0 && !self.shallow();
+        if deep_slots {
+            self.record_promote(r, st, s.sel, s.nsel(), cache, cols);
+            r.barrier();
+        }
         self.record_sparse_at(
             r,
-            step + STEP_POS,
+            st,
             s.sel,
             s.nsel(),
             s.q,
             (cache.k(), cache.v(), cache.q8),
             (cache.hk(), cache.hv()),
+            if deep_slots {
+                cache.slot_args()
+            } else {
+                (0, 0, 0)
+            },
             s.part,
             cols,
         );

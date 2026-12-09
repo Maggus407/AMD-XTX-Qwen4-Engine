@@ -103,16 +103,16 @@ impl<'g> Decoder<'g> {
                 let mw = if side == 0 { &l.hc_attn } else { &l.hc_ffn };
                 mark!("HC mixers");
                 if on("mixers") {
-                    k.hcf.record(
+                    self.record_mixer(
                         &mut r,
+                        false,
                         mw,
-                        &s.hcf,
-                        self.eps,
                         s.res[cur],
                         pending,
                         s.res[1 - cur],
                         s.mixed,
                         s.inj[m % 2],
+                        1,
                     );
                 }
                 r.barrier();
@@ -169,16 +169,16 @@ impl<'g> Decoder<'g> {
             }
         }
         mark!("head (final mixer + LM head)");
-        k.hcf.record(
+        self.record_mixer(
             &mut r,
+            false,
             &self.head.mixer,
-            &s.hcf,
-            self.eps,
             s.res[cur],
             pending,
             s.res[1 - cur],
             s.mixed,
             0,
+            1,
         );
         r.barrier();
         cur = 1 - cur;

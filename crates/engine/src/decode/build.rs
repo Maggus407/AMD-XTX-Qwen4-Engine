@@ -51,8 +51,9 @@ impl<'g> Decoder<'g> {
             "ring of {hot} cells"
         );
         let mut attn = AttnKernels::new(gpu)?;
+        let kv_slots = crate::attn::kv_slots(ctx, hot);
         if hot < ctx {
-            attn.set_hot(gpu, hot)?;
+            attn.set_hot(gpu, hot, kv_slots)?;
             gpu.check_budget(
                 Heap::Host,
                 11 * AttnCache::host_bytes(ctx, kv_q8),
@@ -95,6 +96,7 @@ impl<'g> Decoder<'g> {
             8192 * 4,
             4 * 4096 * 4,
         ]);
+        sizes.extend(HcScratch::BYTES);
         let total: u64 = sizes.iter().map(|s| s.next_multiple_of(256)).sum();
         let mut scratch = gpu.arena(Heap::Device, total)?;
         let mut a = |n: u64| scratch.alloc(n).map(|s| s.addr);
@@ -156,14 +158,27 @@ impl<'g> Decoder<'g> {
             cand: a(cand_bytes(N_VOCAB))?,
             m_res: [0, 0],
             m_cat: 0,
+            hc: HcScratch {
+                xn: 0,
+                li: 0,
+                lo: 0,
+                g: 0,
+            },
         };
         let ple_win = a(WIN_BYTES)?;
         let (m_res, m_cat) = ([a(8192 * 4)?, a(8192 * 4)?], a(4 * 4096 * 4)?);
+        let hc = HcScratch {
+            xn: a(HcScratch::BYTES[0])?,
+            li: a(HcScratch::BYTES[1])?,
+            lo: a(HcScratch::BYTES[2])?,
+            g: a(HcScratch::BYTES[3])?,
+        };
 
         let n_gdn = (0..N_LAYER).filter(|&i| !is_attn(i)).count() as u64;
         let mut states = gpu.arena(Heap::Device, n_gdn * GdnState::BYTES.next_multiple_of(256))?;
         let mut caches = Vec::new();
         let mut hosts = Vec::new();
+        let mut slotbufs = Vec::new();
         // one cache: its block on the card and, tiered, its host block
         let mut cache = |caches: &mut Vec<Buffer>| -> Result<AttnCache> {
             let b = gpu.buffer(Heap::Device, AttnCache::bytes_hot(ctx, kv_q8, hot))?;
@@ -173,12 +188,19 @@ impl<'g> Decoder<'g> {
                 q8: kv_q8,
                 hot,
                 host: 0,
+                slots: kv_slots,
+                slot: 0,
             };
             caches.push(b);
             if hot < ctx {
                 let h = gpu.buffer(Heap::Host, AttnCache::host_bytes(ctx, kv_q8))?;
                 c.host = h.addr;
                 hosts.push(h);
+            }
+            if kv_slots != 0 {
+                let sb = gpu.buffer(Heap::Device, AttnCache::slot_bytes(ctx, kv_q8, kv_slots))?;
+                c.slot = sb.addr;
+                slotbufs.push(sb);
             }
             Ok(c)
         };
@@ -203,6 +225,7 @@ impl<'g> Decoder<'g> {
         let mut s = s;
         s.m_res = m_res;
         s.m_cat = m_cat;
+        s.hc = hc;
         let t = |n: &str| w.get(n).unwrap_or_else(|| panic!("{n}"));
         let eh = t("blk.40.nextn.eh_proj.weight");
         assert_eq!(eh.dims, vec![4096, 2048]);
@@ -267,6 +290,10 @@ impl<'g> Decoder<'g> {
             kv_hot: hot,
             hosts,
             tier: Default::default(),
+            kv_slots,
+            slotbufs,
+            // the maps are emptied by the first submission
+            slot_top: [u32::MAX; 2],
             step,
             scratch,
             states,

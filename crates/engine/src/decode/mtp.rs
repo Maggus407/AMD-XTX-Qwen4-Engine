@@ -65,9 +65,7 @@ impl<'g> Decoder<'g> {
         );
         r.barrier();
         let [r0, r1] = s.m_res;
-        k.hcf.record(
-            r, &m.hc_attn, &s.hcf, self.eps, r0, None, r1, s.mixed, s.inj[0],
-        );
+        self.record_mixer(r, false, &m.hc_attn, r0, None, r1, s.mixed, s.inj[0], 1);
         r.barrier();
         // a cache cell needs only the append (TODO Q3); `set_mtp_full_cell` = the whole attention, as before
         let MtpRun::Draft(o) = run else {
@@ -117,17 +115,7 @@ impl<'g> Decoder<'g> {
             out: s.out,
             inj: s.inj[0],
         };
-        k.hcf.record(
-            r,
-            &m.hc_ffn,
-            &s.hcf,
-            self.eps,
-            r1,
-            Some(c1),
-            r0,
-            s.mixed,
-            s.inj[1],
-        );
+        self.record_mixer(r, false, &m.hc_ffn, r1, Some(c1), r0, s.mixed, s.inj[1], 1);
         r.barrier();
         k.moe.record(r, &k.mv, &m.moe, &s.moe, s.mixed, s.out);
         r.barrier();
@@ -136,8 +124,7 @@ impl<'g> Decoder<'g> {
             inj: s.inj[1],
         };
         // the head mixer folds in the last combine and writes h_out = r1
-        k.hcf
-            .record(r, &m.head, &s.hcf, self.eps, r0, Some(c2), r1, s.mixed, 0);
+        self.record_mixer(r, false, &m.head, r0, Some(c2), r1, s.mixed, 0, 1);
         r.barrier();
         // LM head: all rows, or the shortlist's rows (then the sampler's slots are mapped back to ids)
         let (hw, rows) = match &self.short {

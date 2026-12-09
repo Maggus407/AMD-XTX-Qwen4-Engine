@@ -30,6 +30,26 @@ fn hash(v: &[f32]) -> u64 {
     h.finish()
 }
 
+/// Waits until the device heap has `want` bytes free again (less 32 MiB), at most 60 s: the memory of a
+/// decoder that was just destroyed comes back with a delay (2026-12-09: the second decoder of
+/// `shallow_equals_ring` found 0.33 GiB free where the first had found everything), and beside a full
+/// desktop the next one does not fit until it has.
+fn settle(g: &Gpu, want: u64) {
+    let t = std::time::Instant::now();
+    let free = || g.budget(gpu::Heap::Device).unwrap().free();
+    while free() + (32 << 20) < want && t.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if t.elapsed().as_millis() >= 250 {
+        println!(
+            "waited {:.1} s for the card's memory: {} of {} MiB free",
+            t.elapsed().as_secs_f64(),
+            free() >> 20,
+            want >> 20
+        );
+    }
+}
+
 /// Every logit row the scenario reads, as (what, hash).
 fn scenario(dec: &mut Decoder, w: &model::Weights, ids: &[u32]) -> Vec<(String, u64)> {
     let greedy = SampleParams::greedy();
@@ -192,7 +212,14 @@ fn tier_equals_plain() {
     assert!(ids.len() >= 14000, "prompt too short: {}", ids.len());
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
+    // TIER_Q8_ONLY=1: without the F16 half, whose plain decoder at 65536 does not fit beside a desktop
+    // that holds more than ≈ 2 GiB of VRAM
+    let q8_only = std::env::var("TIER_Q8_ONLY").is_ok_and(|v| v == "1");
     for (q8, rings) in [(true, &[4096u32, 8192][..]), (false, &[4096][..])] {
+        if !q8 && q8_only {
+            println!("tier: F16 cells skipped (TIER_Q8_ONLY)");
+            continue;
+        }
         let run = |hot: u32| {
             let t = std::time::Instant::now();
             let mut dec = Decoder::with_tier(
@@ -255,6 +282,7 @@ fn shallow_equals_ring() {
     let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
     let hot = engine::attn::kv_hot(CTX, true);
     assert!(hot < CTX && engine::attn::shallow_limit(hot) > 20_000);
+    let free0 = g.budget(gpu::Heap::Device).unwrap().free();
     let run = |shallow: bool| {
         // SAFETY: this test is the only thread of its process that reads or writes the environment.
         unsafe {
@@ -264,6 +292,7 @@ fn shallow_equals_ring() {
                 std::env::set_var("KV_SHALLOW", "0");
             }
         }
+        settle(&g, free0);
         let t = std::time::Instant::now();
         let (eps, rope) = (w.cfg.rms_eps, w.cfg.rope_freq_base as f32);
         let mut dec = Decoder::with_tier(&g, &dw, CTX, eps, rope, false, true, hot).unwrap();
@@ -283,6 +312,138 @@ fn shallow_equals_ring() {
     }
     println!(
         "shallow: plain forms = ring forms, bit for bit on {} rows, {ts:.1} s",
+        got.len()
+    );
+    dw.free(&g);
+}
+
+/// TODO T3: the slot cache against the plain cache, bit for bit, with blocks losing their slots and
+/// with a cut back that empties the maps. Run with `KV_SLOTS=2048` (the fewest a cache may have); the
+/// tiered decoder has a ring of 4,096 cells at 65536 (Q8_0).
+///
+/// Prefill of 3,000 tokens, a checkpoint, prefill to 16,000 (4,000 blocks, all but the last ≈ 500
+/// cold); 160 steps and 40 windows of 4 columns, each of which gives slots to the cold blocks it
+/// selects — more than 2,048 over the run, so blocks lose their slots and get them again (asserted
+/// through `Decoder::slot_hands`); then a restore of the checkpoint at 3,000, far below the cells
+/// that have slots, and another text from there: 9,000 tokens of prefill and 60 steps, whose blocks
+/// reuse the numbers of blocks that had slots.
+/// `KV_SLOTS=2048 cargo test -p engine --release --test tier slots_equal_plain -- --ignored --nocapture`
+#[test]
+#[ignore = "needs the GPU"]
+fn slots_equal_plain() {
+    const HOT: u32 = 4096;
+    let slots = engine::attn::kv_slots(CTX, HOT);
+    assert_eq!(slots, 2048, "run with KV_SLOTS=2048");
+    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let w = model::Weights::open(&mp).unwrap();
+    let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
+    let text =
+        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let ids: Vec<u32> = tok.encode(&text, true);
+    assert!(ids.len() >= 16400, "prompt too short: {}", ids.len());
+    // the second text: the first 3,000 tokens, then another part of the prompt
+    let ids2: Vec<u32> = ids[..3000]
+        .iter()
+        .chain(&ids[5000..14100])
+        .copied()
+        .collect();
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
+    let greedy = SampleParams::greedy();
+    let free0 = g.budget(gpu::Heap::Device).unwrap().free();
+    let run = |hot: u32| {
+        settle(&g, free0);
+        let t = std::time::Instant::now();
+        let (eps, rope) = (w.cfg.rms_eps, w.cfg.rope_freq_base as f32);
+        let mut dec = Decoder::with_tier(&g, &dw, CTX, eps, rope, false, true, hot).unwrap();
+        let mut rec: Vec<(String, u64)> = Vec::new();
+        let feed = |dec: &mut Decoder, seq: &[u32], from: usize, to: usize| {
+            let rows = model::ple::rows_for_sequence(&w.cfg, &seq[..to]);
+            let mut pos = from;
+            while pos < to {
+                let n = (to - pos).min(pf_max() as usize);
+                let pl: Vec<f32> = rows[pos..pos + n]
+                    .iter()
+                    .flat_map(|r| model::ple::embedding(&w, r))
+                    .collect();
+                dec.prefill(&seq[pos..pos + n], pos as u32, &pl, false)
+                    .unwrap();
+                pos += n;
+            }
+        };
+        let ple1 = |seq: &[u32], p: usize| {
+            let prev = |k: usize| p.checked_sub(k).map(|i| seq[i]);
+            model::ple::embedding(&w, &model::ple::rows(&w.cfg, seq[p], [prev(1), prev(2)]))
+        };
+        dec.reset().unwrap();
+        feed(&mut dec, &ids, 0, 3000);
+        dec.checkpoint(3000, None).unwrap();
+        feed(&mut dec, &ids, 3000, 16000);
+        let mut pos = 16000;
+        for _ in 0..160 {
+            dec.step(ids[pos], pos as u32, &ple1(&ids, pos), &greedy)
+                .unwrap();
+            rec.push((format!("step {pos}"), hash(&dec.logits().unwrap())));
+            pos += 1;
+        }
+        for i in 0..40 {
+            let pl: Vec<f32> = (0..4).flat_map(|c| ple1(&ids, pos + c)).collect();
+            dec.window(&ids[pos..pos + 4], pos as u32, &pl, &[greedy; 4])
+                .unwrap();
+            for c in 0..4 {
+                rec.push((
+                    format!("window {i} column {c} at {}", pos + c),
+                    hash(&dec.window_logits(c as u32).unwrap()),
+                ));
+            }
+            dec.accept(4);
+            pos += 4;
+        }
+        let hands = dec.slot_hands().unwrap();
+        dec.restore(3000).unwrap();
+        feed(&mut dec, &ids2, 3000, 12000);
+        for pos in 12000..12060 {
+            dec.step(ids2[pos], pos as u32, &ple1(&ids2, pos), &greedy)
+                .unwrap();
+            rec.push((
+                format!("second text, step {pos}"),
+                hash(&dec.logits().unwrap()),
+            ));
+        }
+        let hands2 = dec.slot_hands().unwrap();
+        dec.destroy();
+        (rec, hands, hands2, t.elapsed().as_secs_f64())
+    };
+    let (want, h, _, ts) = run(CTX);
+    assert!(h.is_empty(), "a plain cache has no slots");
+    println!(
+        "slots: every cell on the card: {} rows, {ts:.1} s",
+        want.len()
+    );
+    let (got, hands, hands2, ts) = run(HOT);
+    println!(
+        "slots: ring of {HOT} cells, {slots} slots per cache: slots given out per trunk cache {:?} on the \
+         first text, {:?} on the second (after the cut back); {ts:.1} s",
+        &hands[..10],
+        &hands2[..10]
+    );
+    assert_eq!(got.len(), want.len());
+    for (a, b) in got.iter().zip(&want) {
+        assert!(a == b, "`{}` differs from the plain cache (`{}`)", a.0, b.0);
+    }
+    assert!(
+        hands[..10].iter().all(|&n| n > slots),
+        "no trunk cache gave out more slots than it has: nothing lost its slot"
+    );
+    assert!(
+        hands2[..10]
+            .iter()
+            .zip(&hands[..10])
+            .all(|(b, a)| b < a && *b > 0),
+        "the cut back did not empty the maps"
+    );
+    println!(
+        "slots: = plain, bit for bit on {} rows, with blocks losing their slots and a cut back below them",
         got.len()
     );
     dw.free(&g);

@@ -441,3 +441,111 @@ fn quiet_vs_step() {
     dec.destroy();
     dw.free(&g);
 }
+
+/// The unfused mixer behind `HC_PLAIN=1` (TODO K8) against the fused one, in one process
+/// (`Decoder::set_hc_shape`): the same N tokens through plain steps with either form — the logits agree
+/// within TOL (another order of the sums, so not bit for bit) — and then through windows of 1..4
+/// accepted columns in the unfused form, which must give the bits of its own steps.
+/// `cargo test -p engine --release --test window hc_plain_switch -- --ignored --nocapture`
+#[test]
+#[ignore = "needs the GPU"]
+fn hc_plain_switch() {
+    const N: usize = 96;
+    /// rel-L2 of the logits, unfused against fused, after up to N tokens of state.
+    const TOL: f64 = 1e-3;
+    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let w = model::Weights::open(&mp).unwrap();
+    let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
+    let text =
+        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let ids: Vec<u32> = tok.encode(&text, true).into_iter().take(N).collect();
+    assert_eq!(ids.len(), N, "prompt too short");
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
+    let mut dec = Decoder::new(
+        &g,
+        &dw,
+        CTX,
+        w.cfg.rms_eps,
+        w.cfg.rope_freq_base as f32,
+        false,
+    )
+    .unwrap();
+    let greedy = SampleParams::greedy();
+    let rows = model::ple::rows_for_sequence(&w.cfg, &ids);
+    let steps = |dec: &mut Decoder| {
+        dec.reset().unwrap();
+        (0..N)
+            .map(|pos| {
+                let e = model::ple::embedding(&w, &rows[pos]);
+                let (o, _) = dec.step(ids[pos], pos as u32, &e, &greedy).unwrap();
+                (dec.logits().unwrap(), o.token)
+            })
+            .collect::<Vec<_>>()
+    };
+    let fused_shape = dec.hc_shape();
+    assert!(!fused_shape.plain, "run without HC_PLAIN");
+    let fused = steps(&mut dec);
+    let n_fused = dec.launches().0;
+    dec.set_hc_shape(engine::hc::HcShape {
+        plain: true,
+        ..fused_shape
+    })
+    .unwrap();
+    let plain = steps(&mut dec);
+    let n_plain = dec.launches().0;
+    assert!(n_plain > n_fused, "{n_plain} dispatches against {n_fused}");
+    let rel = |a: &[f32], b: &[f32]| {
+        let (mut d, mut n) = (0f64, 0f64);
+        for (x, y) in a.iter().zip(b) {
+            d += (*x as f64 - *y as f64).powi(2);
+            n += (*y as f64).powi(2);
+        }
+        (d / n.max(1e-300)).sqrt()
+    };
+    let worst = (fused.iter().zip(&plain))
+        .map(|(f, p)| rel(&p.0, &f.0))
+        .fold(0f64, f64::max);
+    let picks = (fused.iter().zip(&plain))
+        .filter(|(f, p)| f.1 != p.1)
+        .count();
+
+    // windows in the unfused form against its own steps
+    dec.reset().unwrap();
+    let (mut pos, mut bad, mut windows) = (0usize, 0usize, 0usize);
+    while pos < N {
+        let cols = (1 + windows % 4).min(N - pos);
+        let mut ples = Vec::with_capacity(cols * 2048);
+        for row in &rows[pos..pos + cols] {
+            ples.extend(model::ple::embedding(&w, row));
+        }
+        let (outs, _) = dec
+            .window(
+                &ids[pos..pos + cols],
+                pos as u32,
+                &ples,
+                &vec![greedy; cols],
+            )
+            .unwrap();
+        for c in 0..cols {
+            let lg = dec.window_logits(c as u32).unwrap();
+            let (want, pick) = &plain[pos + c];
+            if hash(&lg) != hash(want) || outs[c].token != *pick {
+                bad += 1;
+            }
+        }
+        dec.accept(cols as u32);
+        windows += 1;
+        pos += cols;
+    }
+    println!(
+        "{N} tokens: step of {n_fused} dispatches fused, {n_plain} unfused; unfused against fused logits \
+         worst rel-L2 {worst:.1e}, {picks} greedy picks differ; {windows} unfused windows, {bad} columns \
+         differ from the unfused steps"
+    );
+    dec.set_hc_shape(fused_shape).unwrap();
+    dec.destroy();
+    dw.free(&g);
+    assert!(worst <= TOL, "worst rel-L2 {worst:.1e}");
+    assert_eq!(bad, 0);
+}

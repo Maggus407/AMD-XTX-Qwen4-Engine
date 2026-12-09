@@ -1,5 +1,6 @@
 //! The kernel forms for tiered caches (TODO T2, T3), the sparse attention dispatch and the cache append.
 
+use super::slots::SLOTS_MIN;
 use super::*;
 
 /// The highest end (position + cells written) of a submission whose kernels may be the plain forms on
@@ -26,7 +27,9 @@ impl AttnKernels {
     /// Builds the forms of `prep` and `sparse` for tiered caches whose planes on the card are rings of
     /// `hot` cells ([`AttnCache::spec_hot`]; 0 = untiered, as built). `KV_SHALLOW=0`: they are used at
     /// every depth; otherwise the plain forms while [`AttnKernels::shallow`] is set.
-    pub fn set_hot(&mut self, gpu: &Gpu, hot: u32) -> Result<()> {
+    /// `slots`: the caches' slot cache (TODO T3, [`kv_slots`]; 0 = none): `sparse` reads slots and
+    /// `attn_promote` is built.
+    pub fn set_hot(&mut self, gpu: &Gpu, hot: u32, slots: u32) -> Result<()> {
         if hot == self.hot {
             return Ok(());
         }
@@ -35,14 +38,21 @@ impl AttnKernels {
             gpu.destroy_kernel(k);
         }
         if hot != 0 {
-            let form = |name: &'static str, spv: &'static [u8]| -> Result<[Kernel; 2]> {
+            let form = |name: &'static str, spv: &'static [u8], s: &[u32]| -> Result<[Kernel; 2]> {
                 Ok([
-                    gpu.kernel(name, spv, 32, &[0, hot])?,
-                    gpu.kernel(name, spv, 32, &[1, hot])?,
+                    gpu.kernel(name, spv, 32, &[&[0, hot], s].concat())?,
+                    gpu.kernel(name, spv, 32, &[&[1, hot], s].concat())?,
                 ])
             };
-            let prep = form("attn_prep", kernels::ATTN_PREP)?;
-            self.ring = Some([prep, form("attn_sparse", kernels::ATTN_SPARSE)?]);
+            let prep = form("attn_prep", kernels::ATTN_PREP, &[])?;
+            let sparse = form("attn_sparse", kernels::ATTN_SPARSE, &[slots])?;
+            // built without a slot cache too (never recorded then)
+            let promote = form(
+                "attn_promote",
+                kernels::ATTN_PROMOTE,
+                &[slots.max(SLOTS_MIN)],
+            )?;
+            self.ring = Some([prep, sparse, promote]);
         }
         self.hot = hot;
         self.shallow_off = std::env::var("KV_SHALLOW").is_ok_and(|v| v == "0");
@@ -115,10 +125,22 @@ impl AttnKernels {
         cols: u32,
     ) {
         assert_eq!(self.hot, 0, "kernels built for tiered caches");
-        self.record_sparse_at(r, step, sel, nsel, q, (kc, vc, q8), (0, 0), part, cols)
+        self.record_sparse_at(
+            r,
+            step,
+            sel,
+            nsel,
+            q,
+            (kc, vc, q8),
+            (0, 0),
+            (0, 0, 0),
+            part,
+            cols,
+        )
     }
 
-    /// [`AttnKernels::record_sparse`] with the host planes `kh` / `vh` of a tiered cache (0, 0 otherwise).
+    /// [`AttnKernels::record_sparse`] with the host planes `kh` / `vh` of a tiered cache (0, 0 otherwise)
+    /// and its slot map and planes ([`AttnCache::slot_args`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_sparse_at(
         &self,
@@ -129,6 +151,7 @@ impl AttnKernels {
         q: u64,
         (kc, vc, q8): (u64, u64, bool),
         (kh, vh): (u64, u64),
+        (smap, sk, sv): (u64, u64, u64),
         part: u64,
         cols: u32,
     ) {
@@ -149,6 +172,26 @@ impl AttnKernels {
                 pad: 0,
                 kh,
                 vh,
+                smap,
+                sk,
+                sv,
+            },
+        );
+    }
+
+    /// Merges `attn_sparse`'s partials `part` [cols][16][N_CHUNKS][258] and gates with `qf` [cols][8192]
+    /// into `o` [cols][4096].
+    pub fn record_combine(&self, r: &mut Recorder<'_>, part: u64, qf: u64, o: u64, cols: u32) {
+        const { assert!(N_CHUNKS <= 256) };
+        r.dispatch(
+            &self.combine,
+            [16, cols, 1],
+            &CombineArgs {
+                part,
+                qf,
+                o,
+                nch: N_CHUNKS,
+                pad: 0,
             },
         );
     }

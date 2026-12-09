@@ -11,7 +11,7 @@
 
 use crate::attn::{AttnCache, AttnKernels, AttnScratch, AttnW};
 use crate::gdn::{GdnKernels, GdnScratch, GdnState, GdnStore, GdnW, STEP_COMMIT_WORD};
-use crate::hc::{Combine, Hc, HcFused, HcFusedScratch, MixerW};
+use crate::hc::{Combine, Hc, HcFused, HcFusedScratch, HcScratch, MixerW};
 use crate::matvec::{Batch, MatVec};
 use crate::moe::{MoeKernels, MoeScratch, MoeW};
 use crate::ple::{PleKernels, PleScratch, PleW, STORE_BYTES, WIN_BYTES};
@@ -32,6 +32,7 @@ mod debug;
 mod experts;
 pub use experts::ExpertIds;
 mod memory;
+mod mixer;
 pub use memory::MemoryReport;
 mod mtp;
 mod shortlist;
@@ -158,6 +159,8 @@ struct Scratch {
     /// MTP: f32[8192] × 2 residual, f32[4 × 4096] eh_proj input
     m_res: [u64; 2],
     m_cat: u64,
+    /// Scratch of the unfused mixer (`HC_PLAIN=1`, TODO K8).
+    hc: HcScratch,
 }
 
 /// Device addresses of the MTP block (`blk.40` + `nextn.*`) and its own attention cache.
@@ -194,6 +197,11 @@ pub struct Decoder<'g> {
     hosts: Vec<Buffer>,
     /// Tiered cache: what host memory and the rings hold, trunk caches and MTP cache.
     tier: [tier::Tier; 2],
+    /// Slot cache (TODO T3, `attn/slots.rs`): slots per cache (0 = none), the slot block of every
+    /// cache (as `caches`), and per group the cell below which blocks may have slots.
+    kv_slots: u32,
+    slotbufs: Vec<Buffer>,
+    slot_top: [u32; 2],
     step: Buffer,
     scratch: Arena,
     states: Arena,
@@ -345,7 +353,7 @@ impl<'g> Decoder<'g> {
         for b in self.caches {
             g.free(b);
         }
-        for b in self.hosts {
+        for b in self.hosts.into_iter().chain(self.slotbufs) {
             g.free(b);
         }
         let k = self.k;

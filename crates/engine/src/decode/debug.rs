@@ -154,6 +154,18 @@ impl<'g> Decoder<'g> {
         Ok(Snapshots { res, sel })
     }
 
+    /// Debug (TODO T3): per cache with a slot cache, the slots `attn_promote` has given out since the
+    /// maps were last emptied (more than the slots a cache has: blocks have lost theirs).
+    pub fn slot_hands(&self) -> Result<Vec<u32>> {
+        (self.slotbufs.iter())
+            .map(|b| {
+                let mut w = [0u8; 4];
+                self.gpu.download(b, 0, &mut w)?;
+                Ok(u32::from_le_bytes(w))
+            })
+            .collect()
+    }
+
     /// (dispatches, barriers) per step.
     pub fn launches(&self) -> (usize, usize) {
         let c = self.cmd.as_ref().unwrap();

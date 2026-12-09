@@ -71,6 +71,12 @@ impl Scratch {
             cand: a(cand_bytes(N_VOCAB))?,
             m_res: [0, 0],
             m_cat: 0,
+            hc: HcScratch {
+                xn: a(HcScratch::BYTES[0])?,
+                li: a(HcScratch::BYTES[1])?,
+                lo: a(HcScratch::BYTES[2])?,
+                g: a(HcScratch::BYTES[3])?,
+            },
         })
     }
 }

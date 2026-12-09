@@ -20,6 +20,25 @@ pub struct Prepared {
 
 /// Renders the chat template for `req` (`messages`, `tools`, `reasoning_effort`) and tokenizes it.
 pub fn prepare(app: &App, req: &Value) -> Result<Prepared, ApiError> {
+    prepare_with(app, req, |prompt| {
+        match (&app.prompt_tokens, req.get("cache_prompt")) {
+            (Some(cache), None | Some(Value::Bool(true) | Value::Null)) => {
+                cache.encode(&app.tok, prompt)
+            }
+            _ => app.tok.encode(prompt, true),
+        }
+    })
+}
+
+pub(super) fn render_prompt(app: &App, req: &Value) -> Result<String, ApiError> {
+    Ok(prepare_with(app, req, |_| Vec::new())?.prompt)
+}
+
+fn prepare_with(
+    app: &App,
+    req: &Value,
+    encode: impl FnOnce(&str) -> Vec<u32>,
+) -> Result<Prepared, ApiError> {
     let msgs = req
         .get("messages")
         .and_then(Value::as_array)
@@ -161,7 +180,7 @@ pub fn prepare(app: &App, req: &Value) -> Result<Prepared, ApiError> {
         prompt.push_str(&seed);
         call_seed = Some(seed);
     }
-    let ids = app.tok.encode(&prompt, true);
+    let ids = encode(&prompt);
     Ok(Prepared {
         prompt,
         ids,

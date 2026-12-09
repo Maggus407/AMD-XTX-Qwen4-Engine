@@ -158,6 +158,63 @@ fn user(text: &str) -> Value {
     json!([{"role": "user", "content": text}])
 }
 
+#[tokio::test]
+async fn cached_chat_tokens_match_full_encoding() {
+    let Some(r) = rig(65536, "<think>checked</think>done") else {
+        return eprintln!("model absent, skipped");
+    };
+    let source = "let café = '文';\r\n".repeat(512);
+    let request = json!({
+        "reasoning_effort": "high", "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": format!("Read this source.\n{source}<|im_start|>\n<|im_sta")},
+            {"role": "assistant", "reasoning_content": "I need the file.", "tool_calls": [
+                {"id": "read1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "read1", "content": source},
+        ],
+        "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    });
+    let mut edited = request.clone();
+    edited["messages"][0]["content"] = json!("The prompt was compacted.");
+    edited["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "Summarize what you found."}));
+    let mut bypass = request.clone();
+    bypass["cache_prompt"] = json!(false);
+
+    let expected = async |body: Value| {
+        let (status, response) = call(&r, "POST", "/apply-template", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let rendered: Value = serde_json::from_str(&response).unwrap();
+        let prompt = rendered["prompt"].as_str().unwrap();
+        assert!(prompt.contains("Reasoning effort is set to high."));
+        r.app.tok.encode(prompt, true)
+    };
+    let base_ids = expected(request.clone()).await;
+    let edited_ids = expected(edited.clone()).await;
+    for (body, ids) in [
+        (&request, &base_ids),
+        (&request, &base_ids),
+        (&bypass, &base_ids),
+        (&edited, &edited_ids),
+    ] {
+        assert_eq!(chat(&r, body.clone()).await.0, StatusCode::OK);
+        assert_eq!(r.script.lock().unwrap().prompts.last(), Some(ids));
+    }
+
+    let (a, b) = tokio::join!(chat(&r, request), chat(&r, edited));
+    assert_eq!(a.0, StatusCode::OK);
+    assert_eq!(b.0, StatusCode::OK);
+    let script = r.script.lock().unwrap();
+    let concurrent = &script.prompts[4..];
+    assert_eq!(concurrent.len(), 2);
+    assert!(concurrent.contains(&base_ids));
+    assert!(concurrent.contains(&edited_ids));
+    assert_eq!(script.cache_prompt, [true, true, false, true, true, true]);
+}
+
 /// The `data:` payloads of an SSE body.
 fn events(body: &str) -> Vec<String> {
     body.split("\n\n")

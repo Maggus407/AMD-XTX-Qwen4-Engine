@@ -38,6 +38,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 mod prepare;
 pub use prepare::*;
+mod prompt_tokens;
+use prompt_tokens::PromptTokens;
 mod chat;
 use chat::*;
 mod report;
@@ -64,6 +66,7 @@ pub struct Metrics {
 pub struct App {
     pub tok: Tokenizer,
     pub tpl: ChatTemplate,
+    prompt_tokens: Option<PromptTokens>,
     /// Context cells of the decoder.
     pub ctx: usize,
     pub eog: Vec<u32>,
@@ -97,6 +100,7 @@ impl App {
         loaded: Arc<AtomicBool>,
     ) -> Result<App, String> {
         let tok = Tokenizer::from_gguf(m)?;
+        let prompt_tokens = PromptTokens::new(&tok);
         let tpl = ChatTemplate::from_gguf(m)?;
         let id = |s: &str| tok.token_id(s).ok_or(format!("no token {s}"));
         let eog = vec![id("<|im_end|>")?, id("<|endoftext|>")?];
@@ -107,6 +111,7 @@ impl App {
         Ok(App {
             tok,
             tpl,
+            prompt_tokens,
             ctx,
             eog,
             hidden,
@@ -268,5 +273,5 @@ async fn detokenize(State(app): State<Arc<App>>, body: Bytes) -> Result<Json<Val
 
 async fn apply_template(State(app): State<Arc<App>>, body: Bytes) -> Result<Json<Value>, ApiError> {
     let req = parse(&body)?;
-    Ok(Json(json!({"prompt": prepare(&app, &req)?.prompt})))
+    Ok(Json(json!({"prompt": render_prompt(&app, &req)?})))
 }

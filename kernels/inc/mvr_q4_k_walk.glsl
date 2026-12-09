@@ -14,6 +14,19 @@ void WALK(uint e, uint s0, uint s1) {
         }
         xs[c] = s;
     }
+#ifdef Q4_I8
+    // Experiment (TODO K9): the lane's 32 activations as int8 with one scale (max |x| / 127), four per
+    // word; the row loop then takes one integer dot per word. A number-format change (H = 1 only).
+    vec4 am = vec4(0.0);
+    [[unroll]] for (uint g = 0u; g < 8u; g++) am = max(am, abs(xr[0][g]));
+    float amax = max(max(am.x, am.y), max(am.z, am.w));
+    float sx = amax / 127.0, inv = amax > 0.0 ? 127.0 / amax : 0.0;
+    int xi[8];
+    [[unroll]] for (uint g = 0u; g < 8u; g++) {
+        ivec4 r = ivec4(roundEven(xr[0][g] * inv)) & 255;
+        xi[g] = r.x | (r.y << 8) | (r.z << 16) | (r.w << 24);
+    }
+#endif
     uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
     uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
     uint iters = (rpg + 15u) / 16u;                   // uniform
@@ -31,6 +44,12 @@ void WALK(uint e, uint s0, uint s1) {
             uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
             precise float s[H];
             [[unroll]] for (uint c = 0u; c < H; c++) s[c] = 0.0;
+#ifdef Q4_I8
+            int is = 0;
+            [[unroll]] for (uint g = 0u; g < 8u; g++)
+                is += dotPacked4x8EXT((qd[g] >> sh) & 0x0F0F0F0Fu, xi[g]);
+            s[0] = sx * float(is);
+#else
             [[unroll]] for (uint g = 0u; g < 8u; g++) {
                 uint q = qd[g] >> sh;
                 vec4 wv;
@@ -42,6 +61,7 @@ void WALK(uint e, uint s0, uint s1) {
                 }
                 [[unroll]] for (uint c = 0u; c < H; c++) s[c] += dot(wv, xr[c][g]);
             }
+#endif
             [[unroll]] for (uint c = 0u; c < H; c++)
                 a[c] = dm.x * float(sm.x) * s[c] - dm.y * float(sm.y) * xs[c];
         }

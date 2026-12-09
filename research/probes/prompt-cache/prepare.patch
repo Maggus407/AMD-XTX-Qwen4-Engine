@@ -1,0 +1,27 @@
+--- a/crates/server/src/api/prepare.rs
++++ b/crates/server/src/api/prepare.rs
+@@ -20,6 +20,15 @@
+ 
+ /// Renders the chat template for `req` (`messages`, `tools`, `reasoning_effort`) and tokenizes it.
+ pub fn prepare(app: &App, req: &Value) -> Result<Prepared, ApiError> {
++    prepare_with_encoder(app, req, |prompt| app.tok.encode(prompt, true))
++}
++
++/// CPU replay hook for comparing encoders on exactly the same API preparation path.
++pub fn prepare_with_encoder(
++    app: &App,
++    req: &Value,
++    encode: impl FnOnce(&str) -> Vec<u32>,
++) -> Result<Prepared, ApiError> {
+     let msgs = req
+         .get("messages")
+         .and_then(Value::as_array)
+@@ -161,7 +170,7 @@
+         prompt.push_str(&seed);
+         call_seed = Some(seed);
+     }
+-    let ids = app.tok.encode(&prompt, true);
++    let ids = encode(&prompt);
+     Ok(Prepared {
+         prompt,
+         ids,

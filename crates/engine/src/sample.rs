@@ -27,6 +27,7 @@ mod mt19937;
 pub use mt19937::*;
 mod pick;
 pub use pick::Pick;
+mod forms;
 
 pub const N_VOCAB: u32 = 248_320;
 /// Logits per stage-1 workgroup (`SAMPLE_SLICE` in `kernels/inc/sample.glsl`).
@@ -206,14 +207,9 @@ struct Max2Args {
 unsafe impl Args for Max2Args {}
 
 impl Sampler {
+    /// The sampler in the form the environment names ([`Sampler::select_from_env`]).
     pub fn new(gpu: &Gpu) -> Result<Sampler> {
-        Ok(Sampler {
-            pen: gpu.kernel("sample_pen", kernels::SAMPLE_PEN, 32, &[])?,
-            topk: gpu.kernel("sample_topk", kernels::SAMPLE_TOPK, 32, &[])?,
-            pick: gpu.kernel("sample_pick", kernels::SAMPLE_PICK, 32, &[])?,
-            max1: gpu.kernel("sample_max1", kernels::SAMPLE_MAX1, 32, &[])?,
-            max2: gpu.kernel("sample_max2", kernels::SAMPLE_MAX2, 32, &[])?,
-        })
+        Self::with_select(gpu, Self::select_from_env())
     }
 
     /// Records the head: residual `res` [4 × 2048] → `mixed` [2048] (scratch) → `logits` [248,320].

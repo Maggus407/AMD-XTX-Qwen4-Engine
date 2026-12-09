@@ -282,10 +282,17 @@ fn tier_sizes() {
     assert_eq!(kv_hot(65536, true), 65536);
     assert_eq!(kv_hot(131072, true), 131072);
     let base: u64 = plan(131072, true).iter().map(|r| r.1).sum();
-    for (ctx, hot) in [(262144u32, 122880u32), (524288, 106496), (1048576, 73728)] {
+    assert!(
+        std::env::var("KV_SLOTS").is_err(),
+        "KV_SLOTS changes the plan"
+    );
+    // the slot cache of 4,096 blocks per cache (TODO T3) comes out of the ring: 17.3–18.0 MiB
+    for (ctx, hot) in [(262144u32, 106496u32), (524288, 90112), (1048576, 59392)] {
         assert_eq!(kv_hot(ctx, true), hot, "ring at {ctx}");
         assert!(hot >= HOT_MIN && hot % 1024 == 0);
-        let card = AttnCache::bytes_hot(ctx, true, hot);
+        let slots = engine::attn::kv_slots(ctx, hot);
+        assert_eq!(slots, 4096);
+        let card = AttnCache::bytes_hot(ctx, true, hot) + AttnCache::slot_bytes(ctx, true, slots);
         assert!(
             card <= at131 && at131 - card < 2 * 4096 * 544,
             "cache at {ctx}: {card}"

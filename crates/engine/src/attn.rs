@@ -19,8 +19,10 @@ use gguf::GgmlType;
 use gpu::{Args, Gpu, Kernel, Recorder, Result, kernels};
 
 mod record;
+mod slots;
 mod sparse;
 pub use record::*;
+pub use slots::{SLOTS_MIN, kv_slots};
 pub use sparse::{shallow_limit, shallow_next};
 
 /// Blocks kept by the indexer (`idx_top_k / compress_ratio` = 2048 / 4).
@@ -98,6 +100,10 @@ pub(crate) struct SparseArgs {
     /// Host planes of a tiered cache ([`AttnCache::hk`]); 0 otherwise.
     pub(crate) kh: u64,
     pub(crate) vh: u64,
+    /// Slot map and slot planes of a tiered cache with a slot cache (TODO T3); 0 otherwise.
+    pub(crate) smap: u64,
+    pub(crate) sk: u64,
+    pub(crate) sv: u64,
 }
 unsafe impl Args for SparseArgs {}
 
@@ -195,6 +201,10 @@ pub struct AttnCache {
     pub hot: u32,
     /// Device address of the host block of a tiered cache; 0 otherwise.
     pub host: u64,
+    /// Slot cache of a tiered cache (TODO T3, `attn/slots.rs`): blocks it holds (0 = none) and the
+    /// device address of its block.
+    pub slots: u32,
+    pub slot: u64,
 }
 
 /// Smallest ring of a tiered cache: the kernels read a cell from host memory once it is `hot` − 2048
@@ -208,8 +218,13 @@ pub fn kv_hot(ctx: u32, q8: bool) -> u32 {
     let hot = match std::env::var("KV_HOT") {
         Ok(v) => v.parse().expect("KV_HOT: cells"),
         Err(_) if ctx > 131072 => {
-            let card = AttnCache::bytes(131072, true) - (ctx as u64 / 4 + 8) * 256;
-            (card / (2 * AttnCache::cell_bytes(q8)) / 4096 * 4096) as u32
+            // the slot cache (TODO T3) comes out of the same bytes; the ring then in steps of 1,024
+            let slots = kv_slots(ctx, 0);
+            let card = AttnCache::bytes(131072, true)
+                - (ctx as u64 / 4 + 8) * 256
+                - AttnCache::slot_bytes(ctx, q8, slots);
+            let step = if slots == 0 { 4096 } else { 1024 };
+            (card / (2 * AttnCache::cell_bytes(q8)) / step * step) as u32
         }
         Err(_) => ctx,
     };
@@ -252,6 +267,8 @@ impl AttnCache {
             q8,
             hot: ctx,
             host: 0,
+            slots: 0,
+            slot: 0,
         }
     }
     pub fn tiered(&self) -> bool {

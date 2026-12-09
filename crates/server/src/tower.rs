@@ -6,7 +6,7 @@ use crate::worker::{Failure, ImageInput};
 use engine::decode::Decoder;
 use engine::spec::{ImageCells, Session};
 use engine::vit::{Home, Vit};
-use gpu::Gpu;
+use gpu::{Gpu, Heap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +15,9 @@ use std::time::Instant;
 pub struct VisionOptions {
     pub mmproj: std::path::PathBuf,
     pub max_tokens: u32,
+    /// Device heap left free when the tower's weights are put on the card (`--vision-reserve`): what
+    /// the free heap holds beyond it is filled with weight tiles, the rest is streamed.
+    pub reserve: u64,
 }
 
 /// Embeddings kept: 64 images of 1024 tokens are 0.5 GB of host memory.
@@ -36,7 +39,7 @@ impl Tower {
         let m = model::gguf::Model::open(&opt.mmproj).map_err(|e| {
             Failure::Unavailable(format!("cannot open {}: {e}", opt.mmproj.display()))
         })?;
-        let vit = Vit::with_scratch(g, &m, opt.max_tokens, Home::Stream, false)
+        let mut vit = Vit::with_scratch(g, &m, opt.max_tokens, Home::Stream, false)
             .map_err(|e| Failure::Unavailable(format!("cannot load the vision tower: {e}")))?;
         let have = dec.prefill_scratch().map_or(0, |b| b.size);
         if have < vit.scratch_bytes() {
@@ -47,10 +50,23 @@ impl Tower {
                 opt.max_tokens
             )));
         }
+        // Weight tiles on the card as far as the free heap goes beyond the reserve (TODO V11): the
+        // decoder has allocated everything it ever will, so what is free now stays free of the engine.
+        // A failure leaves the tower streaming everything.
+        let free = g.budget(Heap::Device).map_or(0, |b| b.free());
+        let budget = free.saturating_sub(opt.reserve.max(gpu::DEVICE_KEEP));
+        let on_card = vit.keep_on_card(g, budget).unwrap_or_else(|e| {
+            eprintln!("engine: vision weights stay in host memory: {e}");
+            0
+        });
         eprintln!(
-            "engine: vision tower loaded in {:.2} s ({} MiB of parameters on the card, weights in host memory, scratch {} of the prefill scratch's {} MiB)",
+            "engine: vision tower loaded in {:.2} s ({} MiB of parameters and {} of {} MiB of weights on the card ({} MiB of device heap were free, reserve {}), the rest streamed from host memory, scratch {} of the prefill scratch's {} MiB)",
             t.elapsed().as_secs_f64(),
-            vit.device_bytes().0 >> 20,
+            (vit.device_bytes().0 - on_card) >> 20,
+            on_card >> 20,
+            vit.weight_bytes() >> 20,
+            free >> 20,
+            opt.reserve >> 20,
             vit.scratch_bytes() >> 20,
             have >> 20
         );

@@ -2412,7 +2412,7 @@ then p += max(nx, ny)). Defaults as the llama.cpp route: 1024 tokens per image. 
   cached by content id (512 MiB). `timings`: `image_n`, `image_encoded_n`, `image_ms`. Without
   `--mmproj` nothing of this is built and an image part is a 400 as before. `--test http images`:
   cells, grids, ids, order, refusals, context overflow (19 of 19 server tests pass).
-- [ ] V8 `card` Gates and speed: tower and end-to-end KL against llama.cpp; encode ms at 256 / 1024 / 4096
+- [x] V8 `card` Gates and speed: tower and end-to-end KL against llama.cpp; encode ms at 256 / 1024 / 4096
   tokens, image prefill, decode with an image in context, A/B against the `qwen4-35b` route; text
   unchanged: exact tests bit-identical, `q91b` 7 of 7, `tools/bench-b7.sh` and `tools/bench-prefill.sh`
   with `--mmproj` set against the latest B7, device heap free after load as today.
@@ -2441,7 +2441,18 @@ then p += max(nx, ny)). Defaults as the llama.cpp route: 1024 tokens per image. 
   Open: the tower's speed round (`vit_attn` is 107 of 165 ms and runs at 10 TMAC/s; streaming the
   weights costs 33 ms per image), `q91b` with `--mmproj` (not a gate for prefill since 2026-12-09, and
   the text bits are the same), the full `tools/bench-b7.sh`.
-- [ ] V10 `card` The tower's speed round. First the split of `vit_attn`'s time (`--test vit attn_forms`,
+  **Closed 2026-12-09.** `q91b` with `--mmproj` was not run: `text_same_bits` (V6) has the text logits
+  bit-identical with vision on, so its numbers would be the ones on record. B7 protocol with `--mmproj`
+  on every server (`B7_SERVER_ARGS`, `bench/results/B7-20261209-140633/`, 131072, level high, no amdgpu
+  line, 1,180 s), median decode tok/s against the last full run `B7-20261208-010749` (a build before K5
+  and later kernel work, so the difference is the build's, not the tower's; the tower's own cost is the
+  A/B above): copy 287.0 → 307.7, long 269.0 → 299.4, reason 281.1 → 301.4, 80K 284.7 → 322.2, 128K
+  255.5 → 303.4, qwen-toolcall 333.4 → 363.4, qwen-patch 308.1 → 336.8, qwen-memory 245.4 → 264.9;
+  prefill on `long` 2,545 → 2,670, at 128K 2,282 → 2,409 prompt tok/s. `spec0` 186.3 / 181.6 / 188.3,
+  80K 173.5; depth 1 264.4 / 260.6 / 258.6; depth 2 without margins 310.3 / 298.6 / 299.0; depth 3
+  299.0 / 285.3 / 288.6 (copy / long / reason). Device heap free after load at 131072 with the tower:
+  763 MiB.
+- [x] V10 `card` The tower's speed round. First the split of `vit_attn`'s time (`--test vit attn_forms`,
   `tools/vision/card-v10.sh`: 4 / 8 key tiles per chunk, and ablations: no softmax arithmetic, no output
   products, keys always cached, score products only), then the form that follows from it; weights kept
   on the card as far as the free heap allows; `vit_ln`'s barriers.
@@ -2459,6 +2470,55 @@ then p += max(nx, ny)). Defaults as the llama.cpp route: 1024 tokens per image. 
   per K / V load (4 query tiles per wave need 36 accumulators: over the registers as the kernel is
   built; or K / V tiles shared through LDS by the waves of a workgroup), the weights on the card as
   far as a reserve allows (streaming is 33 ms), `vit_ln` (11 ms).
+  **Second round 2026-12-09 (`bench/results/V10-20261209-140545/`, desktop, level auto for the tests,
+  no amdgpu line; the three forms are in `forms.patch` there and not in the tree).** Nothing of it is
+  faster; the tower is as after the first round. 1008 tokens, weights on the card, every form inside
+  the reference limit (3.46e-3):
+  - `vit_ln` as one wave per patch (lane = column groups l, l + 32, l + 64 in registers, both sums one
+    `subgroupAdd`, no barriers, no LDS): 11.3 → 18.6–19.2 ms, encode 133.5 → 143.4 ms. Reverted.
+  - `vit_attn` with 2 / 4 neighbouring query waves per workgroup (to walk the same key tiles at the same
+    time) and with the ten Q tiles in registers: 70.4–73.7 ms against 72.9–73.4, encode 140.8–144.3
+    against 143.2 / 143.5 (all with the slower `vit_ln`). Inside the spread; keys always cached 29.2 ms
+    as before. Waves of a workgroup do not share the K / V reads.
+  - Streamed weights copied one product ahead (two slots, the copy behind the product's dispatches):
+    170.7 → 170.8 ms at 1008 tokens, 55.7 → 55.7 at 252, the same bits. A copy does not overlap the
+    kernels recorded before it; streaming stays 27 ms per image whatever the order.
+  - Through the endpoint (measured with the slower `vit_ln`, so ≈ 8–10 ms above the tree's form): encode
+    187 / 198 / 187 ms for 1050 / 1108 / 1066 cells at 131072, 186 / 196 / 187 at 262144 (V8: 234 / 251 /
+    229), prompt 419 / 446 / 429 ms, again 2.6–2.8 ms, follow-up 57–65 ms.
+  Closed. What is left costs card memory and is the user's decision: the weight tiles on the card under
+  a reserve (763–767 MiB of device heap free after load at 131072 and at 262144 in this run, tiles
+  849 MiB; at most 20 of the 27–33 ms of a first encode, taken from the margin the desktop grows into). `vit_attn` stays bound by reading K and
+  V; a form that reads them less needs more queries per wave than the registers hold.
+- [x] V11 `host` → `card` The tower's weight tiles on the card as far as the device heap, after the model
+  is loaded, has more than a reserve free (user's decision 2026-12-09, knowing that it is taken from the
+  margin the desktop grows into); the rest streamed as before.
+  **Host side 2026-12-09 (built, 19 of 19 server tests; not run on the card: `tools/vision/card-v11.sh`).**
+  `Vit::keep_on_card(budget)`: the matrices that fit, in tower order, in one device buffer filled by GPU
+  copies from the host tiles (which stay whole in host memory); their products read them in place.
+  Server: `--vision-reserve MIB` (default 256 = `DEVICE_KEEP`; a large value keeps everything in host
+  memory), applied in `Tower::load` after the decoder has made every device allocation it ever makes.
+  `--test vit card_part`: the same bits as streaming everything, encode ms by the share kept.
+  **Measured 2026-12-09 (`bench/results/V11-20261209-143142/`, desktop of 1,771 MiB, no amdgpu line,
+  91 s).**
+  - `card_part`, the same bits at every share. Encode at 1008 tokens with 0 / 211 / 510 / 847 MiB on the
+    card: 163.3 / 156.0 / 145.5 / 133.9 ms; at 252 tokens 55.2 / 47.7 / 37.3 / 26.5 ms.
+  - Server, default reserve: 570 of 847 MiB on the card at 131072 (827 MiB were free), 592 at 262144
+    (849 free); 256–257 MiB of device heap free afterwards. Encode through the endpoint 160 / 174 / 158 ms
+    for 1050 / 1108 / 1066 cells at 131072 and 164 / 172 / 157 at 262144 (V10's run: 187 / 198 / 187, of
+    which ≈ 8–10 ms were the `vit_ln` form reverted since); prompt 412 / 437 / 420 ms.
+  - Text on that server (131072, 5 seeds, medians): decode copy 309.2, long 299.0, reason 302.8 tok/s,
+    prefill 2,627 / 2,756 / 2,227 — B7 an hour earlier with everything streamed: 307.7 / 299.4 / 301.4
+    and 2,566 / 2,670 / 2,168.
+  - GTT. The kernel's counter read 1,555–1,572 MiB during that text against 1,073 in the B7 (VRAM
+    24,014–24,113 against 23,505–23,592), which could have been 0.5 GiB pushed from VRAM to GTT. It is
+    not (`tools/vision/card-v11-gtt.sh`, `bench/results/V11-gtt-20261209-143524/`, 17 s, no amdgpu line):
+    a server streaming everything and one with the default reserve (495 MiB on the card beside a desktop
+    of 1,845 MiB) show the same GTT at every step — 1,086 MiB once the model is loaded, 1,094 after an
+    image, 1,234 after the next text request — while VRAM differs by the weights (23,538 against 24,010
+    MiB); text 379 / 386 tok/s on both. The counter grows with what the server has done, not with where
+    the tiles are. (Why it reached 1,560 after images + long prompts and 1,073 in B7 was not looked into.)
+  Closed: on by default with a reserve of 256 MiB; `--vision-reserve 1048576` is the form before.
 - [x] V9 `host` `amd-engine` route with `--mmproj`; README; decisions log.
   **Done 2026-12-09 (user).** `~/.config/llm/llama-swap.yaml`: the route starts with
   `--mmproj ~/Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf` (262144, 1024 tokens per image); the binary was
@@ -2619,6 +2679,7 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 
 | What | Result | Where |
 | --- | --- | --- |
+| Vision tower: `vit_ln` as one wave per patch; `vit_attn` with 2 / 4 query waves per workgroup or Q in registers; streamed weights copied one product ahead | `vit_ln` 11.3 → 18.6 ms; `vit_attn` and the copies inside the spread | V10, 2026-12-09 |
 | Depth controller on running acceptance averages | ± 0.5 % against depth 1 | old 6.6, 2026-12-06 |
 | Mesa main (27.0.0-devel, 5734e2284c92) instead of 26.3.1 | gates pass bit for bit; decode 0.7–0.9 % slower (306.9 / 297.9 / 299.7 → 304.7 / 295.3 / 297.5 tok/s, two runs each), 2-column window GPU +13…+143 µs at 20K–126K, prefill equal | L13's run, `bench/results/A1-20261208/` |
 | Raised power cap, higher clocks, undervolt on the card | not measured: ruled out by the user (card lifetime) | `research/06`, 2026-12-08 |
@@ -2696,3 +2757,4 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 | 2026-12-08 | `attn_score` stays the default; `attn_topk_wide` needs a multi-workgroup form before any context above 131072 is fast | Q6: one column already scans at the roof, the window gains nothing measurable at ≤ 64K depth; Q7: 115–850 µs per dispatch at 65K–262K blocks |
 | 2026-12-08 | Top-k above 131072 = a top-k per slice of 32,768 blocks + a merge | Q7: exact in 392 cases, 23–27 µs per layer at 65K–262K blocks against 115–850 for one workgroup |
 | 2026-12-09 | Vision: the tower on the GPU with f16 operands, its weights in host memory and its scratch inside the prefill scratch; images through prefill chunks only; with `--mmproj` text runs the M-RoPE form of `attn_prep` too; the `amd-engine` route serves images | user (Reddit feedback); V5–V8: 133 ms per 1008-token image on the card, first image request 0.85–1.07 s against 3.8–4.2 s on the llama.cpp route, text logits bit-identical and text speed inside the run-to-run spread |
+| 2026-12-09 | Vision: the tower's weight tiles go on the card as far as more than 256 MiB of device heap stay free after the model is loaded (`--vision-reserve`), the rest is streamed | user, knowing it is taken from the margin the desktop grows into; V11: 495–592 of 847 MiB on the card, encode 187 / 198 / 187 → 160 / 174 / 158 ms through the endpoint, the same bits, text speed and GTT use unchanged |

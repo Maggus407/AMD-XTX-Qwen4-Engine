@@ -3,7 +3,7 @@
 //!   amd-engine-server [--host 127.0.0.1] [--port 8090] [--ctx 131072 (65536 | 262144)] [--kv q8|f16] [--spec 2]
 //!       [--margins 0.5,1[,m3] | --no-margins] [--shortlist 40960] [--idle-unload SECONDS]
 //!       [--round-log FILE] [--suffix auto|K | --no-suffix]
-//!       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024]]
+//!       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
 //!
 //! `--margins` takes three numbers with `--spec 3` (TODO S2). `--suffix K` (TODO C3): a round whose last
 //! K ≥ 3 tokens occurred earlier in the sequence verifies the tokens that followed instead of MTP drafts;
@@ -17,6 +17,9 @@
 //! `--mmproj FILE` (TODO V): image input. `image_url` parts (data: URIs, base64) are encoded by the vision
 //! tower of FILE into 8 … 4096 embeddings each (`--image-min-tokens` / `--image-max-tokens`, both 1024 by
 //! default as on the llama.cpp route). Without it nothing of vision is built and an image part is refused.
+//! `--vision-reserve MIB` (TODO V11): the tower's weights (849 MiB) go on the card as far as the device
+//! heap, after the model is loaded, has more than MIB free (at least 256); the rest is copied from host
+//! memory for every image that is encoded. A value above the free heap keeps all of them in host memory.
 //!
 //! The model (`AMD_ENGINE_MODEL`, default the GGUF in `~/Downloads`) is opened at start for the
 //! tokenizer and the chat template; it is loaded into VRAM by the first chat request, and only if the
@@ -133,6 +136,12 @@ fn main() {
         server::tower::VisionOptions {
             mmproj: p.into(),
             max_tokens: image_cap,
+            reserve: parsed("--vision-reserve", "256")
+                .parse::<u64>()
+                .ok()
+                .filter(|&mib| mib <= 1 << 20)
+                .unwrap_or_else(|| die("--vision-reserve: MiB".into()))
+                << 20,
         }
     });
     let addr = format!(

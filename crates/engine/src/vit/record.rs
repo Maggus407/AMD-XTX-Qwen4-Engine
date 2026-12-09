@@ -70,9 +70,10 @@ impl Vit {
     /// One matrix product: tiles of matrix `mi` × the packed activations at `t` → `c`.
     fn mul(&self, r: &mut Recorder<'_>, work: &Buffer, mi: usize, n: u32, c_stride: u32) {
         let m = self.tiles.mats[mi];
-        let a = match self.home {
-            Home::Device => self.wbuf.addr + m.off,
-            Home::Stream => {
+        let a = match (self.home, &self.card, self.card_off[mi]) {
+            (Home::Device, ..) => self.wbuf.addr + m.off,
+            (Home::Stream, Some(card), Some(at)) => card.addr + at,
+            (Home::Stream, ..) => {
                 r.copy(&self.wbuf, m.off, work, self.lay.wt, m.bytes());
                 self.wa + self.lay.wt
             }
@@ -188,7 +189,7 @@ impl Vit {
                 },
             );
             r.barrier();
-            // a few heads per dispatch, one after the other: their K and V stay in the cache
+            // all heads in one dispatch unless an experiment asks for fewer (TODO V10: fewer are slower)
             let heads = self.cfg.heads as u32;
             for head0 in (0..heads).step_by(self.attn_heads as usize) {
                 r.dispatch(

@@ -86,7 +86,7 @@ Useful server flags (all in the header of `crates/server/src/main.rs`):
 | `--ctx 65536 \| 131072 \| 262144` | context size |
 | `--spec 0…3` | speculation depth with the model's own MTP block (default 2) |
 | `--idle-unload SECONDS` | free the card after this long without a request |
-| `--mmproj FILE` | image input: `image_url` parts (data: URIs, base64) through the vision tower of FILE, 1024 tokens per image (`--image-min-tokens`, `--image-max-tokens`) |
+| `--mmproj FILE` | image input: `image_url` parts (data: URIs, base64) through the vision tower of FILE, 1024 tokens per image (`--image-min-tokens`, `--image-max-tokens`); its weights go on the card as far as more than `--vision-reserve` MiB (256) of VRAM stay free, the rest is streamed from host memory |
 
 ### Before the first run
 

@@ -338,6 +338,8 @@ pub(super) struct Prefill {
     score_mm: Option<bool>,
     /// Expert GEMM by weight type.
     exp: Vec<(GgmlType, Kernel)>,
+    /// The same kernels without the lo products, for `PF_SINGLE=exp_gu` / `exp_down` (TODO F18).
+    exp1: Vec<(GgmlType, Kernel)>,
     /// Routed experts with exact weights in two products (TODO X1), the default with split operands;
     /// `None` (`PF_INT2=0`, or `PF_F16=1`) = the three split products / one f16 product of `exp`.
     exp_int: Option<ExpInt>,

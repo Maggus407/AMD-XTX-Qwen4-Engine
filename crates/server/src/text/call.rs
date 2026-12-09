@@ -216,8 +216,7 @@ impl Call {
                         self.buf.drain(..to - n);
                     } else {
                         let raw = &self.buf[..n];
-                        let v = serde_json::from_str(raw)
-                            .unwrap_or_else(|_| serde_json::Value::String(raw.to_string()));
+                        let v = super::tools::json_value(raw);
                         args(out, &v.to_string());
                         self.buf.drain(..to);
                     }

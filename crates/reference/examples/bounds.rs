@@ -70,7 +70,12 @@ fn dot64(a: &[f32], b: &[f32]) -> f64 {
         }
     }
     let r = a.len() / 8 * 8;
-    l.iter().sum::<f64>() + a[r..].iter().zip(&b[r..]).map(|(x, y)| *x as f64 * *y as f64).sum::<f64>()
+    l.iter().sum::<f64>()
+        + a[r..]
+            .iter()
+            .zip(&b[r..])
+            .map(|(x, y)| *x as f64 * *y as f64)
+            .sum::<f64>()
 }
 
 // ---------------------------------------------------------------------------------------------- head
@@ -79,7 +84,13 @@ fn head(a: &[String]) {
     let n: usize = a[0].parse().unwrap();
     let w = weights();
     let vocab = w.cfg.vocab;
-    let r = Reference::new(&w, Opts { act: Act::F32, kv_f16: false });
+    let r = Reference::new(
+        &w,
+        Opts {
+            act: Act::F32,
+            kv_f16: false,
+        },
+    );
     let (mut hs, mut ref_logits) = (Vec::<f32>::new(), Vec::<f32>::new());
     for f in &a[1..] {
         let toks: Vec<u32> = std::fs::read_to_string(f)
@@ -121,7 +132,9 @@ fn head(a: &[String]) {
         .par_iter()
         .map(|c| [kth_largest(c, 1) as f64, kth_largest(c, 64) as f64])
         .collect();
-    let hn: Vec<f64> = (0..nq).map(|q| dot64(&hs[q * D..][..D], &hs[q * D..][..D]).sqrt()).collect();
+    let hn: Vec<f64> = (0..nq)
+        .map(|q| dot64(&hs[q * D..][..D], &hs[q * D..][..D]).sqrt())
+        .collect();
     let wn: Vec<f64> = wt.par_chunks(D).map(|r| dot64(r, r).sqrt()).collect();
     let top_cos: Vec<f64> = (0..nq)
         .map(|q| thr[q][0] / (hn[q] * wn[dump::argmax(&cols[q])]))
@@ -162,7 +175,13 @@ fn head(a: &[String]) {
             .zip(&perm)
             .map(|(&q, p)| {
                 let h = &hs[q * D..(q + 1) * D];
-                SPLITS.map(|s| p[s..].iter().map(|&j| (h[j as usize] as f64).powi(2)).sum::<f64>().sqrt())
+                SPLITS.map(|s| {
+                    p[s..]
+                        .iter()
+                        .map(|&j| (h[j as usize] as f64).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                })
             })
             .collect();
         // counts[qi][split][thr]
@@ -199,7 +218,10 @@ fn head(a: &[String]) {
                         suf -= w2[s];
                         let u = pre + suf.max(0.0).sqrt() * hsuf[qi][s];
                         let u = u + SLACK * (u.abs() + 1.0);
-                        assert!(u >= zi, "bound below the logit: row {i} query {q} split {s}: {u} < {zi}");
+                        assert!(
+                            u >= zi,
+                            "bound below the logit: row {i} query {q} split {s}: {u} < {zi}"
+                        );
                         for t in 0..2 {
                             c[qi][s][t] += (u >= thr[q][t]) as u32;
                         }
@@ -219,13 +241,22 @@ fn head(a: &[String]) {
             });
         println!(
             "\ndimension order: {} ({} queries)",
-            if by_h { "by |h| per query (best case)" } else { "as stored" },
+            if by_h {
+                "by |h| per query (best case)"
+            } else {
+                "as stored"
+            },
             qs.len()
         );
-        println!("  split  threshold   rows surviving: mean / median / min      head bytes read: mean / min   queries under 50 %");
+        println!(
+            "  split  threshold   rows surviving: mean / median / min      head bytes read: mean / min   queries under 50 %"
+        );
         for (s, &p) in SPLITS.iter().enumerate() {
             for (t, name) in ["best", "64th"].iter().enumerate() {
-                let surv: Vec<f64> = counts.iter().map(|c| c[s][t] as f64 / vocab as f64).collect();
+                let surv: Vec<f64> = counts
+                    .iter()
+                    .map(|c| c[s][t] as f64 / vocab as f64)
+                    .collect();
                 let f = p as f64 / D as f64;
                 let bytes: Vec<f64> = surv.iter().map(|x| f + x * (1.0 - f)).collect();
                 println!(
@@ -266,7 +297,11 @@ fn build(name: String, of: Vec<u32>, keys: &[f32]) -> Groups {
             c[g as usize * KD + i] += keys[b * KD + i] as f64;
         }
     }
-    let centre: Vec<f32> = c.iter().enumerate().map(|(j, v)| (v / cnt[j / KD].max(1.0)) as f32).collect();
+    let centre: Vec<f32> = c
+        .iter()
+        .enumerate()
+        .map(|(j, v)| (v / cnt[j / KD].max(1.0)) as f32)
+        .collect();
     let mut radius = vec![0f64; ng];
     for (b, &g) in of.iter().enumerate() {
         let g = g as usize;
@@ -275,19 +310,30 @@ fn build(name: String, of: Vec<u32>, keys: &[f32]) -> Groups {
             .sum();
         radius[g] = radius[g].max(d2.sqrt());
     }
-    Groups { name, of, centre, radius }
+    Groups {
+        name,
+        of,
+        centre,
+        radius,
+    }
 }
 
 fn kmeans(keys: &[f32], k: usize) -> Vec<u32> {
     let nb = keys.len() / KD;
-    let mut c: Vec<f32> = (0..k).flat_map(|g| keys[(g * nb / k) * KD..][..KD].to_vec()).collect();
+    let mut c: Vec<f32> = (0..k)
+        .flat_map(|g| keys[(g * nb / k) * KD..][..KD].to_vec())
+        .collect();
     let mut of = vec![0u32; nb];
     for _ in 0..25 {
         of = (0..nb)
             .into_par_iter()
             .map(|b| {
                 let kb = &keys[b * KD..][..KD];
-                let d = |g: usize| -> f64 { (0..KD).map(|i| (kb[i] as f64 - c[g * KD + i] as f64).powi(2)).sum() };
+                let d = |g: usize| -> f64 {
+                    (0..KD)
+                        .map(|i| (kb[i] as f64 - c[g * KD + i] as f64).powi(2))
+                        .sum()
+                };
                 (0..k).min_by(|&x, &y| d(x).total_cmp(&d(y))).unwrap() as u32
             })
             .collect();
@@ -321,7 +367,10 @@ fn kmeans(keys: &[f32], k: usize) -> Vec<u32> {
 
 fn qsa(a: &[String]) {
     let dir = std::path::PathBuf::from(&a[0]);
-    let layer: usize = a.iter().position(|x| x == "--layer").map_or(3, |i| a[i + 1].parse().unwrap());
+    let layer: usize = a
+        .iter()
+        .position(|x| x == "--layer")
+        .map_or(3, |i| a[i + 1].parse().unwrap());
     let w = weights();
     let c0 = dir.join("c0");
     let rs = dump::read(c0.join(format!("indexer_score-{layer}#0.bin"))).unwrap();
@@ -330,10 +379,19 @@ fn qsa(a: &[String]) {
     for il in 0..=layer {
         for n in ["hc_combine", "l_last"] {
             let key = format!("{n}-{il}#0");
-            forced.push((key.clone(), dump::read(c0.join(format!("{key}.bin"))).unwrap().f));
+            forced.push((
+                key.clone(),
+                dump::read(c0.join(format!("{key}.bin"))).unwrap().f,
+            ));
         }
     }
-    let r = Reference::new(&w, Opts { act: Act::LlamaCpu, kv_f16: true });
+    let r = Reference::new(
+        &w,
+        Opts {
+            act: Act::LlamaCpu,
+            kv_f16: true,
+        },
+    );
     let mut st = State::new(&w);
     let ids = vec![0u32; n_tok];
     let (mut q, mut keys, mut ours) = (Vec::<f32>::new(), Vec::<f32>::new(), Vec::<f32>::new());
@@ -348,34 +406,58 @@ fn qsa(a: &[String]) {
             .collect();
         let p0 = ci * chunk * 8192;
         for (k, v) in &forced {
-            tr.force.insert(k.clone(), v[p0..p0 + ch.len() * 8192].to_vec());
+            tr.force
+                .insert(k.clone(), v[p0..p0 + ch.len() * 8192].to_vec());
         }
         r.forward(&mut st, ch, Logits::None, &mut tr);
         q.extend_from_slice(&tr.map[&format!("indexer_q-{layer}#0")]);
-        keys.extend(tr.map[&format!("indexer_pool_k_new-{layer}#0")].iter().map(|&v| ops::round_f16(v)));
+        keys.extend(
+            tr.map[&format!("indexer_pool_k_new-{layer}#0")]
+                .iter()
+                .map(|&v| ops::round_f16(v)),
+        );
         ours.extend_from_slice(&tr.map[&format!("indexer_score_ours-{layer}#0")]);
     }
     drop(forced);
-    eprintln!("{n_tok} tokens through layer {layer} in {:.0} s", t0.elapsed().as_secs_f64());
+    eprintln!(
+        "{n_tok} tokens through layer {layer} in {:.0} s",
+        t0.elapsed().as_secs_f64()
+    );
     let nb = keys.len() / KD;
     assert_eq!(nb, n_tok / 4);
     let mut theirs = Vec::new();
     for t in 0..n_tok {
         theirs.extend_from_slice(&rs.f[t * pw..t * pw + (t + 1) / 4]);
     }
-    println!("{n_tok} tokens, {nb} blocks; reference scores against the dump: {}", dump::diff(&ours, &theirs));
+    println!(
+        "{n_tok} tokens, {nb} blocks; reference scores against the dump: {}",
+        dump::diff(&ours, &theirs)
+    );
 
     let scale = 1.0 / (KD as f64).sqrt();
     let score = |t: usize, k: &[f32]| -> f64 {
-        (0..IH).map(|h| dot64(&q[(t * IH + h) * KD..][..KD], k).max(0.0)).sum::<f64>() * scale
+        (0..IH)
+            .map(|h| dot64(&q[(t * IH + h) * KD..][..KD], k).max(0.0))
+            .sum::<f64>()
+            * scale
     };
     let knorm: Vec<f64> = keys.chunks(KD).map(|k| dot64(k, k).sqrt()).collect();
     let mut gs: Vec<Groups> = [4usize, 8, 16, 32]
         .iter()
-        .map(|&g| build(format!("contiguous {g:>2}"), (0..nb).map(|b| (b / g) as u32).collect(), &keys))
+        .map(|&g| {
+            build(
+                format!("contiguous {g:>2}"),
+                (0..nb).map(|b| (b / g) as u32).collect(),
+                &keys,
+            )
+        })
         .collect();
     for per in [4usize, 16] {
-        gs.push(build(format!("k-means, {per:>2} per cluster"), kmeans(&keys, nb / per), &keys));
+        gs.push(build(
+            format!("k-means, {per:>2} per cluster"),
+            kmeans(&keys, nb / per),
+            &keys,
+        ));
     }
     println!(
         "|key| mean {:.2}, |q_h| mean {:.2}",
@@ -383,23 +465,47 @@ fn qsa(a: &[String]) {
         mean(&q.chunks(KD).map(|v| dot64(v, v).sqrt()).collect::<Vec<_>>())
     );
     for g in &gs {
-        println!("  {:<28} {:>5} groups, radius mean {:.2}", g.name, g.radius.len(), mean(&g.radius));
+        println!(
+            "  {:<28} {:>5} groups, radius mean {:.2}",
+            g.name,
+            g.radius.len(),
+            mean(&g.radius)
+        );
     }
 
     // queries: every 61st token of the last 3/4 with a selection; thresholds: rank 512 (the model's) and
     // the ranks with the selected share of a 64K and a 128K context (512 of 16,384 and of 32,768 blocks)
-    let toks: Vec<usize> = (n_tok / 4..n_tok).filter(|t| (t + 1) / 4 > 512).step_by(61).collect();
-    println!("\n{} query tokens between {} and {}", toks.len(), toks[0], toks[toks.len() - 1]);
-    println!("  rank = threshold rank among the visible blocks; share = blocks discarded; dots = (groups + surviving blocks) / blocks");
-    for (label, frac) in [("512 (as the model)", None), ("3.1 % (64K share)", Some(512.0 / 16384.0)), ("1.6 % (128K share)", Some(512.0 / 32768.0))] {
+    let toks: Vec<usize> = (n_tok / 4..n_tok)
+        .filter(|t| (t + 1) / 4 > 512)
+        .step_by(61)
+        .collect();
+    println!(
+        "\n{} query tokens between {} and {}",
+        toks.len(),
+        toks[0],
+        toks[toks.len() - 1]
+    );
+    println!(
+        "  rank = threshold rank among the visible blocks; share = blocks discarded; dots = (groups + surviving blocks) / blocks"
+    );
+    for (label, frac) in [
+        ("512 (as the model)", None),
+        ("3.1 % (64K share)", Some(512.0 / 16384.0)),
+        ("1.6 % (128K share)", Some(512.0 / 32768.0)),
+    ] {
         println!("\n  rank {label}");
-        println!("    {:<28} oracle share   bound share   bound dots   true top set kept", "groups");
+        println!(
+            "    {:<28} oracle share   bound share   bound dots   true top set kept",
+            "groups"
+        );
         for g in &gs {
             let res: Vec<(f64, f64, f64)> = toks
                 .par_iter()
                 .map(|&t| {
                     let nv = (t + 1) / 4;
-                    let s: Vec<f32> = (0..nv).map(|b| score(t, &keys[b * KD..][..KD]) as f32).collect();
+                    let s: Vec<f32> = (0..nv)
+                        .map(|b| score(t, &keys[b * KD..][..KD]) as f32)
+                        .collect();
                     let rank = frac.map_or(512, |f| ((nv as f64 * f).round() as usize).max(1));
                     let thr = kth_largest(&s, rank) as f64;
                     let ng = g.radius.len();
@@ -418,12 +524,17 @@ fn qsa(a: &[String]) {
                         let u: f64 = (0..IH)
                             .map(|h| {
                                 let qh = &q[(t * IH + h) * KD..][..KD];
-                                (dot64(qh, &g.centre[gi * KD..][..KD]) + g.radius[gi] * dot64(qh, qh).sqrt()).max(0.0)
+                                (dot64(qh, &g.centre[gi * KD..][..KD])
+                                    + g.radius[gi] * dot64(qh, qh).sqrt())
+                                .max(0.0)
                             })
                             .sum::<f64>()
                             * scale;
                         let u = u + SLACK * (u.abs() + 1.0);
-                        assert!(u >= best[gi], "bound below a member's score: token {t} group {gi}");
+                        assert!(
+                            u >= best[gi],
+                            "bound below a member's score: token {t} group {gi}"
+                        );
                         if best[gi] < thr {
                             oracle += members[gi];
                         }
@@ -492,16 +603,29 @@ fn trace(a: &[String]) {
     let forced_to = 3;
     let w = weights();
     let c0 = dir.join("c0");
-    let n_tok = dump::read(c0.join(format!("indexer_score-{forced_to}#0.bin"))).unwrap().ne[1] as usize;
+    let n_tok = dump::read(c0.join(format!("indexer_score-{forced_to}#0.bin")))
+        .unwrap()
+        .ne[1] as usize;
     let mut forced = Vec::new();
     for il in 0..=forced_to {
         for n in ["hc_combine", "l_last"] {
             let key = format!("{n}-{il}#0");
-            forced.push((key.clone(), dump::read(c0.join(format!("{key}.bin"))).unwrap().f));
+            forced.push((
+                key.clone(),
+                dump::read(c0.join(format!("{key}.bin"))).unwrap().f,
+            ));
         }
     }
-    let layers: Vec<usize> = (0..w.cfg.n_layer).filter(|&il| !w.cfg.is_recurrent(il)).collect();
-    let r = Reference::new(&w, Opts { act: Act::LlamaCpu, kv_f16: true });
+    let layers: Vec<usize> = (0..w.cfg.n_layer)
+        .filter(|&il| !w.cfg.is_recurrent(il))
+        .collect();
+    let r = Reference::new(
+        &w,
+        Opts {
+            act: Act::LlamaCpu,
+            kv_f16: true,
+        },
+    );
     let mut st = State::new(&w);
     let ids = vec![0u32; n_tok];
     let mut sel: Vec<Vec<u32>> = vec![Vec::new(); layers.len()];
@@ -516,11 +640,16 @@ fn trace(a: &[String]) {
             .collect();
         let p0 = ci * chunk * 8192;
         for (k, v) in &forced {
-            tr.force.insert(k.clone(), v[p0..p0 + ch.len() * 8192].to_vec());
+            tr.force
+                .insert(k.clone(), v[p0..p0 + ch.len() * 8192].to_vec());
         }
         r.forward(&mut st, ch, Logits::None, &mut tr);
         for (li, il) in layers.iter().enumerate() {
-            sel[li].extend(tr.map[&format!("indexer_topk_ours-{il}#0")].iter().map(|&b| b as u32));
+            sel[li].extend(
+                tr.map[&format!("indexer_topk_ours-{il}#0")]
+                    .iter()
+                    .map(|&b| b as u32),
+            );
             // occurrence 1 = what goes into the cache (K normed and rotated)
             kv[li][0].extend_from_slice(&tr.map[&format!("Kcur-{il}#1")]);
             kv[li][1].extend_from_slice(&tr.map[&format!("Vcur-{il}#1")]);
@@ -531,7 +660,9 @@ fn trace(a: &[String]) {
     const TOP: usize = 512;
     let first = 4 * TOP + 3; // first token with more than 512 complete blocks
     let n_sel = n_tok - first;
-    println!("{n_tok} tokens, residual forced through layer {forced_to}, later layers free; {n_sel} tokens with a selection");
+    println!(
+        "{n_tok} tokens, residual forced through layer {forced_to}, later layers free; {n_sel} tokens with a selection"
+    );
 
     // self-check: layer 3 against the dump
     let rk = dump::read(c0.join(format!("indexer_top_k-{forced_to}#0.bin"))).unwrap();
@@ -539,15 +670,24 @@ fn trace(a: &[String]) {
     let li3 = layers.iter().position(|&l| l == forced_to).unwrap();
     let same = (0..n_sel)
         .filter(|&j| {
-            let mut th: Vec<u32> = ki[(first + j) * kw..][..TOP].iter().map(|&b| b as u32).collect();
+            let mut th: Vec<u32> = ki[(first + j) * kw..][..TOP]
+                .iter()
+                .map(|&b| b as u32)
+                .collect();
             th.sort_unstable();
             th == sel[li3][j * TOP..(j + 1) * TOP]
         })
         .count();
     println!("layer {forced_to} selections equal to the dump's: {same} of {n_sel} tokens");
 
-    println!("\nselection locality, tokens {} .. {} (the second half; caches warmed on the first)", n_tok / 2, n_tok - 1);
-    println!("  layer   cells within last 512 / 1024 / 2048 / 4096 tokens    ring hit 512 / 1024 / 2048 blocks    LRU hit 512 / 1024 / 2048    new vs previous token   union of 4 tokens   by age decile (newest first)");
+    println!(
+        "\nselection locality, tokens {} .. {} (the second half; caches warmed on the first)",
+        n_tok / 2,
+        n_tok - 1
+    );
+    println!(
+        "  layer   cells within last 512 / 1024 / 2048 / 4096 tokens    ring hit 512 / 1024 / 2048 blocks    LRU hit 512 / 1024 / 2048    new vs previous token   union of 4 tokens   by age decile (newest first)"
+    );
     for (li, il) in layers.iter().enumerate() {
         assert_eq!(sel[li].len(), n_sel * TOP);
         let s = |j: usize| &sel[li][j * TOP..(j + 1) * TOP];
@@ -609,7 +749,10 @@ fn trace(a: &[String]) {
             let prev: std::collections::HashSet<u32> = s(j - 1).iter().copied().collect();
             fresh += s(j).iter().filter(|b| !prev.contains(b)).count() as u64;
             if j >= 3 && j % 4 == 3 {
-                let u: std::collections::HashSet<u32> = sel[li][(j - 3) * TOP..(j + 1) * TOP].iter().copied().collect();
+                let u: std::collections::HashSet<u32> = sel[li][(j - 3) * TOP..(j + 1) * TOP]
+                    .iter()
+                    .copied()
+                    .collect();
                 union4 += u.len() as u64;
                 n4 += 1;
             }
@@ -623,12 +766,17 @@ fn trace(a: &[String]) {
             lru_hit.map(pc).join(" / "),
             fresh as f64 / n as f64,
             union4 as f64 / n4 as f64,
-            age.map(|v| format!("{:.0}", 100.0 * v as f64 / tot)).join(" "),
+            age.map(|v| format!("{:.0}", 100.0 * v as f64 / tot))
+                .join(" "),
         );
     }
 
-    println!("\nQ8_0 K/V cells as the engine stores them (272 bytes per 256 values: 8 f16 scales + 256 codes)");
-    println!("  layer plane   order-0 bits per code   per-dimension bits per code   ideal saving of the cell (order 0 / per dimension)");
+    println!(
+        "\nQ8_0 K/V cells as the engine stores them (272 bytes per 256 values: 8 f16 scales + 256 codes)"
+    );
+    println!(
+        "  layer plane   order-0 bits per code   per-dimension bits per code   ideal saving of the cell (order 0 / per dimension)"
+    );
     for (li, il) in layers.iter().enumerate() {
         for (pi, name) in ["k", "v"].iter().enumerate() {
             let mut all = vec![0u64; 256];
@@ -638,7 +786,11 @@ fn trace(a: &[String]) {
             let h0 = entropy(&all);
             let hd = mean(&dim.iter().map(|h| entropy(h)).collect::<Vec<_>>());
             let save = |h: f64| 100.0 * (1.0 - (256.0 * h / 8.0 + 16.0) / 272.0);
-            println!("  {il:>5} {name:>5}   {h0:>21.3}   {hd:>27.3}   {:>10.1} % / {:.1} %", save(h0), save(hd));
+            println!(
+                "  {il:>5} {name:>5}   {h0:>21.3}   {hd:>27.3}   {:>10.1} % / {:.1} %",
+                save(h0),
+                save(hd)
+            );
         }
     }
 }

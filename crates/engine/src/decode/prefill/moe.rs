@@ -214,15 +214,22 @@ impl<'g> Decoder<'g> {
             )
         };
         // exact table values with a scale per sub-block, two products (TODO X1), where the type has it
+        // TODO F18: this role on one f16 product while the others stay split
+        let one = |role: &str, m: &crate::moe::Mat| {
+            let k = pf.exp1.iter().find(|e| e.0 == m.ty).map(|e| &e.1);
+            k.filter(|_| mixer::single_role(role))
+        };
         let scaled = |m: &crate::moe::Mat| {
             pf.exp_int
                 .as_ref()
-                .filter(|_| m.ty == GgmlType::IQ4_XS && !int2_off("gu"))
+                .filter(|_| {
+                    m.ty == GgmlType::IQ4_XS && !int2_off("gu") && !mixer::single_role("exp_gu")
+                })
                 .map(|e| &e.iq4_xs)
         };
         exp(
             r,
-            scaled(&w.gate).unwrap_or(kg),
+            scaled(&w.gate).or(one("exp_gu", &w.gate)).unwrap_or(kg),
             &w.gate,
             2048,
             FF,
@@ -232,7 +239,7 @@ impl<'g> Decoder<'g> {
         );
         exp(
             r,
-            scaled(&w.up).unwrap_or(ku),
+            scaled(&w.up).or(one("exp_gu", &w.up)).unwrap_or(ku),
             &w.up,
             2048,
             FF,
@@ -244,10 +251,9 @@ impl<'g> Decoder<'g> {
         swiglu(r, s.g, s.u, s.h, pairs * FF);
         r.barrier();
         g.record_pack_as(r, s.h, FF, FF, pairs, s.h16, s.h16_lo, pf.exp_split);
-        let int2 = pf
-            .exp_int
-            .as_ref()
-            .filter(|_| w.down.ty == GgmlType::Q4_K && !int2_off("down"));
+        let int2 = pf.exp_int.as_ref().filter(|_| {
+            w.down.ty == GgmlType::Q4_K && !int2_off("down") && !mixer::single_role("exp_down")
+        });
         if let Some(e) = int2 {
             r.dispatch(
                 &e.subsum,
@@ -282,7 +288,16 @@ impl<'g> Decoder<'g> {
                     s: s.hsum,
                 },
             ),
-            None => exp(r, kd, &w.down, FF, 2048, s.h16, s.h16_lo, s.ys),
+            None => exp(
+                r,
+                one("exp_down", &w.down).unwrap_or(kd),
+                &w.down,
+                FF,
+                2048,
+                s.h16,
+                s.h16_lo,
+                s.ys,
+            ),
         }
         r.barrier();
         r.dispatch(

@@ -42,22 +42,21 @@ fn read(p: impl AsRef<Path>) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-/// sysfs directory of the RX 7900 XTX: the AMD card with more than 16 GiB of VRAM.
+/// sysfs directory of the engine's card: the AMD device with the most VRAM (the discrete card
+/// when an integrated GPU is present too).
 pub fn card() -> Option<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir("/sys/class/drm")
+    let vram = |d: &PathBuf| {
+        read(d.join("mem_info_vram_total"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    std::fs::read_dir("/sys/class/drm")
         .ok()?
         .filter_map(|e| e.ok())
         .map(|e| e.path().join("device"))
         .filter(|d| read(d.join("vendor")).as_deref() == Some("0x1002"))
-        .filter(|d| {
-            read(d.join("mem_info_vram_total"))
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_some_and(|b| b > 16 << 30)
-        })
-        .collect();
-    v.sort();
-    v.dedup_by(|a, b| a.canonicalize().ok() == b.canonicalize().ok());
-    v.into_iter().next()
+        .filter_map(|d| d.canonicalize().ok())
+        .max_by_key(|d| (vram(d), std::cmp::Reverse(d.clone())))
 }
 
 /// VRAM / GTT use (MiB) and the power level now.

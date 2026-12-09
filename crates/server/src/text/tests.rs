@@ -138,6 +138,16 @@ fn tool_calls() {
         calls,
         [call("write_file", serde_json::json!({"path": "123"}))]
     );
+    // Python's literals where the schema wants no string; a string parameter keeps them as text
+    let text = "<tool_call>\n<function=write_file>\n<parameter=force>\nTrue\n</parameter>\n<parameter=count>\nNone\n</parameter>\n<parameter=extra>\nFalse\n</parameter>\n<parameter=path>\nTrue\n</parameter>\n<parameter=lines>\nTrue or not\n</parameter>\n</function>\n</tool_call>";
+    let want = [call(
+        "write_file",
+        serde_json::json!({"force": true, "count": null, "extra": false, "path": "True", "lines": "True or not"}),
+    )];
+    for step in [1, 3, 7, text.len()] {
+        assert_eq!(run_tools(false, text, step).2, want, "step {step}");
+        assert_eq!(run_parts(text, step).2, want, "step {step}");
+    }
 }
 
 #[test]

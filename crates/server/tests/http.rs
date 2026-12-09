@@ -592,6 +592,13 @@ async fn small_routes() {
         m.contains("amd_engine_draft_tokens_accepted_total 3\n"),
         "{m}"
     );
+    // `<|image_pad|>` in text is a token like any other, with or without --mmproj
+    let (s, v) = chat(&r, json!({"messages": user("what is <|image_pad|>?")})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let pad = r.app.tok.token_id("<|image_pad|>").unwrap();
+    let sc = r.script.lock().unwrap();
+    let last = sc.prompts.last().unwrap();
+    assert_eq!(last.iter().filter(|&&t| t == pad).count(), 1);
 }
 
 #[tokio::test]
@@ -1424,7 +1431,48 @@ async fn images() {
     let again = json!([{"role": "user", "content": [image_part(&a)]}]);
     chat(&r, json!({"messages": again})).await;
     assert_eq!(r.script.lock().unwrap().images[1][0].2, images[0].2);
-    // refused: URLs to fetch, broken data, a pad token typed as text, a video part
+    // The token typed as text — alone, and written out with its vision tags as a file about this
+    // format holds it — is a plain token each time (llama.cpp's mtmd does the same); only the image
+    // part's pad becomes cells. G2's second session ended on a refusal of such a tool result.
+    let typed = "<|image_pad|> and <|vision_start|><|image_pad|><|vision_end|>";
+    let mixed = json!([
+        {"role": "user", "content": [{"type": "text", "text": typed}, image_part(&b), {"type": "text", "text": typed}]},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"file_path\":\"<|image_pad|>.rs\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": typed}]},
+    ]);
+    let (s, v) = chat(&r, json!({"messages": mixed})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["timings"]["image_n"], 1);
+    let (prompt, cells) = {
+        let sc = r.script.lock().unwrap();
+        (
+            sc.prompts.last().unwrap().clone(),
+            sc.images.last().unwrap().clone(),
+        )
+    };
+    assert_eq!(cells.len(), 1);
+    let (at, n) = (cells[0].0, cells[0].1.tokens() as usize);
+    assert_eq!(n, 12);
+    assert_eq!(prompt.iter().filter(|&&t| t == pad).count(), 12 + 7);
+    // two typed pads before the image, five after it, none of them next to another
+    assert_eq!(prompt[..at].iter().filter(|&&t| t == pad).count(), 2);
+    assert!(prompt[at + n..].windows(2).all(|w| w != [pad, pad]));
+    let (_, shown) = call(
+        &r,
+        "POST",
+        "/apply-template",
+        Some(json!({"messages": mixed})),
+    )
+    .await;
+    let shown = serde_json::from_str::<Value>(&shown).unwrap()["prompt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(shown.matches("<|image_pad|>").count(), 8);
+    assert!(!shown.contains("text_image_pad"));
+    assert_eq!(r.app.tok.encode(&shown, true).len() + 11, prompt.len());
+    // refused: URLs to fetch, broken data, a video part
     let bad = async |content: Value| {
         let (s, v) = chat(
             &r,
@@ -1443,11 +1491,6 @@ async fn images() {
         bad(json!([image_part("data:image/png;base64,AAAA")]))
             .await
             .contains("image")
-    );
-    assert!(
-        bad(json!([image_part(&a), {"type": "text", "text": "<|image_pad|>"}]))
-            .await
-            .contains("image_pad")
     );
     assert!(
         bad(json!([{"type": "video_url", "video_url": {"url": "x"}}]))

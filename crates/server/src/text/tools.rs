@@ -4,6 +4,19 @@ use super::ToolCall;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
+/// The value of a parameter that the schema does not type as a string: JSON, else Python's `True` /
+/// `False` / `None` (the model writes them now and then — G1's set, 2026-12-09: `replace_all` =
+/// `True` in 4 of 5 runs — and a client that checks the schema refuses the string "True" as a
+/// boolean), else the text as a string.
+pub(super) fn json_value(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| match raw.trim() {
+        "True" => Value::Bool(true),
+        "False" => Value::Bool(false),
+        "None" => Value::Null,
+        _ => Value::String(raw.to_string()),
+    })
+}
+
 /// Per tool and parameter: is the value a plain string?
 #[derive(Default, Debug)]
 pub struct ToolTypes(HashMap<String, HashMap<String, bool>>);
@@ -84,7 +97,7 @@ pub(super) fn parse_call(body: &str, types: &ToolTypes) -> Option<ToolCall> {
         let value = if types.is_string(name, key) {
             Value::String(raw.to_string())
         } else {
-            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+            json_value(raw)
         };
         args.insert(key.to_string(), value);
         rest = &r[end + CLOSE.len()..];

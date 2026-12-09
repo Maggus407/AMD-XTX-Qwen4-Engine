@@ -61,6 +61,12 @@ pub struct Trace {
     /// Stop after this layer (for captures of one early layer; the logits and `h_nextn` are then not the
     /// model's).
     pub last_layer: Option<usize>,
+    /// TODO F20: attention reads this shared selection instead of each query's own top-k.
+    pub sel: Option<SelShare>,
+    /// TODO F20: with the exact selection applied, per query that selects what each of these would have
+    /// changed: `sel_stat_<name>-<layer>` = (exact blocks missing, blocks added, attention weight of the
+    /// missing blocks' cells as the mean over the heads) per token.
+    pub sel_stats: Vec<SelShare>,
     occ: HashMap<String, usize>,
 }
 
@@ -102,6 +108,31 @@ impl Trace {
     }
 }
 
+/// How a round of prefill queries shares one block selection (TODO F20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelMode {
+    /// The top-k of the round's last query.
+    Last,
+    /// Every block some query of the round selects.
+    Union,
+    /// The top-k of the scores summed over the round's queries.
+    Sum,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelShare {
+    /// Positions per round; rounds start at multiples of it.
+    pub round: usize,
+    pub mode: SelMode,
+}
+
+impl SelShare {
+    pub fn name(&self) -> String {
+        format!("{:?}{}", self.mode, self.round).to_lowercase()
+    }
+}
+
+#[derive(Clone)]
 pub struct GdnState {
     /// Delta-rule state, llama.cpp memory order: `s[i + 128 r + 16384 j] = S_j[i][r]` (i key dim, r value dim).
     pub s: Vec<f32>,
@@ -109,7 +140,7 @@ pub struct GdnState {
     pub conv: Vec<f32>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct AttnCache {
     pub k: Vec<f32>,          // n × 512 (normed + roped)
     pub v: Vec<f32>,          // n × 512
@@ -117,6 +148,7 @@ pub struct AttnCache {
     pub idx_pooled: Vec<f32>, // complete blocks × 128 (normed + roped)
 }
 
+#[derive(Clone)]
 pub struct State {
     /// One id per cell; image cells hold `<|image_pad|>` (what PLE hashes).
     pub toks: Vec<u32>,

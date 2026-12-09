@@ -23,6 +23,10 @@
 //! `tools/console-repro.sh`). To narrow the cause: `SPEC_PROMPTS=reason`, `SPEC_DEPTHS=2,3` (empty =
 //! no speculative runs), `SPEC_NO_REF=1` (no reference pass, so drafts are not compared),
 //! `SPEC_MODES=greedy` (or `sampled`, `penalties`).
+//!
+//! On a tiered cache (TODO T2 / T3): `KV_HOT=4096 KV_Q8=1` (`KV_SLOTS=2048` for the slot cache) with
+//! `SPEC_PROMPTS=long@20000` — the first 20,000 characters of `long.txt`, a prompt past the ring, so that
+//! the ring forms run, cells are read from host memory and every run cuts the sequence back to 0.
 
 use engine::decode::Decoder;
 use engine::sample::{Mt19937, N_VOCAB, SampleParams};
@@ -61,10 +65,18 @@ fn report(name: &str, g: &Generated) {
 #[ignore = "needs the GPU"]
 fn spec_equals_plain() {
     const COMPOSITORS: [&str; 8] = [
-        "Hyprland", "sway", "kwin_wayland", "gnome-shell", "niri", "river", "labwc", "weston",
+        "Hyprland",
+        "sway",
+        "kwin_wayland",
+        "gnome-shell",
+        "niri",
+        "river",
+        "labwc",
+        "weston",
     ];
     let desktop = std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
-        std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| COMPOSITORS.contains(&c.trim()))
+        std::fs::read_to_string(e.path().join("comm"))
+            .is_ok_and(|c| COMPOSITORS.contains(&c.trim()))
     });
     assert!(
         !desktop || std::env::var_os("SPEC_ON_DESKTOP").is_some(),
@@ -88,9 +100,18 @@ fn spec_equals_plain() {
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let tpl = template::ChatTemplate::from_gguf(&w.model).unwrap();
-    let chat = |file: &str| {
-        let text =
-            std::fs::read_to_string(Path::new(home).join("Tiel/prompts").join(file)).unwrap();
+    // `name@n`: the first n characters of the file
+    let chat = |name: &str| {
+        let (file, cut) = name.split_once('@').unwrap_or((name, ""));
+        let mut text = std::fs::read_to_string(
+            Path::new(home)
+                .join("Tiel/prompts")
+                .join(format!("{file}.txt")),
+        )
+        .unwrap();
+        if !cut.is_empty() {
+            text = text.chars().take(cut.parse().unwrap()).collect();
+        }
         let msgs = serde_json::json!([{"role": "user", "content": text}]);
         let p = tpl
             .render(&template::normalize_messages(&msgs), None, None, true)
@@ -141,9 +162,14 @@ fn spec_equals_plain() {
     let mut bad = 0usize;
     let names = std::env::var("SPEC_PROMPTS").unwrap_or("reason,copy".into());
     for name in names.split(',') {
-        let ids = chat(&format!("{name}.txt"));
+        let ids = chat(name);
         let np = ids.len();
         println!("{name}: prompt {np} tokens");
+        // TODO T2: a tiered run has to leave the plain forms and overwrite ring cells
+        if let Some(hot) = dec.kv_hot() {
+            println!("  K/V ring of {hot} cells");
+            assert!(np as u32 > hot, "prompt of {np} tokens inside the ring");
+        }
         for label in ["greedy", "sampled", "penalties"] {
             if !modes.split(',').any(|m| m == label) {
                 continue;

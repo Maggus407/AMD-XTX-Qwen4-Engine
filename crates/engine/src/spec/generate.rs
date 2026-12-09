@@ -286,9 +286,15 @@ pub fn generate_in(
         toks.extend(&drafts);
         // the PLE lookup reads the two predecessors only: carry those, not a copy of the whole prefix
         let mut ctx_seq = seq[pos0.saturating_sub(2)..pos0].to_vec();
-        let mut ples = Vec::with_capacity(toks.len() * 2048);
-        for &tk in &toks {
-            ples.extend(ple(&ctx_seq, tk));
+        let mut ples = vec![0.0f32; toks.len() * 2048];
+        for (c, &tk) in toks.iter().enumerate() {
+            let n = ctx_seq.len();
+            let prev = [
+                n.checked_sub(1).map(|i| ctx_seq[i]),
+                n.checked_sub(2).map(|i| ctx_seq[i]),
+            ];
+            let rows = model::ple::rows(&w.cfg, tk, prev);
+            model::ple::embedding_into(w, &rows, &mut ples[c * 2048..(c + 1) * 2048]);
             ctx_seq.push(tk);
         }
         let dp = lap(&mut t);

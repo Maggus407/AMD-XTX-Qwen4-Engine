@@ -139,22 +139,31 @@ impl Model {
     pub fn prefetch(&self, t: &TensorInfo) {
         use std::os::unix::fs::FileExt;
         let f = &self.files[t.shard];
-        let (path, mut off, end) = (
-            f.path.clone(),
-            f.data_offset + t.offset,
-            f.data_offset + t.offset + t.n_bytes(),
-        );
-        std::thread::spawn(move || {
-            let Ok(file) = File::open(&path) else { return };
-            let mut buf = vec![0u8; 4 << 20];
-            while off < end {
-                let n = buf.len().min((end - off) as usize);
-                match file.read_at(&mut buf[..n], off) {
-                    Ok(k) if k > 0 => off += k as u64,
-                    _ => return,
-                }
+        let start = f.data_offset + t.offset;
+        let end = start + t.n_bytes();
+        let n_threads = 4u64;
+        let total = end - start;
+        let stripe = total.div_ceil(n_threads);
+        for k in 0..n_threads {
+            let s = start + k * stripe;
+            let e = (s + stripe).min(end);
+            if s >= e {
+                continue;
             }
-        });
+            let path = f.path.clone();
+            std::thread::spawn(move || {
+                let Ok(file) = File::open(&path) else { return };
+                let mut buf = vec![0u8; 4 << 20];
+                let mut off = s;
+                while off < e {
+                    let n = buf.len().min((e - off) as usize);
+                    match file.read_at(&mut buf[..n], off) {
+                        Ok(r) if r > 0 => off += r as u64,
+                        _ => return,
+                    }
+                }
+            });
+        }
     }
     /// Pins the shard that holds `t` in RAM (`mlock` of its whole mapping: what is not cached yet is
     /// read, and memory pressure cannot evict it afterwards). Meant for the n-gram table, which is its

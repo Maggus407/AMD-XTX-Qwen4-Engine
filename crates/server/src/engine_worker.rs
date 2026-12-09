@@ -137,7 +137,10 @@ fn serve(
 ) -> Result<(), Failure> {
     let t_load = Instant::now();
     let g = Gpu::new().map_err(failure)?;
-    let (dw, _) = engine::weights::load(&g, &w.model, opt.reserve).map_err(failure)?;
+    // Reserve enough VRAM for KV cache, prefill scratch, shortlist, MoE LRU cache, and DEVICE_KEEP.
+    let kv_reserve = if opt.ctx <= 65536 { 3000 << 20 } else { 4000 << 20 };
+    let reserve = opt.reserve.max(kv_reserve);
+    let (dw, _) = engine::weights::load(&g, &w.model, reserve).map_err(failure)?;
     let mut dec = match Decoder::with_vision(
         &g,
         &dw,
@@ -273,6 +276,7 @@ fn serve(
             }
         };
         let cells = tower::cells(&req.images, &rows);
+        let mc_before = dec.moe_cache_stats();
         let r = spec::generate_in(
             w,
             &mut dec,
@@ -308,6 +312,36 @@ fn serve(
                 round_log: round_log.is_some(),
             },
         );
+        if let (Some(b), Some(a)) = (mc_before, dec.moe_cache_stats()) {
+            let d = a.delta(&b);
+            let mut per_layer = String::new();
+            for il in 0..40 {
+                let tot = d.layer_hits[il] + d.layer_misses[il];
+                if tot > 0 {
+                    use std::fmt::Write;
+                    let _ = write!(
+                        per_layer,
+                        " L{}:{:.0}%({}/{})",
+                        il,
+                        100.0 * d.layer_hits[il] as f64 / tot as f64,
+                        d.layer_hits[il],
+                        tot
+                    );
+                }
+            }
+            eprintln!(
+                "moe_cache: hits {} misses {} ({:.1}% hit) | dma {:.1} MiB in {:.2} ms ({} miss runs / {} calls) | lookup {:.2} ms |{}",
+                d.hits,
+                d.misses,
+                d.hit_rate() * 100.0,
+                d.dma_bytes as f64 / (1024.0 * 1024.0),
+                d.dma_s * 1000.0,
+                d.miss_runs,
+                d.ensure_calls,
+                d.lookup_s * 1000.0,
+                per_layer,
+            );
+        }
         match r {
             Ok(g) => {
                 let s = &g.stats;

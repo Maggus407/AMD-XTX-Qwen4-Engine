@@ -213,7 +213,7 @@ pub struct Held {
 /// Largest single allocation we make (the device limit is 0xfffffffc).
 pub const ARENA_MAX: u64 = 2 << 30;
 /// Device-heap budget that [`Gpu::buffer`] leaves free: room for the desktop to grow while we run.
-pub const DEVICE_KEEP: u64 = 256 << 20;
+pub const DEVICE_KEEP: u64 = 64 << 20;
 /// Alignment of every sub-allocation.
 pub const ALIGN: u64 = 256;
 

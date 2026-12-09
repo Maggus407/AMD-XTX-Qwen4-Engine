@@ -10,7 +10,7 @@
 //! - Commands are recorded once ([`Recorder`]) and may be replayed; optional timestamps after every
 //!   dispatch give a per-kernel time breakdown.
 
-use ash::vk;
+pub use ash::vk;
 use std::ffi::CStr;
 use std::fmt;
 use std::marker::PhantomData;
@@ -23,6 +23,7 @@ pub mod kernels {
 mod memory;
 pub use memory::*;
 mod exec;
+pub use exec::ReusableCmd;
 mod staging;
 pub use staging::*;
 mod record;
@@ -146,6 +147,7 @@ pub struct Gpu {
     pub device: ash::Device,
     pdev: vk::PhysicalDevice,
     queue: vk::Queue,
+    dma_queue: vk::Queue,
     pub queue_family: u32,
     cmd_pool: vk::CommandPool,
     query_pool: vk::QueryPool,
@@ -223,7 +225,7 @@ impl Gpu {
                     let pr = instance.get_physical_device_properties(p);
                     CStr::from_ptr(pr.device_name.as_ptr())
                         .to_string_lossy()
-                        .contains("7900 XTX")
+                        .contains("7900")
                 })
                 .ok_or(Error::NoDevice)?;
             let props = instance.get_physical_device_properties(pdev);
@@ -266,10 +268,15 @@ impl Gpu {
                 exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
             }
 
-            let prio = [1.0f32];
+            let n_queues = if qf[queue_family as usize].queue_count >= 2 {
+                2
+            } else {
+                1
+            };
+            let prio = [1.0f32, 0.5f32];
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
-                .queue_priorities(&prio)];
+                .queue_priorities(&prio[..n_queues])];
             let f10 = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(true)
                 .shader_int16(true)
@@ -316,6 +323,11 @@ impl Gpu {
                 .create_device(pdev, &dci, None)
                 .ctx("vkCreateDevice")?;
             let queue = device.get_device_queue(queue_family, 0);
+            let dma_queue = if qf[queue_family as usize].queue_count >= 2 {
+                device.get_device_queue(queue_family, 1)
+            } else {
+                queue
+            };
             let cmd_pool = device
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
@@ -358,6 +370,7 @@ impl Gpu {
                 device,
                 pdev,
                 queue,
+                dma_queue,
                 queue_family,
                 cmd_pool,
                 query_pool,

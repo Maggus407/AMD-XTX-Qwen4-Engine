@@ -56,46 +56,170 @@ pub fn plan(model: &Model) -> Plan {
 /// [`plan`]; with `bar` false the [`BAR`] tensors go to the device heap as well (no kernel or host code
 /// depends on where a weight lives: the 1 GiB window is shared with the desktop and can be full).
 pub fn plan_with(model: &Model, bar: bool) -> Plan {
+    plan_with_budget(model, bar, None)
+}
+
+fn is_routed_exps(name: &str) -> bool {
+    name.ends_with(".ffn_gate_exps.weight")
+        || name.ends_with(".ffn_up_exps.weight")
+        || name.ends_with(".ffn_down_exps.weight")
+}
+
+fn block_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("blk.")?;
+    let dot = rest.find('.')?;
+    rest[..dot].parse().ok()
+}
+
+fn append_to_arenas(
+    indices: &[usize],
+    ts: &[gguf::TensorInfo],
+    heap: Heap,
+    arenas: &mut Vec<(Heap, u64)>,
+    cur: &mut Option<usize>,
+    placements: &mut Vec<Placement>,
+) {
+    for &i in indices {
+        let t = &ts[i];
+        let bytes = t.n_bytes();
+        assert!(bytes <= ARENA_MAX, "{} does not fit one arena", t.name);
+        let a = match *cur {
+            Some(a) if arenas[a].1.next_multiple_of(ALIGN) + bytes <= ARENA_MAX => a,
+            _ => {
+                arenas.push((heap, 0));
+                arenas.len() - 1
+            }
+        };
+        *cur = Some(a);
+        let offset = arenas[a].1.next_multiple_of(ALIGN);
+        arenas[a].1 = offset + bytes;
+        placements.push(Placement {
+            tensor: i,
+            heap,
+            arena: a,
+            offset,
+            bytes,
+        });
+    }
+}
+
+fn simulate_device_bytes(
+    indices: &[usize],
+    ts: &[gguf::TensorInfo],
+    arenas: &[(Heap, u64)],
+    cur: Option<usize>,
+) -> u64 {
+    let mut dev_total: u64 = arenas
+        .iter()
+        .enumerate()
+        .filter(|&(idx, a)| a.0 == Heap::Device && Some(idx) != cur)
+        .map(|(_, a)| a.1.next_multiple_of(ALIGN))
+        .sum();
+    let mut cur_used = cur.map(|idx| arenas[idx].1).unwrap_or(0);
+    for &i in indices {
+        let bytes = ts[i].n_bytes();
+        let next_off = cur_used.next_multiple_of(ALIGN);
+        if cur_used > 0 && next_off + bytes <= ARENA_MAX {
+            cur_used = next_off + bytes;
+        } else {
+            if cur_used > 0 {
+                dev_total += cur_used.next_multiple_of(ALIGN);
+            }
+            cur_used = bytes;
+        }
+    }
+    if cur_used > 0 {
+        dev_total += cur_used.next_multiple_of(ALIGN);
+    }
+    dev_total
+}
+
+/// Like [`plan_with`], but when `device_budget` is `Some(max_bytes)`, keeps all dense/non-expert
+/// tensors in [`Heap::Device`] and overflows whole MoE layers' routed-expert tensors to
+/// [`Heap::Host`] once `Heap::Device` would exceed `max_bytes` (prioritizing `blk.40` MTP first).
+pub fn plan_with_budget(model: &Model, bar: bool, device_budget: Option<u64>) -> Plan {
     let ts = model.tensors();
     let mut order: Vec<usize> = (0..ts.len())
         .filter(|&i| ts[i].shard == 0 && !HOST_ONLY.contains(&ts[i].name.as_str()))
         .collect();
     order.sort_by_key(|&i| ts[i].offset);
-    let mut arenas: Vec<(Heap, u64)> = Vec::new();
-    let mut placements = Vec::new();
-    for heap in [Heap::Device, Heap::Bar] {
-        let mut cur: Option<usize> = None;
-        for &i in &order {
-            let t = &ts[i];
-            let h = if bar && BAR.contains(&t.name.as_str()) {
-                Heap::Bar
-            } else {
-                Heap::Device
-            };
-            if h != heap {
-                continue;
+
+    let mut bar_tensors = Vec::new();
+    let mut dev_dense = Vec::new();
+    let mut exp_groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut group_order: Vec<usize> = Vec::new();
+
+    for &i in &order {
+        let name = &ts[i].name;
+        if bar && BAR.contains(&name.as_str()) {
+            bar_tensors.push(i);
+        } else if is_routed_exps(name) {
+            let blk = block_index(name).unwrap_or(usize::MAX);
+            if !exp_groups.contains_key(&blk) {
+                group_order.push(blk);
             }
-            let bytes = t.n_bytes();
-            assert!(bytes <= ARENA_MAX, "{} does not fit one arena", t.name);
-            let a = match cur {
-                Some(a) if arenas[a].1.next_multiple_of(ALIGN) + bytes <= ARENA_MAX => a,
-                _ => {
-                    arenas.push((heap, 0));
-                    arenas.len() - 1
-                }
-            };
-            cur = Some(a);
-            let offset = arenas[a].1.next_multiple_of(ALIGN);
-            arenas[a].1 = offset + bytes;
-            placements.push(Placement {
-                tensor: i,
-                heap,
-                arena: a,
-                offset,
-                bytes,
-            });
+            exp_groups.entry(blk).or_default().push(i);
+        } else {
+            dev_dense.push(i);
         }
     }
+    // Keep MTP block (blk.40) resident ahead of trunk layers when spilling experts.
+    group_order.sort_by_key(|&b| if b == 40 { (0usize, b) } else { (1usize, b) });
+
+    let mut arenas: Vec<(Heap, u64)> = Vec::new();
+    let mut placements = Vec::new();
+
+    let mut cur_dev = None;
+    append_to_arenas(
+        &dev_dense,
+        ts,
+        Heap::Device,
+        &mut arenas,
+        &mut cur_dev,
+        &mut placements,
+    );
+
+    let mut host_exps = Vec::new();
+    for blk in group_order {
+        let grp = &exp_groups[&blk];
+        let fits = match device_budget {
+            None => true,
+            Some(max_b) => simulate_device_bytes(grp, ts, &arenas, cur_dev) <= max_b,
+        };
+        if fits {
+            append_to_arenas(
+                grp,
+                ts,
+                Heap::Device,
+                &mut arenas,
+                &mut cur_dev,
+                &mut placements,
+            );
+        } else {
+            host_exps.extend_from_slice(grp);
+        }
+    }
+
+    let mut cur_bar = None;
+    append_to_arenas(
+        &bar_tensors,
+        ts,
+        Heap::Bar,
+        &mut arenas,
+        &mut cur_bar,
+        &mut placements,
+    );
+
+    let mut cur_host = None;
+    append_to_arenas(
+        &host_exps,
+        ts,
+        Heap::Host,
+        &mut arenas,
+        &mut cur_host,
+        &mut placements,
+    );
+
     for a in &mut arenas {
         a.1 = a.1.next_multiple_of(ALIGN);
     }
@@ -171,11 +295,29 @@ fn load_planned(gpu: &Gpu, model: &Model, reserve: u64) -> Result<(DeviceWeights
     let mut p = plan(model);
     // The BAR heap also holds the step and prefill input buffers: keep BAR_KEEP free for them, else place
     // everything in the device heap.
-    if gpu
+    let bar_ok = gpu
         .check_budget(Heap::Bar, p.bytes(Heap::Bar), BAR_KEEP)
-        .is_err()
-    {
+        .is_ok();
+    if !bar_ok {
         p = plan_with(model, false);
+    }
+    let dev_free = gpu.budget(Heap::Device)?.free();
+    if p.bytes(Heap::Device) + reserve > dev_free {
+        let max_dev = dev_free.saturating_sub(reserve);
+        p = plan_with_budget(model, bar_ok, Some(max_dev));
+        let host_bytes = p.bytes(Heap::Host);
+        if host_bytes > 0 {
+            let host_tensors = p.placements.iter().filter(|pl| pl.heap == Heap::Host).count();
+            eprintln!(
+                "weights: VRAM budget {:.2} GiB (free {:.2} GiB - reserve {:.2} GiB): device {:.2} GiB, host {:.2} GiB ({} MoE tensors)",
+                gpu::gib(max_dev),
+                gpu::gib(dev_free),
+                gpu::gib(reserve),
+                gpu::gib(p.bytes(Heap::Device)),
+                gpu::gib(host_bytes),
+                host_tensors,
+            );
+        }
     }
     gpu.check_budget(Heap::Device, p.bytes(Heap::Device), reserve)?;
     let t0 = Instant::now();

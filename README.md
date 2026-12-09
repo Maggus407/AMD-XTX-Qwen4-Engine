@@ -236,10 +236,10 @@ Speed with a full context (`bench/workloads/long128k.txt` and `long250k.txt`, 51
 
 | Workload | Server context | MoeCache | Prefill | Decode | Time to first token |
 | --- | --- | --- | --- | --- | --- |
-| short (1,923 tokens, `--kv q8 --mmproj`) | 262144 | 580 slots (4 layers, 92.8% hit) | 2,817.6 tok/s | 190.7 tok/s | 0.7 s |
+| short (1,923 tokens, `--kv q8 --mmproj`, F25) | 262144 | 579 slots (4 layers) | 3,126.0 tok/s | 173.3 tok/s | 0.6 s |
 | long128k (127,998 tokens, `--kv q8`) | 131072 | 437 slots (5 layers, 93.3% hit) | 1,887.6 tok/s | 186.8 tok/s | 67.8 s |
-| long128k (127,998 tokens, `--kv q8 --mmproj`, F6) | 262144 | 463 shared slots (4 layers) | 2,131.9 tok/s | 186.6 tok/s | 60.1 s |
-| long250k (249,978 tokens, `--kv q8 --mmproj`, F6) | 262144 | 463 shared slots (4 layers) | 1,673.2 tok/s | 189.6 tok/s | 149.4 s |
+| long128k (127,998 tokens, `--kv q8 --mmproj`, F6+F25) | 262144 | 463 shared slots (4 layers) | 2,285.6 tok/s | 194.8 tok/s | 56.0 s |
+| long250k (249,978 tokens, `--kv q8 --mmproj`, F6+F25) | 262144 | 463 shared slots (4 layers) | 1,776.1 tok/s | 192.8 tok/s | 140.8 s |
 
 ## Credits and licence
 

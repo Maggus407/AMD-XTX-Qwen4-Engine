@@ -192,6 +192,14 @@ Branch `7900xt-moe-cache-streaming` adapts this engine for a **20 GiB Radeon RX 
 
 *(With dynamic VRAM reserve + `--kv q8` + sparse-layer spill order, `36/40` trunk layers + `blk.40` stay resident, `trunk_wait` drops to `10.00–10.24 ms/round`, `ple` on a warm page cache is `7 µs/round`, and `--mmproj mmproj-BF16.gguf` runs vision on GPU with weights in `Heap::Host`, borrowing `396 MiB` of prefill scratch.)*
 
+Long-context protocol benchmarks (`bench/workloads/long128k.txt` and `long250k.txt`, `512` generated tokens, `temp=1.0, top_p=0.95, top_k=20, seed=1, cache_prompt=false`, `--kv q8 --spec 2`):
+
+| Workload | Server context | `MoeCache` | Prefill | Decode | TTFT |
+| --- | --- | --- | ---: | ---: | ---: |
+| `long128k` (`127,998` tok) | `131072` | `437` slots (`5` layers, `93.3%` hit) | **`1,887.6 tok/s`** | **`186.8 tok/s`** | `67.8 s` |
+| `long128k` (`127,998` tok) | `262144` | `437` slots (`5` layers, `93.3%` hit) | **`1,869.4 tok/s`** | **`181.9 tok/s`** | `68.5 s` |
+| `long250k` (`249,978` tok) | `262144` | `437` slots (`5` layers, `93.4%` hit) | **`1,512.8 tok/s`** | **`187.8 tok/s`** | `165.3 s` |
+
 ## Credits & Licence
 
 - **Upstream engine**: [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine)

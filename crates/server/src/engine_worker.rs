@@ -141,7 +141,17 @@ fn serve(
     // buffers (~175 MiB), a 900 MiB MoeCache target (enough for n_ring=2 prefill + ~550 LFU slots),
     // and DEVICE_KEEP.
     let hot = engine::attn::kv_hot(opt.ctx, opt.kv_q8);
-    let kv_bytes = engine::attn::AttnCache::bytes(hot, opt.kv_q8) * 11;
+    let slots = if hot < opt.ctx {
+        engine::attn::kv_slots(opt.ctx, 0)
+    } else {
+        0
+    };
+    let slot_bytes = if slots != 0 {
+        engine::attn::AttnCache::slot_bytes(opt.ctx, opt.kv_q8, slots) * 11
+    } else {
+        0
+    };
+    let kv_bytes = engine::attn::AttnCache::bytes(hot, opt.kv_q8) * 11 + slot_bytes;
     let pf_bytes = Decoder::prefill_plan_bytes(opt.ctx);
     let dyn_reserve = kv_bytes + pf_bytes + (175 << 20) + (900 << 20) + gpu::DEVICE_KEEP;
     let reserve = opt.reserve.max(dyn_reserve);

@@ -100,6 +100,7 @@ impl<'g> Decoder<'g> {
                 pooled: cache.pooled(),
                 eps: self.eps,
                 rope_scale,
+                mpos: self.k.attn.mpos,
             },
         );
         r.barrier();

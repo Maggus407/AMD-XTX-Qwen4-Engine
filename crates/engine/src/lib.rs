@@ -17,4 +17,5 @@ pub mod moe;
 pub mod ple;
 pub mod sample;
 pub mod spec;
+pub mod vit;
 pub mod weights;

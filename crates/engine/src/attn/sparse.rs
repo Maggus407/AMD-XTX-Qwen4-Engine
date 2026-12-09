@@ -44,7 +44,7 @@ impl AttnKernels {
                     gpu.kernel(name, spv, 32, &[&[1, hot], s].concat())?,
                 ])
             };
-            let prep = form("attn_prep", kernels::ATTN_PREP, &[])?;
+            let prep = form("attn_prep", kernels::ATTN_PREP, &[(self.mpos != 0) as u32])?;
             let sparse = form("attn_sparse", kernels::ATTN_SPARSE, &[slots])?;
             // built without a slot cache too (never recorded then)
             let promote = form(
@@ -57,6 +57,21 @@ impl AttnKernels {
         self.hot = hot;
         self.shallow_off = std::env::var("KV_SHALLOW").is_ok_and(|v| v == "0");
         self.shallow = !self.shallow_off;
+        Ok(())
+    }
+
+    /// Switches `attn_prep` to its M-RoPE form reading the positions at `mpos` (TODO V6). Call it before
+    /// [`AttnKernels::set_hot`] and before anything is recorded.
+    pub fn set_mrope(&mut self, gpu: &Gpu, mpos: u64) -> Result<()> {
+        assert!(self.ring.is_none() && mpos != 0);
+        let prep = [
+            gpu.kernel("attn_prep", kernels::ATTN_PREP, 32, &[0, 0, 1])?,
+            gpu.kernel("attn_prep", kernels::ATTN_PREP, 32, &[1, 0, 1])?,
+        ];
+        for k in std::mem::replace(&mut self.prep, prep) {
+            gpu.destroy_kernel(k);
+        }
+        self.mpos = mpos;
         Ok(())
     }
 
@@ -246,6 +261,7 @@ impl AttnKernels {
                 pooled: cache.pooled(),
                 eps,
                 rope_scale: rope_base.powf(-2.0 / 64.0),
+                mpos: self.mpos,
             },
         );
         r.barrier();

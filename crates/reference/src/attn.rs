@@ -3,19 +3,21 @@
 use super::*;
 
 impl Reference<'_> {
-    /// Full-attention layer with the sparse block indexer (section 6).
+    /// Full-attention layer with the sparse block indexer (section 6). `pos` holds the M-RoPE position of
+    /// every cell of the sequence including this chunk's, which are its last `x.len() / 2048`.
     pub(crate) fn attn(
         &self,
         cache: &mut AttnCache,
         a: &Attn,
         il: usize,
-        pos0: usize,
+        pos: &[[u32; 3]],
         x: &[f32],
         tr: &mut Trace,
     ) -> Vec<f32> {
         let w = self.w;
         let c = &w.cfg;
         let t_n = x.len() / D;
+        let pos0 = pos.len() - t_n;
         let eps = self.eps();
         let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
         let (ih, ihd) = (c.idx_heads, c.idx_head_dim);
@@ -52,7 +54,7 @@ impl Reference<'_> {
         tr.put_l("Qcur_normed", il, &q);
         tr.put_l("Kcur_normed", il, &k);
         for t in 0..t_n {
-            let rc = rope_cache((pos0 + t) as f32, c.rope_dims, base);
+            let rc = mrope_cache(pos[pos0 + t], c.rope_dims, base);
             for h in 0..nh {
                 rope_apply(&mut q[(t * nh + h) * hd..(t * nh + h + 1) * hd], &rc);
             }
@@ -87,7 +89,8 @@ impl Reference<'_> {
             }
             m.iter_mut().for_each(|v| *v /= ratio as f32);
             let mut p = rms_norm(&m, Some(&ikn), eps);
-            rope_apply(&mut p, &rope_cache((b * ratio) as f32, c.rope_dims, base));
+            // roped at the block's first member
+            rope_apply(&mut p, &mrope_cache(pos[b * ratio], c.rope_dims, base));
             new_pooled.extend_from_slice(&p);
             self.kv_round(&mut p);
             cache.idx_pooled.extend_from_slice(&p);
@@ -98,7 +101,7 @@ impl Reference<'_> {
         let iqn = vecf(w, &a.idx_q_norm);
         let mut iq = vec![0f32; t_n * ih * ihd];
         for t in 0..t_n {
-            let rc = rope_cache((pos0 + t) as f32, c.rope_dims, base);
+            let rc = mrope_cache(pos[pos0 + t], c.rope_dims, base);
             for hh in 0..ih {
                 let o = (t * ih + hh) * ihd;
                 let mut v = rms_norm(&iqf[o..o + ihd], Some(&iqn), eps);

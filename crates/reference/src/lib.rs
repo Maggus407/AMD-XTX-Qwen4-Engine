@@ -9,8 +9,11 @@
 //! (`t * 8192 + 2048 s + i`), matching ggml's `[D, HC, T]`.
 pub mod dump;
 pub mod ops;
+pub mod vit;
 
 mod attn;
+mod cells;
+pub use cells::*;
 mod gdn;
 mod moe;
 mod mtp;
@@ -18,7 +21,7 @@ mod ple;
 pub use mtp::*;
 
 use model::{Attn, Gdn, HcMixer, Mixer, Moe, Ple, View, Weights};
-use ops::{Act, matmul, matmul_st, rms_norm, rope_apply, rope_cache, sigmoid, silu, softplus};
+use ops::{Act, matmul, matmul_st, mrope_cache, rms_norm, rope_apply, sigmoid, silu, softplus};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 
@@ -115,7 +118,12 @@ pub struct AttnCache {
 }
 
 pub struct State {
+    /// One id per cell; image cells hold `<|image_pad|>` (what PLE hashes).
     pub toks: Vec<u32>,
+    /// M-RoPE position `(t, y, x)` per cell; equal to the cell index three times in a text-only sequence.
+    pub pos: Vec<[u32; 3]>,
+    /// Text position of the next cell.
+    pub next_pos: u32,
     /// PLE conv history: the last 9 normalised inputs, time-major, oldest first (zeros at start).
     pub ple_conv: Vec<f32>,
     pub gdn: Vec<Option<GdnState>>,
@@ -128,6 +136,8 @@ impl State {
         let conv_dim = 2 * c.ssm_state * c.ssm_groups + c.ssm_inner;
         State {
             toks: Vec::new(),
+            pos: Vec::new(),
+            next_pos: 0,
             ple_conv: vec![0.0; 9 * DW],
             gdn: (0..c.n_layer)
                 .map(|il| {
@@ -192,18 +202,23 @@ impl<'w> Reference<'w> {
         }
     }
 
-    /// Run one chunk of tokens that continues the sequence in `st`.
-    pub fn forward(&self, st: &mut State, toks: &[u32], want: Logits, tr: &mut Trace) -> Output {
+    /// Run one chunk of cells (text tokens and image embeddings with their positions).
+    pub fn forward_cells(
+        &self,
+        st: &mut State,
+        cells: &Cells<'_>,
+        want: Logits,
+        tr: &mut Trace,
+    ) -> Output {
         let w = self.w;
+        let toks = cells.toks;
         let t_n = toks.len();
+        assert_eq!(cells.pos.len(), t_n);
         let pos0 = st.n_past();
         tr.reset_occurrences();
 
         // embedding and the 4 identical streams
-        let mut e = Vec::with_capacity(t_n * D);
-        for &tok in toks {
-            e.extend(w.token_embd.dequant_rows(&w.model, tok as u64, 1));
-        }
+        let e = self.embed(toks, cells.images);
         tr.put("model.input_embed", &e);
         let mut res = vec![0f32; t_n * DW];
         for t in 0..t_n {
@@ -214,6 +229,8 @@ impl<'w> Reference<'w> {
         tr.put("hc_init", &res);
 
         st.toks.extend_from_slice(toks);
+        st.pos.extend_from_slice(cells.pos);
+        st.next_pos = cells.next_pos;
         for (il, layer) in w.layers.iter().enumerate() {
             if let Some(p) = &layer.ple {
                 self.ple(st, p, pos0, &mut res, tr);
@@ -221,7 +238,9 @@ impl<'w> Reference<'w> {
             let (x, inj) = self.hc_mix(&res, &layer.hc_attn, il, tr);
             let a = match &layer.mixer {
                 Mixer::Gdn(g) => self.gdn(st.gdn[il].as_mut().unwrap(), g, il, &x, tr),
-                Mixer::Attn(at) => self.attn(st.attn[il].as_mut().unwrap(), at, il, pos0, &x, tr),
+                Mixer::Attn(at) => {
+                    self.attn(st.attn[il].as_mut().unwrap(), at, il, &st.pos, &x, tr)
+                }
             };
             hc_combine(&mut res, &a, &inj);
             tr.put_l("hc_combine", il, &res);

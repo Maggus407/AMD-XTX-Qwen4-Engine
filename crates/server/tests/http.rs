@@ -40,6 +40,8 @@ struct Script {
     sampling: Vec<Sampling>,
     cache_prompt: Vec<bool>,
     seeds: Vec<Option<u32>>,
+    /// Per job: (first cell, grid, content id) of every image.
+    images: Vec<Vec<(usize, vision::Grid, u64)>>,
     /// Tokens handed out per job, and whether the job was ended by the sink or the cancel flag.
     emitted: Vec<usize>,
     cut: Vec<bool>,
@@ -57,10 +59,33 @@ fn rig(ctx: usize, reply: &str) -> Option<Rig> {
 
 /// `wait`: how long a streaming request waits for the engine before it answers.
 fn rig_wait(ctx: usize, reply: &str, wait: Duration) -> Option<Rig> {
+    rig_with(ctx, reply, wait, None)
+}
+
+/// A rig that takes images of `tokens` (min, max) embeddings; `None` if the mmproj file is absent.
+fn rig_vision(ctx: usize, reply: &str, tokens: (u32, u32)) -> Option<Rig> {
+    let p = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf");
+    let m = model::gguf::Model::open(p).ok()?;
+    let v = server::api::VisionApi {
+        cfg: vision::Config::from_gguf(&m).unwrap(),
+        min_tokens: tokens.0,
+        max_tokens: tokens.1,
+        cap: tokens.1.max(1088),
+    };
+    rig_with(ctx, reply, Duration::from_secs(3), Some(v))
+}
+
+fn rig_with(
+    ctx: usize,
+    reply: &str,
+    wait: Duration,
+    vision: Option<server::api::VisionApi>,
+) -> Option<Rig> {
     let w = weights()?;
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     let mut app = App::new(&w.model, ctx, tx, Arc::new(AtomicBool::new(false))).unwrap();
     app.stream_wait = wait;
+    app.vision = vision;
     let app = Arc::new(app);
     let script = Arc::new(Mutex::new(Script {
         reply: reply.into(),
@@ -81,6 +106,8 @@ fn rig_wait(ctx: usize, reply: &str, wait: Duration) -> Option<Rig> {
                 s.sampling.push(req.sampling);
                 s.cache_prompt.push(req.cache_prompt);
                 s.seeds.push(req.seed);
+                s.images
+                    .push(req.images.iter().map(|i| (i.at, i.px.grid, i.id)).collect());
                 let round = if s.round == 0 { 2 } else { s.round };
                 (a.tok.encode(&s.reply, true), s.pace, s.fail.clone(), round)
             };
@@ -124,6 +151,9 @@ fn rig_wait(ctx: usize, reply: &str, wait: Duration) -> Option<Rig> {
                 round_ms: vec![5.0, 7.0, 6.0, 9.0, 6.5],
                 host_us: vec![("ple", 21.04), ("trunk_wait", 4012.5)],
                 short_miss: 1,
+                image_n: req.images.len(),
+                image_encoded: req.images.len(),
+                image_s: 0.125,
             }));
         }
     });
@@ -1322,4 +1352,134 @@ async fn bench_workloads_at(r: &Rig, names: &[std::path::PathBuf]) {
             );
         }
     }
+}
+
+/// A PNG of `w × h` pixels (a gradient with a marker of `seed`) as a data: URI.
+fn png_uri(w: u32, h: u32, seed: u8) -> String {
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([(x * 255 / w) as u8, (y * 255 / h) as u8, seed])
+    });
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("data:image/png;base64,");
+    for c in png.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i)) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+fn image_part(uri: &str) -> Value {
+    json!({"type": "image_url", "image_url": {"url": uri}})
+}
+
+/// TODO V7: image parts become cells of `<|image_pad|>` between `<|vision_start|>` and `<|vision_end|>`,
+/// in message order, with the grid of the preprocessed image and an id of its content.
+#[tokio::test]
+async fn images() {
+    let Some(r) = rig_vision(8192, "A gradient.", (8, 4096)) else {
+        return;
+    };
+    let (a, b) = (png_uri(320, 160, 1), png_uri(100, 60, 2));
+    let msgs = json!([
+        {"role": "user", "content": [image_part(&a), {"type": "text", "text": "and"}, image_part(&b), {"type": "text", "text": "Compare them."}]},
+    ]);
+    let (s, v) = chat(&r, json!({"messages": msgs})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["timings"]["image_n"], 2);
+    let id = |t: &str| r.app.tok.token_id(t).unwrap();
+    let (pad, start, end) = (
+        id("<|image_pad|>"),
+        id("<|vision_start|>"),
+        id("<|vision_end|>"),
+    );
+    let (prompt, images) = {
+        let sc = r.script.lock().unwrap();
+        (sc.prompts[0].clone(), sc.images[0].clone())
+    };
+    // 320 × 160 → 10 × 5 cells; 100 × 60 is below 8 tokens' pixels → 128 × 96 → 4 × 3
+    assert_eq!(images.len(), 2);
+    assert_eq!((images[0].1.nx, images[0].1.ny), (10, 5));
+    assert_eq!((images[1].1.nx, images[1].1.ny), (4, 3));
+    assert_ne!(images[0].2, images[1].2);
+    for (at, g, _) in &images {
+        let n = g.tokens() as usize;
+        assert_eq!(prompt[at - 1], start);
+        assert!(prompt[*at..at + n].iter().all(|&t| t == pad));
+        assert_eq!(prompt[at + n], end);
+    }
+    assert_eq!(prompt.iter().filter(|&&t| t == pad).count(), 50 + 12);
+    assert_eq!(v["usage"]["prompt_tokens"], prompt.len());
+    // the same picture again: the same id (what the engine's cache and the session go by)
+    let again = json!([{"role": "user", "content": [image_part(&a)]}]);
+    chat(&r, json!({"messages": again})).await;
+    assert_eq!(r.script.lock().unwrap().images[1][0].2, images[0].2);
+    // refused: URLs to fetch, broken data, a pad token typed as text, a video part
+    let bad = async |content: Value| {
+        let (s, v) = chat(
+            &r,
+            json!({"messages": [{"role": "user", "content": content}]}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        v["error"]["message"].as_str().unwrap().to_string()
+    };
+    assert!(
+        bad(json!([image_part("https://example.com/a.png")]))
+            .await
+            .contains("not fetched")
+    );
+    assert!(
+        bad(json!([image_part("data:image/png;base64,AAAA")]))
+            .await
+            .contains("image")
+    );
+    assert!(
+        bad(json!([image_part(&a), {"type": "text", "text": "<|image_pad|>"}]))
+            .await
+            .contains("image_pad")
+    );
+    assert!(
+        bad(json!([{"type": "video_url", "video_url": {"url": "x"}}]))
+            .await
+            .contains("video_url")
+    );
+    // min = max = 1024 (the route's setting): an upscaled image passes 1024 and is taken up to the cap
+    let Some(route) = rig_vision(8192, "x", (1024, 1024)) else {
+        return;
+    };
+    let one = |uri: String| json!({"messages": [{"role": "user", "content": [image_part(&uri)]}]});
+    let (s, v) = chat(&route, one(png_uri(1000, 620, 4))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let g = route.script.lock().unwrap().images[0][0].1;
+    assert_eq!((g.nx, g.ny), (41, 26));
+    let (s, v) = chat(&route, one(png_uri(2000, 20, 5))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("embeddings")
+    );
+    // an image that does not fit the context
+    let Some(small) = rig_vision(64, "x", (8, 4096)) else {
+        return;
+    };
+    let (s, v) = chat(
+        &small,
+        json!({"messages": [{"role": "user", "content": [image_part(&png_uri(640, 640, 3))]}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["type"], "exceed_context_size_error");
 }

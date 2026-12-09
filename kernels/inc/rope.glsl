@@ -38,3 +38,19 @@ void rope_table(uint pos, float scale) {
     }
     barrier();
 }
+
+// Interleaved M-RoPE (TODO V6) for a cell at (t, y, x): pair m takes the angle of axis m % 3 (t, y, x: ggml's
+// sections [11, 11, 10, 0] over 32 pairs), every axis running the same ladder p · s^m.
+// With t = y = x this is rope_table bit for bit; matches `reference::ops::mrope_cache`.
+void rope_table3(uvec3 pos, float scale) {
+    uint m = gl_LocalInvocationIndex;
+    if (m < 32u) {
+        float th = float(pos[m % 3u]);
+        for (uint i = 0u; i < m; i++) th *= scale;
+        float s, c;
+        sincos_f64(th, s, c);
+        rope_c[m] = c;
+        rope_s[m] = s;
+    }
+    barrier();
+}

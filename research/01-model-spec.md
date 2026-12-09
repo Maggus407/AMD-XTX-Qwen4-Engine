@@ -764,20 +764,24 @@ Server checklist: render the template (or hard-code the format above) → tokeni
 `<think></think>` there is no reasoning) → parse `<tool_call>` blocks into `tool_calls` with a dict of arguments →
 when replaying history, emit `<think>{reasoning}</think>` for every assistant turn.
 
-## 13. Vision projector (mmproj) — outline only
+## 13. Vision tower (mmproj)
 
-Header **[H]**: arch `clip`, `projector_type = qwen3vl_merger`, 334 tensors (224 F32, 110 BF16), 902 MB.
-`image_size 768`, `patch_size 16`, `embedding_length 1152`, `feed_forward_length 4304`, 27 blocks, 16 heads,
-`projection_dim 2048`, `spatial_merge_size 2`, mean = std = 0.5, `use_gelu`, LN eps 1e-6, all `is_deepstack_layers` false.
-The converter states the tower is an unmodified Qwen3-VL ViT (`conversion/qwen4exp.py:288-291`).
+Read from `~/llama.cpp-qwen4` (a4e5552db) and checked by the parity tests of TODO V3 (`crates/reference/tests/vit.rs`
+against `tools/vision/refs.sh`): preprocessing bit-exact, every block within 2.6e-4 of llama.cpp when started from
+llama.cpp's input, embeddings cosine ≥ 0.99994.
+
+Header: arch `clip`, `projector_type = qwen3vl_merger`, 334 tensors (224 F32, 110 BF16), 902 MB.
+`image_size 768`, `patch_size 16`, `embedding_length 1152`, `feed_forward_length 4304`, 27 blocks, 16 heads (72 dims),
+`projection_dim 2048`, `spatial_merge_size 2`, mean = std = 0.5, `use_gelu`, LN eps 1e-6, all `is_deepstack_layers` false,
+no `pre_ln`, no class embedding. The converter states the tower is an unmodified Qwen3-VL ViT (`conversion/qwen4exp.py:288-291`).
 
 | tensor | dims | type |
 |---|---|---|
-| `v.patch_embd.weight`, `v.patch_embd.weight.1` | [16,16,3,1152] | F32 (two temporal slices of a 2-frame patch conv) |
+| `v.patch_embd.weight`, `v.patch_embd.weight.1` | [16,16,3,1152] | F32 (the two temporal slices of the Conv3D; row c = [ch][ky][kx]) |
 | `v.patch_embd.bias` | [1152] | F32 |
-| `v.position_embd.weight` | [1152, 2304] | F32 (48×48 learned grid, bilinearly resized) |
+| `v.position_embd.weight` | [1152, 2304] | F32 (48×48 learned grid, row = 48 y + x) |
 | `v.blk.N.ln1/ln2.{weight,bias}` | [1152] | F32 ×27 |
-| `v.blk.N.attn_qkv.{weight,bias}` | [1152, 3456], [3456] | BF16 / F32 |
+| `v.blk.N.attn_qkv.{weight,bias}` | [1152, 3456], [3456] | BF16 / F32 (rows: q 0..1152, k ..2304, v ..3456; head h = 72 h .. 72 h + 72) |
 | `v.blk.N.attn_out.{weight,bias}` | [1152, 1152], [1152] | BF16 / F32 |
 | `v.blk.N.ffn_up.{weight,bias}` | [1152, 4304], [4304] | BF16 / F32 |
 | `v.blk.N.ffn_down.{weight,bias}` | [4304, 1152], [1152] | BF16 / F32 |
@@ -785,22 +789,56 @@ The converter states the tower is an unmodified Qwen3-VL ViT (`conversion/qwen4e
 | `mm.0.{weight,bias}` | [4608, 4608], [4608] | BF16 / F32 |
 | `mm.2.{weight,bias}` | [4608, 2048], [2048] | BF16 / F32 |
 
-Graph (`tools/mtmd/models/qwen3vl.cpp:3-150`): patch conv (two kernels summed over the duplicated frame,
-`build_inp_temporal_merge`, not read **[NV]**) → reorder patches into 2×2 groups → + patch bias → + resized position
-embedding → 27 pre-LN blocks: `x += attn(LN1(x))` with fused biased QKV and 2-D vision RoPE on q/k
-(`GGML_ROPE_TYPE_VISION`, sections d_head/4 each, base 10000), `x += ffn(LN2(x))` (GELU MLP) → `post_ln` → concat each
-2×2 group to 4608 → `mm.0` → GELU → `mm.2` → 2048-dim embeddings, `n_patches / 4` per image.
-Preprocessing: Qwen "smart resize" to multiples of 32 px, bicubic, no padding, token count limited to 8..4096
-(`tools/mtmd/mtmd-model.cpp:655-672`; details **[NV]**).
+### 13.1 Preprocessing — `tools/mtmd/mtmd-model.cpp:656-683`, `mtmd-image.cpp:123-161, 210-500`
 
-Insertion into the text sequence: mtmd wraps the embeddings with the tokens `<|vision_start|>` (248053) and
-`<|vision_end|>` (248054) (`tools/mtmd/mtmd.cpp:1122-1124`) and decodes them as an embedding batch with 4 positions per
-embedding (`tools/mtmd/mtmd-helper.cpp:132-151`, `mtmd-helper-common.h:110-122`): for image token i of an `nx × ny`
-grid starting at `pos_0`: `t = pos_0`, `y = pos_0 + i / nx`, `x = pos_0 + i % nx`, extra = 0 (`tools/mtmd/mtmd.cpp:5104-5112`);
-the image advances the text position by max(nx, ny) (comment at `mtmd.cpp:274` **[NV]**).
-In the language model those positions (a) take the embedding as `e[t]`, (b) hash as token 248056 in PLE and store 248056
-in the cell (section 3.2), (c) are ranked by (position, cell) for the indexer blocks, so several cells may share one
-temporal position (`src/llama-memory-hybrid-idx.cpp:369-374, 699-715`).
+Input RGB8 (stb_image in llama.cpp, no EXIF). Limits: `min_tokens` 8, `max_tokens` 4096 (`--image-min-tokens`,
+`--image-max-tokens`; the llama-swap route sets both to 1024), in pixels × 1024 (= 32²).
+```
+a = 32;  rhe = round half to even;  f32 arithmetic
+W = max(a, rhe(w / a) · a);  H = max(a, rhe(h / a) · a)
+if W·H > max_px:   beta = sqrt(h·w / max_px);  H = max(a, floor(h / beta / a) · a);  W likewise
+elif W·H < min_px: beta = sqrt(min_px / (h·w)); H = ceil(h · beta / a) · a;          W likewise
+```
+Then a direct resize to W × H (the aspect ratio is not kept, no padding): Pillow's separable bicubic (a = −0.5,
+support 2 · max(1, in / out), weights normalised and rounded to 22-bit fixed point, horizontal pass then vertical,
+each clipped to u8). Then `v / 255`, `(v − 0.5) / 0.5`. `nx = W / 32`, `ny = H / 32` embeddings; `4 nx ny` patches.
+
+### 13.2 Graph — `tools/mtmd/models/qwen3vl.cpp:3-186`, `mtmd-graph.cpp:82-102, 362-389, 558-628`
+
+```
+patch order (merge order): t → group b = t / 4, r = t % 4;  py = 2 (b / (pw/2)) + r / 2;  px = 2 (b % (pw/2)) + r % 2
+x[t] = (W0 + W1) · patch(py, px) + bias                      # one frame fed to both temporal slices
+x[t] += P(py, px)                                            # table as is at 48 × 48, else bilinear, aligned corners:
+                                                             # src = i · 47 / (n − 1) per axis (f32), clamp, 4 taps
+27 ×:
+  h = LN(x; ln1)                                             # mean / variance over 1152, eps 1e-6, · w + b
+  qkv = attn_qkv · h + b;   q, k, v = thirds;  per head 72 dims
+  rope on q and k: pair j < 18:  (e[j], e[j + 36]) turned by  py · s^j;   pair 18 + j:  by  px · s^j;   s = 10000^(-1/18)
+                   (GGML_ROPE_TYPE_VISION, sections 18 each, angles by repeated f32 multiplication)
+  o = softmax(q · kᵀ / sqrt(72)) · v                         # all patches, no mask
+  x += attn_out · o + b
+  x += ffn_down · gelu_tanh(ffn_up · LN(x; ln2) + b) + b
+x = LN(x; post_ln)
+e[b] = mm.2 · gelu_tanh(mm.0 · concat(x[4b], x[4b+1], x[4b+2], x[4b+3]) + b) + b        # [2048], b row-major over nx × ny
+```
+ggml's CPU numerics on top of this (what the oracle dumps contain): the patch conv runs on an fp16 im2col with fp16
+kernels; the input of every BF16 matmul is rounded to BF16; GELU goes through a table indexed by the fp16 input;
+with flash attention (llama-server's default) K and V are fp16. The engine's own reference is plain f32
+(`reference::vit`, `Act::F32`); its distance to llama.cpp is 0.8–1.9e-2 relative (cosine ≥ 0.9998), llama.cpp's
+rounded graph reproduces to 5e-3–1.1e-2 free-running (rounding flips, see the test's comment).
+HF's merger uses the erf GELU; llama.cpp uses tanh everywhere. llama.cpp is the reference here.
+
+### 13.3 Insertion into the text sequence — `tools/mtmd/mtmd.cpp:1120-1124, 5104-5179`, `mtmd-helper.cpp:132-189`
+
+mtmd wraps the embeddings with `<|vision_start|>` (248053) and `<|vision_end|>` (248054); no `<|image_pad|>` token is
+decoded. The chat template renders an image part as `<|vision_start|><|image_pad|><|vision_end|>`, so the pad is the
+place of the `nx · ny` embeddings. For image embedding i with the first cell at text position p:
+`(t, y, x) = (p, p + i / nx, p + i % nx)`, extra = 0; afterwards `p += max(nx, ny)` (checked in the oracle's `pos.bin`:
+12 embeddings of a 4 × 3 grid advance p by 4). The decode is causal, in cell order.
+In the language model those cells (a) take the embedding as `e[t]`, copied to the 4 streams, (b) hash as token 248056
+in PLE and store 248056 in the cell (section 3.2), (c) are ranked by (position, cell) for the indexer blocks, so
+several cells share one temporal position (`src/llama-memory-hybrid-idx.cpp:369-374, 699-715`), (d) feed the embedding
+to the MTP block.
 
 ## 14. Quantization formats present
 

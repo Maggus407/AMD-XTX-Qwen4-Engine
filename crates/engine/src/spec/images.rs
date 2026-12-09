@@ -1,0 +1,202 @@
+//! Images in a prompt (TODO V6): which cells they take, their positions, and their identity when a
+//! request is compared with what the decoder holds.
+
+use super::Session;
+use crate::decode::Decoder;
+use vision::{Grid, IMAGE_PAD, Layout};
+
+/// One image of a prompt: `grid.tokens()` cells from cell `at` on, each holding `<|image_pad|>` in the
+/// prompt, with the vision tower's rows `[cells][2048]`. `id` names the image's content (a hash of the
+/// pixels and of how they were preprocessed): two requests share the state of an image's cells only if
+/// their ids are equal.
+#[derive(Clone, Copy)]
+pub struct ImageCells<'a> {
+    pub at: usize,
+    pub grid: Grid,
+    pub id: u64,
+    pub rows: &'a [f32],
+}
+
+/// Ids at or above this stand for image cells in [`Plan::ident`] (the vocabulary ends far below).
+const IDENT: u32 = 0x8000_0000;
+
+/// A prompt with its images laid out.
+pub(super) struct Plan<'a> {
+    images: &'a [ImageCells<'a>],
+    /// The prompt with every image cell replaced by an id of its image: what sessions compare and keep.
+    ident: Option<Vec<u32>>,
+}
+
+impl<'a> Plan<'a> {
+    pub(super) fn new(prompt: &[u32], images: &'a [ImageCells<'a>]) -> Plan<'a> {
+        if images.is_empty() {
+            return Plan {
+                images,
+                ident: None,
+            };
+        }
+        let mut ident = prompt.to_vec();
+        let mut end = 0;
+        for im in images {
+            let n = im.grid.tokens() as usize;
+            assert!(
+                im.at >= end && im.at + n < prompt.len(),
+                "image cells out of order or at the prompt's end"
+            );
+            assert_eq!(im.rows.len(), n * 2048, "image rows");
+            assert!(
+                prompt[im.at..im.at + n].iter().all(|&t| t == IMAGE_PAD),
+                "image cells must hold <|image_pad|>"
+            );
+            // the grid is part of the identity: the same pixels at another size are other cells
+            let h = (im.id ^ (u64::from(im.grid.nx) << 48) ^ (u64::from(im.grid.ny) << 32))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            ident[im.at..im.at + n].fill(IDENT | (h >> 33) as u32);
+            end = im.at + n;
+        }
+        Plan {
+            images,
+            ident: Some(ident),
+        }
+    }
+
+    pub(super) fn ident<'p>(&'p self, prompt: &'p [u32]) -> &'p [u32] {
+        self.ident.as_deref().unwrap_or(prompt)
+    }
+
+    /// Writes the identity of the prompt's cells over the first cells of `seq`.
+    pub(super) fn mark(&self, seq: &mut [u32]) {
+        if let Some(id) = &self.ident {
+            seq[..id.len()].copy_from_slice(id);
+        }
+    }
+
+    pub(super) fn is_image(&self, cell: usize) -> bool {
+        self.images
+            .iter()
+            .any(|im| (im.at..im.at + im.grid.tokens() as usize).contains(&cell))
+    }
+
+    /// Image rows of the chunk `[pos, pos + n)`: (first column, rows).
+    pub(super) fn rows_in(&self, pos: usize, n: usize) -> Vec<(usize, &'a [f32])> {
+        self.images
+            .iter()
+            .filter_map(|im| {
+                let (a, b) = (
+                    im.at.max(pos),
+                    (im.at + im.grid.tokens() as usize).min(pos + n),
+                );
+                (a < b).then(|| (a - pos, &im.rows[(a - im.at) * 2048..(b - im.at) * 2048]))
+            })
+            .collect()
+    }
+
+    /// After the resume at cell `start`: the positions of the cells from there on go to the decoder.
+    pub(super) fn place(&self, dec: &mut Decoder, start: usize, np: usize, prefill: bool) {
+        assert!(
+            self.images.is_empty() || (dec.vision() && prefill),
+            "images need vision and prefill"
+        );
+        if dec.vision() {
+            // from the start of the block the first new cell belongs to (its pooled key)
+            let (pos, next) = self.positions(np);
+            dec.set_positions((start & !3) as u32, &pos[start & !3..], next);
+        }
+    }
+
+    /// A cancelled prompt: the session keeps the cells before `pos` and the token at `pos` (parking a
+    /// speculative sequence can need it for catch-up). Inside an image there is no such token: that
+    /// state is given up.
+    pub(super) fn keep(&self, sess: &mut Session, prompt: &[u32], pos: usize, spec: bool) {
+        if !self.is_image(pos) {
+            sess.seq.extend_from_slice(&self.ident(prompt)[..=pos]);
+            (sess.fed, sess.spec, sess.np) = (pos, spec, pos + 1);
+        }
+    }
+
+    /// Whether a prompt checkpoint is due at `pos` (`every` cells after the last one at `last`) — never
+    /// where the next cell is an image's: no token stands for it.
+    pub(super) fn due(&self, every: usize, pos: usize, last: usize, np: usize) -> bool {
+        every > 0 && pos < np - 1 && pos - last >= every && !self.is_image(pos)
+    }
+
+    /// The chunk `[pos, pos + n)`: its image rows, and whether it goes through prefill (`fits`: prefill is
+    /// on and the chunk fits). Text chunks below `min` cells are left to windows and steps; image cells
+    /// go through chunks only, whatever the size.
+    pub(super) fn chunk(
+        &self,
+        pos: usize,
+        n: usize,
+        fits: bool,
+        min: usize,
+    ) -> (Vec<(usize, &'a [f32])>, bool) {
+        let rows = self.rows_in(pos, n);
+        let want = fits && (n >= min || !rows.is_empty());
+        assert!(
+            want || !self.is_image(pos),
+            "image cell outside a prefill chunk"
+        );
+        (rows, want)
+    }
+
+    /// M-RoPE position of every prompt cell and the text position after the prompt.
+    pub(super) fn positions(&self, np: usize) -> (Vec<[u32; 3]>, u32) {
+        let mut l = Layout::default();
+        let mut cell = 0;
+        for im in self.images {
+            l.pos
+                .extend((0..(im.at - cell) as u32).map(|i| [l.next + i; 3]));
+            l.next += (im.at - cell) as u32;
+            let n = im.grid.tokens();
+            l.pos.extend((0..n).map(|i| im.grid.pos(l.next, i)));
+            l.next += im.grid.advance();
+            cell = im.at + n as usize;
+        }
+        l.pos
+            .extend((0..(np - cell) as u32).map(|i| [l.next + i; 3]));
+        (l.pos, l.next + (np - cell) as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan() {
+        let g = Grid { nx: 4, ny: 3 };
+        let rows = vec![0f32; 12 * 2048];
+        let mut prompt = vec![1, 2, 3];
+        prompt.extend([IMAGE_PAD; 12]);
+        prompt.extend([4, 5]);
+        let a = [ImageCells {
+            at: 3,
+            grid: g,
+            id: 7,
+            rows: &rows,
+        }];
+        let b = [ImageCells {
+            at: 3,
+            grid: g,
+            id: 8,
+            rows: &rows,
+        }];
+        let (pa, pb) = (Plan::new(&prompt, &a), Plan::new(&prompt, &b));
+        // identity: text as it is, image cells by image
+        assert_eq!(pa.ident(&prompt)[..3], [1, 2, 3]);
+        assert!(pa.ident(&prompt)[3] >= IDENT && pa.ident(&prompt)[3] == pa.ident(&prompt)[14]);
+        assert_ne!(pa.ident(&prompt)[3], pb.ident(&prompt)[3]);
+        assert_eq!(pa.ident(&prompt)[15..], [4, 5]);
+        // positions as vision::Layout
+        let mut l = Layout::default();
+        l.text(&[1, 2, 3]);
+        l.image(g);
+        l.text(&[4, 5]);
+        assert_eq!(pa.positions(prompt.len()), (l.pos, l.next));
+        // rows of a chunk that starts inside the image
+        let r = pa.rows_in(10, 6);
+        assert_eq!((r.len(), r[0].0, r[0].1.len()), (1, 0, 5 * 2048));
+        assert!(pa.is_image(14) && !pa.is_image(15) && !pa.is_image(2));
+        assert!(Plan::new(&prompt, &[]).rows_in(0, 17).is_empty());
+    }
+}

@@ -36,6 +36,10 @@ pub struct AttnKernels {
     pub shallow: bool,
     /// `KV_SHALLOW=0`: the ring forms at every depth.
     pub shallow_off: bool,
+    /// Sequences with images (TODO V6, [`AttnKernels::set_mrope`]): address of the positions `u32
+    /// [cell][4]` = (t, y, x, -) that `attn_prep` rotates by; 0 = the cell index (text, the kernels as built
+    /// without it).
+    pub mpos: u64,
 }
 
 /// Step-buffer word that holds the position of the token being decoded.
@@ -101,6 +105,7 @@ impl AttnKernels {
             ring: None,
             shallow: false,
             shallow_off: false,
+            mpos: 0,
         })
     }
 
@@ -331,6 +336,7 @@ impl AttnKernels {
                 pooled: cache.pooled(),
                 eps,
                 rope_scale,
+                mpos: self.mpos,
             },
         );
         r.barrier();

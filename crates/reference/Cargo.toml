@@ -10,6 +10,7 @@ publish.workspace = true
 gguf = { path = "../gguf" }
 quant = { path = "../quant" }
 model = { path = "../model" }
+vision = { path = "../vision" }
 rayon = "1"
 
 [dev-dependencies]

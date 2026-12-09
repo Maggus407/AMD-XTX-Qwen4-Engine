@@ -229,6 +229,28 @@ pub fn rope_cache(pos: f32, n_rot: usize, base: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// Interleaved M-RoPE (`ggml_mrope_cache_init`, `is_imrope`, sections [11, 11, 10, 0]) for a cell at
+/// `(t, y, x)`: pair m takes the angle of axis m % 3 (t, y, x; x only below pair 30, the rest falls to t / y
+/// by the same rule), every axis running its own ladder `p · s^m`. With t = y = x this is [`rope_cache`]
+/// bit for bit.
+pub fn mrope_cache(p: [u32; 3], n_rot: usize, base: f32) -> Vec<(f32, f32)> {
+    let s = base.powf(-2.0 / n_rot as f32);
+    let mut theta = p.map(|v| v as f32);
+    (0..n_rot / 2)
+        .map(|m| {
+            let axis = match m % 3 {
+                1 if m < 33 => 1,
+                2 if m < 30 => 2,
+                0 if m < 33 => 0,
+                _ => unreachable!("sections [11, 11, 10, 0] cover 32 pairs"),
+            };
+            let cs = (theta[axis].cos(), theta[axis].sin());
+            theta.iter_mut().for_each(|t| *t *= s);
+            cs
+        })
+        .collect()
+}
+
 /// Rotate pairs (m, m + n_rot/2) of `x` (one head) in place.
 pub fn rope_apply(x: &mut [f32], cache: &[(f32, f32)]) {
     let half = cache.len();

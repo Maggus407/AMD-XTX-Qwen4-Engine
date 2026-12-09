@@ -20,6 +20,8 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 mod generate;
+mod images;
+pub use images::ImageCells;
 mod resume;
 pub use generate::*;
 use resume::resume;
@@ -131,6 +133,9 @@ pub struct Config<'a> {
     /// to `MAX_COLS - 1`) instead of MTP drafts. Only with speculation on; `None` = off. Like any draft
     /// source it cannot change the tokens.
     pub suffix: Option<suffix::SuffixPolicy>,
+    /// The prompt's images (TODO V6), in order; their cells hold `<|image_pad|>` in the prompt. Needs a
+    /// decoder built with vision ([`Decoder::with_vision`]) and `prefill`.
+    pub images: &'a [ImageCells<'a>],
 }
 
 impl Config<'_> {

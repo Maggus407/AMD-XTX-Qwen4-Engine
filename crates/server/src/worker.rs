@@ -44,9 +44,19 @@ impl Sampling {
     };
 }
 
+/// One image of a prompt (TODO V7): its cells start at `prompt[at]` (all `<|image_pad|>`), `px` is what
+/// the vision tower encodes, `id` names its content.
+pub struct ImageInput {
+    pub at: usize,
+    pub id: u64,
+    pub px: vision::prep::Pixels,
+}
+
 pub struct GenRequest {
     pub cache_prompt: bool,
     pub prompt: Vec<u32>,
+    /// The prompt's images, in order.
+    pub images: Vec<ImageInput>,
     /// ≥ 1, and prompt + max_tokens fit the context.
     pub max_tokens: usize,
     pub sampling: Sampling,
@@ -80,6 +90,11 @@ pub struct GenStats {
     pub host_us: Vec<(&'static str, f64)>,
     /// Rejected drafts whose target token was outside the draft shortlist (TODO B6).
     pub short_miss: usize,
+    /// Images in the prompt, how many of them the vision tower encoded for this request (the others
+    /// came from its cache), and the seconds that took (part of `total_s`, not of `prompt_s`).
+    pub image_n: usize,
+    pub image_encoded: usize,
+    pub image_s: f64,
 }
 
 #[derive(Debug, Clone)]

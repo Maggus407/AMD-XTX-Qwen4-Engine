@@ -231,6 +231,8 @@ impl Prefill {
             pstep: gpu.buffer(Heap::Bar, pstep_bytes)?,
             ple_emb: gpu.buffer(Heap::Bar, ple_bytes)?,
             a,
+            img: None,
+            img_on: false,
         })
     }
 
@@ -267,6 +269,9 @@ impl Prefill {
             {
                 gpu.destroy_kernel(k);
             }
+        }
+        if let Some(i) = self.img {
+            i.destroy(gpu);
         }
         gpu.free(self.buf);
         gpu.free(self.pstep);

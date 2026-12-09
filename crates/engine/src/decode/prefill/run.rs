@@ -66,6 +66,10 @@ impl<'g> Decoder<'g> {
             },
         );
         r.barrier();
+        if pf.img_on {
+            pf.img.as_ref().unwrap().record_embed(&mut r, n, a.res);
+            r.barrier();
+        }
         for (il, l) in self.layers.iter().enumerate().take(n_layers) {
             if il == 1 {
                 combine(&mut r, a.res, pending.take().unwrap());
@@ -119,6 +123,24 @@ impl<'g> Decoder<'g> {
         ples: &[f32],
         mtp: bool,
     ) -> Result<Option<gpu::Timings>> {
+        self.prefill_cells(toks, pos, ples, mtp, &[])
+    }
+
+    /// [`Decoder::prefill`] of a chunk with image cells (TODO V6): `images` = (first column, embedding
+    /// rows `[k][2048]`) for runs of columns whose token is `<|image_pad|>`; the rows stand in for the token
+    /// embedding in the trunk and in the MTP input. Needs a decoder built with vision.
+    pub fn prefill_cells(
+        &mut self,
+        toks: &[u32],
+        pos: u32,
+        ples: &[f32],
+        mtp: bool,
+        images: &[(usize, &[f32])],
+    ) -> Result<Option<gpu::Timings>> {
+        assert!(
+            images.is_empty() || self.vision(),
+            "decoder built without vision"
+        );
         assert!(
             !mtp || self.prefill_ready(pos),
             "MTP cache not level with position {pos}"
@@ -149,6 +171,13 @@ impl<'g> Decoder<'g> {
                 self.kv_hot().unwrap_or(0),
             )?),
         };
+        pf.img_on = !images.is_empty();
+        if pf.img_on {
+            if pf.img.is_none() {
+                pf.img = Some(image::PfImg::new(self.gpu)?);
+            }
+            pf.img.as_mut().unwrap().stage(n, images);
+        }
         {
             // SAFETY: the GPU is idle between steps (run waits for completion).
             let b = unsafe { pf.pstep.bytes_mut() };

@@ -6,7 +6,7 @@
 //   16..17 kv head j:  K[pos][j] = f16(rope(rms_norm(kf[256j ..]) · k_norm)),  V[pos][j] = f16(vf[256j ..])
 //   18..21 indexer q:  iq[hh] = rope(rms_norm(iqf[128hh ..]) · iq_norm)
 //   22     indexer k:  ring[pos % 8] = f16(ikf); when pos closes a 4-token block b, pooled[b] =
-//                      f16(rope_{4b}(rms_norm(mean of the block's 4 raw keys) · ik_norm))
+//                      f16(rope_{4b}(rms_norm(mean of the block's 4 raw keys) · ik_norm))  (4b = its first cell)
 // The position comes from the step buffer (word 0), so the recorded commands replay for every token.
 // Verify window (TODO 6.3): grid y = column c at position pos + c; qf [8192], kf / vf / iqf [512], ikf [128],
 // q [4096] and iq [512] hold the columns back to back. All columns append to the cache before anything is
@@ -34,6 +34,7 @@ layout(push_constant, scalar) uniform P {
     F16Buf pooled;  // f16 [block][128]
     float eps;
     float rope_scale;
+    U32Buf mpos;    // MROPE: u32 [cell][4] = (t, y, x, -) of every cell of the sequence
 } p;
 #include "rope.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
@@ -41,6 +42,14 @@ layout(push_constant, scalar) uniform P {
 layout(constant_id = 0) const uint KVQ8 = 0;
 // Tiered cache (TODO T2): 0 = cell pos at kc / vc; otherwise kc / vc are rings of HOT cells (pos % HOT).
 layout(constant_id = 1) const uint HOT = 0;
+// Sequences with images (TODO V6): 1 = the RoPE position of a cell is its (t, y, x) in p.mpos instead of
+// the cell index (which stays what the caches, the ring and the blocks count in). 0 = text: this kernel as
+// it was.
+layout(constant_id = 2) const uint MROPE = 0;
+void rope_at(uint cell) {
+    if (MROPE != 0u) rope_table3(uvec3(p.mpos.v[4u * cell], p.mpos.v[4u * cell + 1u], p.mpos.v[4u * cell + 2u]), p.rope_scale);
+    else rope_table(cell, p.rope_scale);
+}
 layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer Q8S { uint16_t v[]; };
 void put_q8(uint64_t cell, uint i, float x) {
     float amax = subgroupMax(abs(x));
@@ -86,12 +95,12 @@ void main() {
     uint pos0 = p.step.v[0];
     uint pos = pos0 + col;
     if (g < 16u) {
-        rope_table(pos, p.rope_scale);
+        rope_at(pos);
         float y = norm_rope(p.qf.v[8192u * col + 512u * g + i], p.qn.v[i], 256u, i);
         p.q.v[4096u * col + 256u * g + i] = y;
     } else if (g < 18u) {
         uint j = g - 16u;
-        rope_table(pos, p.rope_scale);
+        rope_at(pos);
         float y = norm_rope(p.kf.v[512u * col + 256u * j + i], p.kn.v[i], 256u, i);
         float v = p.vf.v[512u * col + 256u * j + i];
         uint wp = HOT != 0u ? pos % HOT : pos;
@@ -108,7 +117,7 @@ void main() {
         }
     } else if (g < 22u) {
         uint hh = g - 18u;
-        rope_table(pos, p.rope_scale);
+        rope_at(pos);
         float x = i < 128u ? p.iqf.v[512u * col + 128u * hh + i] : 0.0;
         float gm = i < 128u ? p.iqn.v[i] : 0.0;
         float y = norm_rope(x, gm, 128u, i);
@@ -134,7 +143,7 @@ void main() {
                 for (uint r = 0u; r < 4u; r++) m += float(rv.v[((pc - 3u + r) & 7u) * 128u + i]);
                 m /= 4.0;
             }
-            rope_table(4u * b, p.rope_scale);
+            rope_at(4u * b);
             float gm = i < 128u ? p.ikn.v[i] : 0.0;
             float y = norm_rope(m, gm, 128u, i);
             if (i < 128u) p.pooled.v[b * 128u + i] = float16_t(y);

@@ -56,6 +56,8 @@ pub(crate) struct PrepArgs {
     pub(crate) pooled: u64,
     pub(crate) eps: f32,
     pub(crate) rope_scale: f32,
+    /// M-RoPE positions per cell ([`AttnKernels::mpos`]), 0 for the text forms.
+    pub(crate) mpos: u64,
 }
 unsafe impl Args for PrepArgs {}
 

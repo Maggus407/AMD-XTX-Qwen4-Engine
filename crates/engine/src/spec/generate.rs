@@ -36,7 +36,9 @@ pub fn generate_in(
         let p = prompt.to_vec();
         std::thread::spawn(move || suffix::SuffixIndex::over(p))
     });
-    let start = resume(dec, sess, &mut st, prompt, spec, cfg.park)?;
+    let plan = images::Plan::new(prompt, cfg.images);
+    let start = resume(dec, sess, &mut st, plan.ident(prompt), spec, cfg.park)?;
+    plan.place(dec, start, np, cfg.prefill);
     // whatever is in the context is likely to be produced again: make it draftable
     for &t in prompt {
         dec.shortlist_add(t);
@@ -68,10 +70,7 @@ pub fn generate_in(
         if gone() {
             // Each completed iteration leaves the decoder at pos. Keep the next
             // token too, as parking a speculative window can need it for catch-up.
-            sess.seq.extend_from_slice(&prompt[..=pos]);
-            sess.fed = pos;
-            sess.spec = spec;
-            sess.np = pos + 1;
+            plan.keep(sess, prompt, pos, spec);
             st.prompt_s = t0.elapsed().as_secs_f64();
             return Ok(Generated {
                 tokens: Vec::new(),
@@ -86,8 +85,8 @@ pub fn generate_in(
         // row of the position before it: after a window (a resumed sequence) one quiet step comes first.
         let left = np - 1 - pos;
         let chunk = chunk_at(pos);
-        let want_chunk =
-            cfg.prefill && chunk >= CHUNK_MIN && dec.prefill_fits(pos as u32, chunk as u32);
+        let fits = cfg.prefill && dec.prefill_fits(pos as u32, chunk as u32);
+        let (rows, want_chunk) = plan.chunk(pos, chunk, fits, CHUNK_MIN);
         if want_chunk && (!spec || dec.prefill_ready(pos as u32)) {
             let ples = match ahead.take() {
                 Some((p, n, v)) if p == pos && n == chunk => v,
@@ -96,13 +95,14 @@ pub fn generate_in(
             let next = (pos + chunk, chunk_at(pos + chunk));
             let (r, v) = std::thread::scope(|s| {
                 let h = (next.1 >= CHUNK_MIN).then(|| s.spawn(|| gather(next.0, next.1)));
-                let r = dec.prefill(&prompt[pos..pos + chunk], pos as u32, &ples, spec);
+                let r =
+                    dec.prefill_cells(&prompt[pos..pos + chunk], pos as u32, &ples, spec, &rows);
                 (r, h.map(|h| h.join().unwrap()))
             });
             r?;
             ahead = v.map(|v| (next.0, next.1, v));
             pos += chunk;
-            if cfg.ckpt_every > 0 && pos < np - 1 && pos - last_ck >= cfg.ckpt_every {
+            if plan.due(cfg.ckpt_every, pos, last_ck, np) {
                 checkpoint(dec, &mut st, pos, None, np - 1)?;
                 last_ck = pos;
             }
@@ -123,7 +123,7 @@ pub fn generate_in(
             dec.step_quiet(prompt[pos], pos as u32, &ple(&prompt[..pos], prompt[pos]))?;
             pos += 1;
         }
-        if cfg.ckpt_every > 0 && pos < np - 1 && pos - last_ck >= cfg.ckpt_every {
+        if plan.due(cfg.ckpt_every, pos, last_ck, np) {
             checkpoint(dec, &mut st, pos, spec.then(|| prompt[pos]), np - 1)?;
             last_ck = pos;
         }
@@ -384,6 +384,7 @@ pub fn generate_in(
     st.host = tl;
     sess.fed = pos0;
     sess.seq = seq.clone();
+    plan.mark(&mut sess.seq);
     sess.spec = spec;
     sess.np = np;
     Ok(Generated {

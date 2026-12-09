@@ -16,4 +16,9 @@ clang++ -O2 -std=c++17 -Wno-deprecated-declarations \
   -I"$L/include" -I"$L/ggml/include" tensor-dump.cpp \
   -L"$L/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$L/build/bin" \
   -o tensor-dump-vk
-echo built "$(pwd)/tensor-dump" "$(pwd)/mtp-dump"
+# the vision oracle (TODO V2): mtmd on the CPU reference build
+clang++ -O2 -std=c++17 -Wno-deprecated-declarations \
+  -I"$L/include" -I"$L/ggml/include" -I"$L/tools/mtmd" vision-dump.cpp \
+  -L"$L/build-ref/bin" -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,"$L/build-ref/bin" \
+  -o vision-dump
+echo built "$(pwd)/tensor-dump" "$(pwd)/mtp-dump" "$(pwd)/vision-dump"

@@ -5,6 +5,7 @@
 //! After a GPU error the thread unloads and refuses every later request: a lost device usually means
 //! an amdgpu reset, and the workload must not be repeated blindly from a desktop session.
 
+use crate::tower::{self, Tower, VisionOptions};
 use crate::worker::{Failure, GenStats, Job};
 use engine::decode::Decoder;
 use engine::sample::{Mt19937, SampleParams};
@@ -32,6 +33,8 @@ pub struct Options {
     pub reserve: u64,
     /// Append one JSON line per generation round to this file (TODO B6); `None` = off.
     pub round_log: Option<std::path::PathBuf>,
+    /// Image input (TODO V7): the mmproj file; `None` = text only, nothing of vision is built.
+    pub vision: Option<VisionOptions>,
 }
 
 impl Options {
@@ -47,6 +50,7 @@ impl Options {
             idle: None,
             reserve: 1 << 30,
             round_log: None,
+            vision: None,
         }
     }
 }
@@ -134,7 +138,7 @@ fn serve(
     let t_load = Instant::now();
     let g = Gpu::new().map_err(failure)?;
     let (dw, _) = engine::weights::load(&g, &w.model, opt.reserve).map_err(failure)?;
-    let mut dec = match Decoder::with_kv(
+    let mut dec = match Decoder::with_vision(
         &g,
         &dw,
         opt.ctx,
@@ -142,6 +146,8 @@ fn serve(
         w.cfg.rope_freq_base as f32,
         false,
         opt.kv_q8,
+        engine::attn::kv_hot(opt.ctx, opt.kv_q8),
+        opt.vision.is_some(),
     ) {
         Ok(d) => d,
         Err(e) => {
@@ -155,6 +161,14 @@ fn serve(
     if result.is_ok() && opt.depth.drafts() > 0 && opt.shortlist > special.len() {
         let ids = spec::draft_vocab(special, opt.shortlist - special.len());
         result = dec.set_shortlist(&ids, 8192).map_err(failure);
+    }
+    // the tower's scratch is the prefill scratch: after it exists
+    let mut tower: Option<Tower> = None;
+    if let (Ok(()), Some(v)) = (&result, &opt.vision) {
+        match Tower::load(&g, &dec, v) {
+            Ok(t) => tower = Some(t),
+            Err(e) => result = Err(e),
+        }
     }
     let mut sess = Session::default();
     let mut load_s = t_load.elapsed().as_secs_f64();
@@ -239,6 +253,26 @@ fn serve(
             (&mut cold, 0, 0, 0)
         };
         let t_req = std::time::Instant::now();
+        // images: embeddings from the tower (or its cache) before the prompt is fed
+        let (rows, image_encoded, image_s) = match (&mut tower, req.images.is_empty()) {
+            (_, true) => (Vec::new(), 0, 0.0),
+            (Some(t), false) => match t.rows(&g, &dec, session, &req.images) {
+                Ok(r) => r,
+                Err(e) => {
+                    let f = Failure::Internal(e.to_string());
+                    sink.finish(Err(f.clone()));
+                    result = Err(f);
+                    break;
+                }
+            },
+            (None, false) => {
+                sink.finish(Err(Failure::Unavailable(
+                    "the engine runs without a vision tower".into(),
+                )));
+                continue;
+            }
+        };
+        let cells = tower::cells(&req.images, &rows);
         let r = spec::generate_in(
             w,
             &mut dec,
@@ -249,6 +283,7 @@ fn serve(
                 n: req.max_tokens,
                 depth: opt.depth,
                 suffix: opt.suffix,
+                images: &cells,
                 params: SampleParams {
                     temp: req.sampling.temp,
                     top_k: req.sampling.top_k,
@@ -294,6 +329,9 @@ fn serve(
                     round_ms: s.round_s.iter().map(|x| x * 1e3).collect(),
                     host_us: s.host.per_round_us(s.gen_s, s.rounds + s.plain_steps),
                     short_miss: s.short_miss,
+                    image_n: req.images.len(),
+                    image_encoded,
+                    image_s,
                 }));
                 load_s = 0.0;
             }
@@ -306,6 +344,9 @@ fn serve(
         }
     }
     sess.destroy(&mut dec);
+    if let Some(t) = tower {
+        t.destroy(&g);
+    }
     dec.destroy();
     dw.free(&g);
     if pin.is_some_and(|h| h.join().unwrap_or(false)) {

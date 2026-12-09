@@ -2306,6 +2306,164 @@ None of the eleven cited papers was read yet (W2).
   per turn; the reasoning share of generated tokens (W1's collector). Card A/B only then: `high`
   against `low` on G2's task, same acceptance check, retries and escalations counted.
 
+## V — Vision encoder (user request 2026-12-09, after the Reddit feedback)
+
+Image input through `/v1/chat/completions`. The tower is the unmodified Qwen3-VL ViT of
+`~/Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf` (903 MB, 27 blocks, width 1152, 16 heads, 2×2 merger → 2048;
+`research/01` §13). Reference: llama.cpp's mtmd (`tools/mtmd/models/qwen3vl.cpp`). Constraints that shape
+everything below: 0.36–0.66 GiB of device heap is free beside the text model, so the vision weights stay in
+host memory and the activations alias the prefill scratch; a text-only sequence must run exactly the
+pipelines it runs today (variants by specialization constant, created only with `--mmproj`); images enter
+through prefill chunks only, as token 248056 plus an embedding overwrite; RoPE position ≠ cell index for
+sequences with an image (image token i of an nx × ny grid at p: (t, y, x) = (p, p + i / nx, p + i % nx),
+then p += max(nx, ny)). Defaults as the llama.cpp route: 1024 tokens per image. No http(s) fetch, no video.
+
+- [x] V1 `host` Spec: `research/01` §13 rewritten from the verified reading (preprocessing, token order,
+  vision RoPE, merger order, splice, positions), no [NV] left.
+  **Done 2026-12-09.** §13.1 preprocessing, §13.2 graph and ggml numerics, §13.3 insertion.
+- [x] V2 `host` Oracle dumps from llama.cpp CPU (`tools/tensor-dump/vision-dump.cpp` on `libmtmd.so` of
+  `build-ref`): image embeddings and the logits after image + question for a set of PNG test images,
+  `refs/vision/`.
+  **Done 2026-12-09 (`tools/vision/refs.sh`, `tools/vision/images.py`; 41 s of CPU for the set).** Five
+  synthetic images (768², 1000 × 620, 100 × 60, 1920 × 1080 at 1024 tokens, 300 × 900); tower dumps with
+  f32 attention (patch embedding, layer 0 intermediates, every `layer_out`), logits for two prompts, and
+  the same with flash attention. `pos.bin` confirms the advance by max(nx, ny).
+- [x] V3 `host` CPU reference: `crates/vision` (config, weights, preprocessing: smart resize + Pillow-exact
+  bicubic) and the fp32 tower in `crates/reference`; parity against V2.
+  **Done 2026-12-09 (`crates/vision`, `crates/reference/src/vit.rs`, `--test vit`).** Preprocessing
+  bit-exact: patch embedding 7.6e-8 against llama.cpp on all four images (up- and downscaled). With ggml's
+  rounding emulated: every block from llama.cpp's input ≤ 2.6e-4, merger ≤ 6.8e-5; free-running embeddings
+  5.1e-3–1.1e-2 (cosine ≥ 0.99994) — the floor is BF16 rounding flips, 1e-5 after one matmul. Plain f32
+  against llama.cpp: 7.7e-3 / 1.9e-2 (cosine 0.99997 / 0.99982).
+- [x] V4 `host` Text reference with images: embedding rows + (t, y, x) positions in `Reference::forward`
+  (M-RoPE, PLE with 248056, MTP input, pooled indexer key); logits after an image prompt against V2.
+  **Done 2026-12-09 (`Reference::forward_cells`, `ops::mrope_cache`, `vision::Layout`; `--test vit_llm`).**
+  Against llama.cpp's graph tensors on text + 4 × 3 image + text, rounding emulated, every sub-block from
+  llama.cpp's residual: embedding rows and PLE rows exact, Q / K after M-RoPE 1.3e-7 on image cells and on
+  the text behind them, pooled indexer keys of image blocks 1.2e-8, worst residual 5.4e-4 (text-only
+  parity allows 2e-3). Free-running logits, mean KL over the text cells: 2.7e-2 (12 image cells) and
+  5.1e-2 (589); llama.cpp against itself with only the tower's K / V in f16: 4.7e-2 and 1.3e-1 — that is
+  the scale of any end-to-end gate on these prompts (V8). Text-only results are unchanged by construction
+  (`mrope_cache` with t = y = x is `rope_cache` bit for bit); MTP positions for image sequences are V6.
+- [x] V5 `host` → `card` ViT kernels (`kernels/vit_*.comp`, `crates/engine/src/vit/`): patch embed, LayerNorm
+  fused with the f16 pack, `gemm_f16` on f16 tiles prepared at load, bias + tanh GELU, bidirectional WMMA
+  attention with vision RoPE and online softmax, merger. Per-kernel tests and the whole tower against V3.
+  **Done 2026-12-09 (`bench/results/V5-20261209-124634/`, desktop, first run of the kernels, no amdgpu
+  event).** `kernels/vit_{unfold,add,ln,gelu,qkv,attn}.comp`, `crates/engine/src/vit{.rs,/record.rs,
+  /weights.rs}`, `--test vit` (`tools/vision/card-v5.sh`). `vit_attn` is single pass: one wave = 32
+  queries of a head, keys in chunks of 64, online softmax, the output accumulators rescaled through LDS
+  only when a row maximum moves. Against the fp32 reference: 6.7e-4 (12 tokens) to 3.5e-3 (1008 tokens)
+  relative, cosine ≥ 0.999994; against llama.cpp CPU 0.8–2.0e-2, where llama.cpp's f16 attention is
+  6.5e-3 / 9.9e-3 from its own f32 — the f16 operand format costs less than llama.cpp's. Test limit:
+  1e-2 and cosine 0.9999. 1.8 M of 445 M weights fall in the f16 subnormal range (≤ 3e-8 absolute each),
+  none overflow. Whole encode, wall time, median of 5:
+
+  | image | tokens | weights on the card | streamed from host memory |
+  |---|---|---|---|
+  | 100 × 60 | 12 | — | 36.8 ms |
+  | 300 × 900 | 252 | — | 57.3 ms |
+  | 1000 × 620 | 589 | — | 113.9 ms |
+  | 768 × 768 | 576 | 74.7 ms | 108.4 ms |
+  | 1920 × 1080 at 1024 | 1008 | 173.2 ms | 206.3 ms |
+
+  Streaming copies 0.89 GB per image: +33 ms whatever the size (27 GB/s; the profile charges it to the
+  kernel recorded before each copy). Card memory: 1.5 MiB of parameters + 208 MiB of scratch for 1024
+  tokens (to alias the prefill scratch, V6). Profile at 1008 tokens, weights on the card, 165 ms:
+  `vit_attn` 107.4 (1.12 T MAC = 10.4 TMAC/s), `gemm_f16` 37.0 (1.7 T MAC = 46 TMAC/s), `vit_ln` 11.3,
+  `vit_qkv` 4.7, `vit_gelu` 3.3. Open, for V8's speed round: `vit_attn` (the scalar softmax share, wave
+  tile, the 72 → 80 padding), weights kept on the card as far as the free heap allows, `vit_ln`'s two
+  barriers.
+- [x] V6 `host` → `card` Engine: embedding input and M-RoPE variants, positions in `Session`, checkpoints,
+  tier and slots. GPU logits after an image prompt against V4; resume, checkpoint, park / unpark, 262144.
+  **Done 2026-12-09 (`bench/results/V6-20261209-130622/`, desktop, `tools/vision/card-v6.sh`, 65536 F16;
+  three earlier runs stopped at host-side asserts, no amdgpu event).** A decoder built with
+  `Decoder::with_vision` keeps `u32 [cell][4]` positions in the BAR (`decode/vision.rs`,
+  `set_positions`) and builds `attn_prep` with `MROPE = 1` (`rope_table3`); nothing else counts in
+  anything but cells. Image cells go through prefill chunks (`prefill_cells`): `pf_embed_rows` over the
+  residual, `pf_mtp_in_rows` over the MTP input (both input paths), recorded for image chunks only.
+  `spec/images.rs`: `Config::images`, positions, and identity — a session compares image cells by an id
+  of the image, so the same image continues and another one does not. Deviation from the plan: with
+  vision on, text sequences run the `MROPE` form too (one set of recordings); measured the same bits.
+  - Image prompt against the fp32 reference (llama.cpp's rows): logits rel-L2 8.65e-5 at 26 cells
+    (12 image), 4.5e-2 at 603 (589 image; the chunk's f16 GEMMs), same top-1 as reference and llama.cpp;
+    the same with the GPU tower's rows. The last position is a near-certain token, so KL (≤ 2e-13) says
+    little; the raw logits are 0.19–0.25 from llama.cpp's where the reference is too — not looked into.
+  - 32 tokens, plain = speculative; drafts accepted 22 of 28 and 21 of 29.
+  - Second turn: 33 of 45 and 610 of 622 cells reused with the same image, 0 with another (no
+    checkpoint lies before cell 4 in these prompts); tokens as a fresh session.
+  - Prefill chunks of 256 cells (`PF_MAX_TOK=256`, the image across three): the same numbers to all
+    printed digits (that the chunks were split was not checked separately).
+  - Text: 264-token prompt, prefill + steps + 16 speculative tokens, decoder with vision against
+    without: logits bit-identical, tokens equal (`text_same_bits`). `window_vs_steps` 0 differing
+    positions of 2,400; `prefill_vs_steps` KL mean 1.80e-3, top-1 126 / 128, Δ NLL +0.0016.
+  Open: text speed with vision on (V8); the MTP context of image sequences has no reference of its own
+  (its drafts are only ever proposals).
+- [x] V7 `host` Server: `--mmproj`, `--image-min-tokens`, `--image-max-tokens`; `image_url` parts (data URI,
+  base64), decode, `<|image_pad|>` expansion, image identity in the prefix comparison and the span cache,
+  embedding LRU, `timings`.
+  **Done 2026-12-09 (host; first card run is V8's).** `--mmproj FILE`, `--image-min-tokens`,
+  `--image-max-tokens` (1024 / 1024). `api/images.rs`: `image_url` parts with `data:` URIs or bare
+  base64 (PNG, JPEG, WebP, GIF, BMP through the `image` crate, new dependency; URLs are not fetched),
+  preprocessing on the request thread, content id = FNV-1a of the pixels the tower sees, each
+  `<|image_pad|>` of the rendered prompt expanded to the image's cells (a pad typed as text is a 400;
+  the text span cache is untouched: it sees one pad per image). `tower.rs`: the tower beside the model
+  — weights in host memory, scratch lent by the decoder's prefill scratch (`Vit::encode_in`,
+  `Decoder::prefill_scratch`; a sequence with a live chunk row there is given up first), embeddings
+  cached by content id (512 MiB). `timings`: `image_n`, `image_encoded_n`, `image_ms`. Without
+  `--mmproj` nothing of this is built and an image part is a 400 as before. `--test http images`:
+  cells, grids, ids, order, refusals, context overflow (19 of 19 server tests pass).
+- [ ] V8 `card` Gates and speed: tower and end-to-end KL against llama.cpp; encode ms at 256 / 1024 / 4096
+  tokens, image prefill, decode with an image in context, A/B against the `qwen4-35b` route; text
+  unchanged: exact tests bit-identical, `q91b` 7 of 7, `tools/bench-b7.sh` and `tools/bench-prefill.sh`
+  with `--mmproj` set against the latest B7, device heap free after load as today.
+  **Measured 2026-12-09 (`tools/vision/card-v8.sh`, `bench/results/V8-20261209-132818/`, desktop, level
+  high, no amdgpu line; an earlier run, `V8-20261209-131409`, ended when a 1066-token image met a tower
+  built for 1024 — the tower now takes what the prefill scratch holds and the API refuses more).**
+  - Text at 131072, serving config, 5 seeds, medians, server without / with / without `--mmproj`:
+    decode copy 309.2 / 309.4 / 304.6, long 300.5 / 300.0 / 298.3, reason 301.5 / 301.6 / 301.2 tok/s;
+    cold prefill copy 2,630 / 2,611 / 2,613, long 2,754 / 2,755 / 2,738, reason 2,228 / 2,213 / 2,225.
+    With the tower loaded every number lies between or within 0.2 % of the two plain runs except the
+    407-token prefill (−0.6 %, +1 ms of TTFT; not looked into). Device heap free after load 873.8 →
+    865.1 MiB, host memory −913 MiB.
+  - Images through the endpoint (three test images at 1024 / 1024 tokens, greedy, thinking off):
+
+    | | cells | encode | prompt | first request, wall | decode |
+    |---|---|---|---|---|---|
+    | engine 131072 | 1050 / 1108 / 1066 | 234 / 251 / 229 ms | 415 / 448 / 422 ms | 854 / 1,071 / 985 ms | 260–305 tok/s |
+    | llama.cpp, the route's flags | 1050 / 1095 / 1053 | inside the prompt | 3,456 / 3,705 / 3,283 ms | 3,949 / 4,168 / 3,757 ms | 146–169 tok/s |
+
+    The same request again: 1 prompt token, no encode (2.5–2.9 ms; llama.cpp 34 ms). A follow-up turn:
+    25–26 prompt tokens, the image's cells from the session (57–65 ms; llama.cpp 104–106 ms).
+    At 262144 (tiered cache; the tower's scratch 333 of the prefill scratch's 340 MiB) the same numbers
+    within 2 %. The answers name the red rectangle, the blue ellipse, the yellow line and the stripes;
+    the text is read as "AMD 7900" on two images and "AMD7600" on the 1920 × 1080 one — by llama.cpp
+    too, on the same image.
+  Open: the tower's speed round (`vit_attn` is 107 of 165 ms and runs at 10 TMAC/s; streaming the
+  weights costs 33 ms per image), `q91b` with `--mmproj` (not a gate for prefill since 2026-12-09, and
+  the text bits are the same), the full `tools/bench-b7.sh`.
+- [ ] V10 `card` The tower's speed round. First the split of `vit_attn`'s time (`--test vit attn_forms`,
+  `tools/vision/card-v10.sh`: 4 / 8 key tiles per chunk, and ablations: no softmax arithmetic, no output
+  products, keys always cached, score products only), then the form that follows from it; weights kept
+  on the card as far as the free heap allows; `vit_ln`'s barriers.
+  **First round 2026-12-09 (`bench/results/V10-20261209-133536/`, `…-133948/`; 1008 tokens, weights on the
+  card).** Encode 173.2 → 133.5 ms, `vit_attn` 107 → 71 ms, by one change: the output accumulators share
+  the scores' LDS (22 → 14 KB per wave). What the forms showed:
+  - 8 key tiles per chunk: slower (121 ms; 16 score accumulators and 24 KB of LDS). 4 stays.
+  - Ablations of the 71 ms: keys always in the cache 29.5 ms; no softmax arithmetic 39.5; no output
+    products 37.3. The kernel is bound by reading K and V (each wave streams its head's 1.3 MB), then by
+    the two product phases about equally; the softmax arithmetic is not the bottleneck it looked like.
+  - Fewer heads per dispatch (the idea that 20 MB of live K / V thrash the cache): slower at every size —
+    8 heads 75 ms, 4 heads 92, 2 heads 95, 1 head 157. Refuted; all 16 at once stays
+    (`VIT_ATTN_HEADS`, `Vit::set_attn_form` remain for experiments).
+  Not measured through the endpoint since (V8's 229–251 ms of encode are from before). Open: more queries
+  per K / V load (4 query tiles per wave need 36 accumulators: over the registers as the kernel is
+  built; or K / V tiles shared through LDS by the waves of a workgroup), the weights on the card as
+  far as a reserve allows (streaming is 33 ms), `vit_ln` (11 ms).
+- [x] V9 `host` `amd-engine` route with `--mmproj`; README; decisions log.
+  **Done 2026-12-09 (user).** `~/.config/llm/llama-swap.yaml`: the route starts with
+  `--mmproj ~/Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf` (262144, 1024 tokens per image); the binary was
+  rebuilt after V10's change. README: the flag. Not run through llama-swap yet.
+
 ## R — Recurrent state (guide p. 10, P1–P2)
 
 Stage A is built: the window leaves the GDN state untouched, columns run in registers, one state read +
@@ -2360,7 +2518,7 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 - Parked, keep in mind (user, 2026-12-07): the GPU resets of `spec_equals_plain` next to the desktop (L10;
   5 desktop runs: 3 resets, 2 passes; 0 of 2 console runs; 2026-12-08 C6: 2 more desktop passes). The test stays console-only by default, the dump
   saver stays enabled; the narrowing steps are in `TODO-history.md` (end of Phase 7). Reopen on the next reset.
-- Later: vision (mmproj encoder, image tokens); PM4 replay; wave64, persistent kernel, int8 KV with
+- Later: PM4 replay; wave64, persistent kernel, int8 KV with
   rotation, the desktop on the iGPU; the 12 open spec questions of `research/01` §16.1.
 - [ ] X1 **Optional — prefill speedup toward 3,500 tok/s.** Run this when prefill work is picked up again.
   The 2026-12-07 cold-prefix rebaseline measured 2,204 tok/s at 19,505 tokens and 1,996 tok/s at
@@ -2537,3 +2695,4 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 | 2026-12-08 | Indexer above 131072 (Q2, Q6, Q7) belongs to section Q; K/V compression closed | split with section T; Q8: selection is spread over depth but sticky in time (LRU of 2× the selection hits 93–95 % at 9K depth), cells compress by ≤ 6 % |
 | 2026-12-08 | `attn_score` stays the default; `attn_topk_wide` needs a multi-workgroup form before any context above 131072 is fast | Q6: one column already scans at the roof, the window gains nothing measurable at ≤ 64K depth; Q7: 115–850 µs per dispatch at 65K–262K blocks |
 | 2026-12-08 | Top-k above 131072 = a top-k per slice of 32,768 blocks + a merge | Q7: exact in 392 cases, 23–27 µs per layer at 65K–262K blocks against 115–850 for one workgroup |
+| 2026-12-09 | Vision: the tower on the GPU with f16 operands, its weights in host memory and its scratch inside the prefill scratch; images through prefill chunks only; with `--mmproj` text runs the M-RoPE form of `attn_prep` too; the `amd-engine` route serves images | user (Reddit feedback); V5–V8: 133 ms per 1008-token image on the card, first image request 0.85–1.07 s against 3.8–4.2 s on the llama.cpp route, text logits bit-identical and text speed inside the run-to-run spread |

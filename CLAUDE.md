@@ -16,3 +16,12 @@ on exactly one GPU (Radeon RX 7900 XTX, gfx1100) on this machine. Rust host, han
 - A kernel is not "faster" until it matches the CPU reference and, for any number-format change, passes the KL gate.
 - `sudo` needs the user's password: ask the user to run such commands with `! sudo …`.
 - Keep everything under `/home`. Context sizes are 65536, 131072 or 262144: the Qwen Code route (`amd-engine` in llama-swap) serves 262144 with the tiered K/V cache (TODO T2); tests, gates and benchmarks stay at 131072 (65536 for the F16 parity configuration) unless a box says otherwise.
+
+## Publishing
+
+The public repository is a separate clone (`~/AMD-Engine-public`) with its own history; this repository has no
+remote. "Push" means `tools/publish/publish.sh -m "summary" [--push]`: it exports HEAD without `bench/results/`
+and `tools/publish/`, replaces the login name, and refuses to go on if a personal term, an e-mail address or new
+desktop details are left (`tools/publish/{hard,soft}.txt`). Never copy files there by hand and never push from
+here. Keep machine-specific detail (desktop programs, monitors, host and user names) out of tracked files; raw
+logs belong under `bench/results/`, which stays private.

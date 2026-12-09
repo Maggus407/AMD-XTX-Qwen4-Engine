@@ -11,6 +11,7 @@ gguf = { path = "../gguf" }
 gpu = { path = "../gpu" }
 model = { path = "../model" }
 quant = { path = "../quant" }
+vision = { path = "../vision" }
 rayon = "1"
 
 [lints]

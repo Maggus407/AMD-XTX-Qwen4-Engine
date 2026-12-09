@@ -27,6 +27,7 @@ mod attn;
 mod build;
 pub use build::PrefillPlan;
 mod gdn;
+mod image;
 mod mixer;
 mod moe;
 mod mtp;
@@ -304,6 +305,9 @@ pub(super) struct Prefill {
     /// f32[PF_MAX][2048] host-gathered PLE embeddings (BAR).
     ple_emb: Buffer,
     a: Addrs,
+    /// Image cells (TODO V6): built with the first image chunk; `img_on` = the chunk being recorded has some.
+    img: Option<image::PfImg>,
+    img_on: bool,
 }
 
 /// Kernels of the two-product expert GEMMs.

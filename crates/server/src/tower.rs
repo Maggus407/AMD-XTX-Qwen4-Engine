@@ -1,0 +1,117 @@
+//! The vision tower beside the language model (TODO V7): loaded with the model, its weights in host
+//! memory, its scratch borrowed from the decoder's prefill scratch, and a small cache of embeddings so a
+//! conversation's images are encoded once.
+
+use crate::worker::{Failure, ImageInput};
+use engine::decode::Decoder;
+use engine::spec::{ImageCells, Session};
+use engine::vit::{Home, Vit};
+use gpu::Gpu;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// `--mmproj` and the largest image the tower is built for.
+#[derive(Clone)]
+pub struct VisionOptions {
+    pub mmproj: std::path::PathBuf,
+    pub max_tokens: u32,
+}
+
+/// Embeddings kept: 64 images of 1024 tokens are 0.5 GB of host memory.
+const CACHE_BYTES: usize = 512 << 20;
+
+/// One image's embeddings `[cells][2048]`.
+pub type Rows = Arc<Vec<f32>>;
+
+pub struct Tower {
+    vit: Vit,
+    /// (content id, rows), least recently used first.
+    cache: Vec<(u64, Rows)>,
+}
+
+impl Tower {
+    /// Loads the tower; the decoder's prefill scratch must be allocated and large enough for an image.
+    pub fn load(g: &Gpu, dec: &Decoder, opt: &VisionOptions) -> Result<Tower, Failure> {
+        let t = Instant::now();
+        let m = model::gguf::Model::open(&opt.mmproj).map_err(|e| {
+            Failure::Unavailable(format!("cannot open {}: {e}", opt.mmproj.display()))
+        })?;
+        let vit = Vit::with_scratch(g, &m, opt.max_tokens, Home::Stream, false)
+            .map_err(|e| Failure::Unavailable(format!("cannot load the vision tower: {e}")))?;
+        let have = dec.prefill_scratch().map_or(0, |b| b.size);
+        if have < vit.scratch_bytes() {
+            let need = vit.scratch_bytes();
+            vit.destroy(g);
+            return Err(Failure::Unavailable(format!(
+                "images of {} tokens need {need} bytes of scratch, the prefill scratch has {have}: lower --image-max-tokens",
+                opt.max_tokens
+            )));
+        }
+        eprintln!(
+            "engine: vision tower loaded in {:.2} s ({} MiB of parameters on the card, weights in host memory, scratch {} of the prefill scratch's {} MiB)",
+            t.elapsed().as_secs_f64(),
+            vit.device_bytes().0 >> 20,
+            vit.scratch_bytes() >> 20,
+            have >> 20
+        );
+        Ok(Tower {
+            vit,
+            cache: Vec::new(),
+        })
+    }
+
+    /// The embedding rows of `images`, encoding what the cache does not hold. Returns the rows in order,
+    /// how many were encoded and the seconds that took. Encoding overwrites the prefill scratch: a
+    /// sequence that still has state there (a prompt cancelled between two chunks) is given up first.
+    pub fn rows(
+        &mut self,
+        g: &Gpu,
+        dec: &Decoder,
+        sess: &mut Session,
+        images: &[ImageInput],
+    ) -> gpu::Result<(Vec<Rows>, usize, f64)> {
+        let t = Instant::now();
+        let mut out = Vec::with_capacity(images.len());
+        let mut encoded = 0;
+        for im in images {
+            if let Some(i) = self.cache.iter().position(|e| e.0 == im.id) {
+                let e = self.cache.remove(i);
+                out.push(e.1.clone());
+                self.cache.push(e);
+                continue;
+            }
+            if dec.chunk_row_live() {
+                sess.clear();
+            }
+            let work = dec.prefill_scratch().expect("prefill scratch");
+            let rows = Arc::new(self.vit.encode_in(g, &im.px, false, work)?.0);
+            encoded += 1;
+            out.push(rows.clone());
+            self.cache.push((im.id, rows));
+            while self.cache.iter().map(|e| e.1.len() * 4).sum::<usize>() > CACHE_BYTES
+                && self.cache.len() > 1
+            {
+                self.cache.remove(0);
+            }
+        }
+        Ok((out, encoded, t.elapsed().as_secs_f64()))
+    }
+
+    pub fn destroy(self, g: &Gpu) {
+        self.vit.destroy(g);
+    }
+}
+
+/// `images` with their rows as the engine takes them.
+pub fn cells<'a>(images: &'a [ImageInput], rows: &'a [Rows]) -> Vec<ImageCells<'a>> {
+    images
+        .iter()
+        .zip(rows)
+        .map(|(im, r)| ImageCells {
+            at: im.at,
+            grid: im.px.grid,
+            id: im.id,
+            rows: r,
+        })
+        .collect()
+}

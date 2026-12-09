@@ -58,6 +58,12 @@ impl<'g> Decoder<'g> {
                     cat_lo: if g.split { s.cat16_lo } else { 0 },
                 },
             );
+            if pf.img_on {
+                r.barrier();
+                let lo = if g.split { s.cat16_lo } else { 0 };
+                let img = pf.img.as_ref().unwrap();
+                img.record_mtp(r, n, offset, m.enorm, s.cat16, lo, self.eps, false);
+            }
         } else {
             for t in 0..u64::from(n) {
                 r.dispatch(
@@ -80,6 +86,10 @@ impl<'g> Decoder<'g> {
                         cat_lo: 0,
                     },
                 );
+            }
+            if let Some(img) = pf.img.as_ref().filter(|_| pf.img_on) {
+                r.barrier();
+                img.record_mtp(r, n, offset, m.enorm, s.cat, 0, self.eps, true);
             }
         }
         let eh = Prod {
@@ -156,6 +166,7 @@ impl<'g> Decoder<'g> {
                 pooled: m.cache.pooled(),
                 eps: self.eps,
                 rope_scale: self.rope_base.powf(-2.0 / 64.0),
+                mpos: self.k.attn.mpos,
             },
         );
     }

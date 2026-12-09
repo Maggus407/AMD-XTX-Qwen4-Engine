@@ -161,6 +161,7 @@ fn cache_append_equals_full() {
                 n,
                 depth: Depth::Fixed(2),
                 suffix: None,
+                images: &[],
                 params: SampleParams::greedy(),
                 eog: &eog,
                 tamper: Some(&mut spoil),

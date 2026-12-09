@@ -66,7 +66,9 @@ impl Reference<'_> {
         let Mixer::Attn(at) = &l.mixer else {
             unreachable!()
         };
-        let a = self.attn(&mut st.attn, at, il, pos0, &x, tr);
+        // text positions: the MTP context of a sequence with images is the engine's business (TODO V6)
+        let pos: Vec<[u32; 3]> = (0..(pos0 + t_n) as u32).map(|p| [p; 3]).collect();
+        let a = self.attn(&mut st.attn, at, il, &pos, &x, tr);
         hc_combine(&mut res, &a, &inj);
         let (x, inj) = self.hc_mix(&res, &l.hc_ffn, il, tr);
         let f = self.moe(&l.moe, il, &x, tr);

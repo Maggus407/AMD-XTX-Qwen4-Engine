@@ -14,3 +14,4 @@ bench/results/*/sel-*.bin
 # Claude Code worktrees and scratch
 .claude/worktrees/
 .claude/*.patch
+tools/tensor-dump/vision-dump

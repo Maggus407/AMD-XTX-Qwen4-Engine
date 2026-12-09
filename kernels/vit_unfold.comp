@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Vision tower (TODO V5): the image's patches as activations of the patch-embedding GEMM.
+// Pixels f32 [y][x][3] (normalised) -> f16 tiles as pack16 writes them, K = 768 = 3 · 16 · 16 in the kernel's
+// order [channel][ky][kx], so column group g is one row of 16 pixels of one channel: ch = g / 16, ky = g % 16.
+// Patches in merge order (reference::vit::patch_yx): t -> group b = t / 4, r = t % 4.
+// Thread = one (patch, g), in destination order. Patches in [n, n_pad) are zero.
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf px;
+    D128 dst;
+    uint n;
+    uint n_pad;   // multiple of 64
+    uint pw;      // patches per row
+    uint w;       // pixels per row
+} p;
+const uint KG = 48u;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint g = (idx >> 6) % KG, n = ((idx >> 6) / KG) * 64u + (idx & 63u);
+    if (n >= p.n_pad) return;
+    float v[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) v[i] = 0.0;
+    if (n < p.n) {
+        uint b = n >> 2, r = n & 3u, half_w = p.pw >> 1;
+        uint py = 2u * (b / half_w) + (r >> 1), pxx = 2u * (b % half_w) + (r & 1u);
+        uint ch = g >> 4, ky = g & 15u;
+        uint o = ((py * 16u + ky) * p.w + pxx * 16u) * 3u + ch;
+        [[unroll]] for (uint i = 0u; i < 16u; i++) v[i] = p.px.v[o + 3u * i];
+    }
+    uint e = ((n >> 6) * KG + g) * 64u + (n & 63u);
+    p.dst.v[2u * e] = uvec4(h2(vec2(v[0], v[1])), h2(vec2(v[2], v[3])), h2(vec2(v[4], v[5])), h2(vec2(v[6], v[7])));
+    p.dst.v[2u * e + 1u] = uvec4(h2(vec2(v[8], v[9])), h2(vec2(v[10], v[11])), h2(vec2(v[12], v[13])), h2(vec2(v[14], v[15])));
+}

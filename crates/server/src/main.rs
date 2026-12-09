@@ -3,6 +3,7 @@
 //!   amd-engine-server [--host 127.0.0.1] [--port 8090] [--ctx 131072 (65536 | 262144)] [--kv q8|f16] [--spec 2]
 //!       [--margins 0.5,1[,m3] | --no-margins] [--shortlist 40960] [--idle-unload SECONDS]
 //!       [--round-log FILE] [--suffix auto|K | --no-suffix]
+//!       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024]]
 //!
 //! `--margins` takes three numbers with `--spec 3` (TODO S2). `--suffix K` (TODO C3): a round whose last
 //! K ≥ 3 tokens occurred earlier in the sequence verifies the tokens that followed instead of MTP drafts;
@@ -12,6 +13,10 @@
 //! `--round-log FILE` (TODO B6): append one JSON line per generation round (draft source, drafts made /
 //! verified / accepted, their margins, certain rejection by the draft shortlist, draft / verify / round
 //! ms) to FILE.
+//!
+//! `--mmproj FILE` (TODO V): image input. `image_url` parts (data: URIs, base64) are encoded by the vision
+//! tower of FILE into 8 … 4096 embeddings each (`--image-min-tokens` / `--image-max-tokens`, both 1024 by
+//! default as on the llama.cpp route). Without it nothing of vision is built and an image part is refused.
 //!
 //! The model (`AMD_ENGINE_MODEL`, default the GGUF in `~/Downloads`) is opened at start for the
 //! tokenizer and the chat template; it is loaded into VRAM by the first chat request, and only if the
@@ -98,6 +103,38 @@ fn main() {
         )
     });
     opt.round_log = arg("--round-log").map(std::path::PathBuf::from);
+    // image input (TODO V7): the tower's file, and the tokens per image (the llama.cpp route's setting)
+    let tokens = |flag: &str| -> u32 {
+        parsed(flag, "1024")
+            .parse()
+            .ok()
+            .filter(|n| (vision::MIN_TOKENS..=vision::MAX_TOKENS).contains(n))
+            .unwrap_or_else(|| die(format!("{flag}: a number from 8 to 4096")))
+    };
+    let (image_min, image_max) = (tokens("--image-min-tokens"), tokens("--image-max-tokens"));
+    if image_min > image_max {
+        die("--image-min-tokens is above --image-max-tokens".into());
+    }
+    // The tower is built for the largest image whose scratch fits the prefill scratch it borrows: more
+    // than --image-max-tokens, which an upscaled image can pass (see `VisionApi::cap`).
+    let mut image_cap = 0;
+    opt.vision = arg("--mmproj").map(|p| {
+        let m = model::gguf::Model::open(&p).unwrap_or_else(|e| die(format!("cannot open {p}: {e}")));
+        let cfg = vision::Config::from_gguf(&m).unwrap_or_else(|e| die(e.to_string()));
+        let room = engine::decode::Decoder::prefill_plan_bytes(opt.ctx);
+        let fits = |t: u32| engine::vit::work_bytes(&m, &cfg, t, engine::vit::Home::Stream) <= room;
+        image_cap = (1..=vision::MAX_TOKENS / 64).rev().map(|k| 64 * k).find(|&t| fits(t)).unwrap_or(0);
+        if image_cap < image_max {
+            die(format!(
+                "--image-max-tokens {image_max}: the prefill scratch ({} MiB) has room for images of {image_cap} tokens",
+                room >> 20
+            ));
+        }
+        server::tower::VisionOptions {
+            mmproj: p.into(),
+            max_tokens: image_cap,
+        }
+    });
     let addr = format!(
         "{}:{}",
         parsed("--host", "127.0.0.1"),
@@ -126,8 +163,20 @@ fn main() {
     let loaded = Arc::new(AtomicBool::new(false));
     let mut app =
         App::new(&w.model, opt.ctx as usize, tx, loaded.clone()).unwrap_or_else(|e| die(e));
+    if let Some(v) = &opt.vision {
+        let m = model::gguf::Model::open(&v.mmproj)
+            .unwrap_or_else(|e| die(format!("cannot open {}: {e}", v.mmproj.display())));
+        app.vision = Some(server::api::VisionApi {
+            cfg: vision::Config::from_gguf(&m).unwrap_or_else(|e| die(e.to_string())),
+            min_tokens: image_min,
+            max_tokens: image_max,
+            cap: image_cap,
+        });
+    }
     let exe = std::env::current_exe().ok();
     app.config = serde_json::json!({
+        "mmproj": opt.vision.as_ref().map(|v| v.mmproj.display().to_string()),
+        "image_tokens": opt.vision.as_ref().map(|_| [image_min, image_max, image_cap]),
         "kv": if opt.kv_q8 { "q8_0" } else { "f16" },
         "spec_depth": opt.depth.drafts(),
         "margins": opt.depth.margins(),

@@ -17,7 +17,7 @@
 //! delta that starts with everything received so far for a cumulative snapshot and cuts it.
 
 use crate::text::{CallPart, Delta, TextStream, ToolCall, ToolTypes};
-use crate::worker::{Failure, GenRequest, GenStats, Job, Sampling, Sink};
+use crate::worker::{Failure, GenRequest, GenStats, ImageInput, Job, Sampling, Sink};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -36,6 +36,8 @@ use template::{ChatTemplate, Effort};
 use tokenizer::{TokenType, Tokenizer};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+mod images;
+pub use images::VisionApi;
 mod prepare;
 pub use prepare::*;
 mod prompt_tokens;
@@ -67,6 +69,8 @@ pub struct App {
     pub tok: Tokenizer,
     pub tpl: ChatTemplate,
     prompt_tokens: Option<PromptTokens>,
+    /// Image input (TODO V7): set by `main` when the server runs with `--mmproj`.
+    pub vision: Option<VisionApi>,
     /// Context cells of the decoder.
     pub ctx: usize,
     pub eog: Vec<u32>,
@@ -112,6 +116,7 @@ impl App {
             tok,
             tpl,
             prompt_tokens,
+            vision: None,
             ctx,
             eog,
             hidden,

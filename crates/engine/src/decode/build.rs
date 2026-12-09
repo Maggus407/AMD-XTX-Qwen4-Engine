@@ -46,11 +46,44 @@ impl<'g> Decoder<'g> {
         kv_q8: bool,
         hot: u32,
     ) -> Result<Decoder<'g>> {
+        Self::with_vision(gpu, w, ctx, eps, rope_base, timed, kv_q8, hot, false)
+    }
+
+    /// [`Decoder::with_tier`] for sequences with images (TODO V6): with `vision`, attention rotates by
+    /// the positions set with [`Decoder::set_positions`] (4 MiB of BAR memory at 262144 cells) instead of
+    /// the cell index, and prefill chunks take embedding rows ([`Decoder::prefill_cells`]). A text
+    /// sequence gets the same bits either way; without `vision` the kernels are the ones built before
+    /// vision existed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_vision(
+        gpu: &'g Gpu,
+        w: &DeviceWeights,
+        ctx: u32,
+        eps: f32,
+        rope_base: f32,
+        timed: bool,
+        kv_q8: bool,
+        hot: u32,
+        vision: bool,
+    ) -> Result<Decoder<'g>> {
         assert!(
             hot == ctx || (hot < ctx && hot >= crate::attn::HOT_MIN && hot.is_multiple_of(1024)),
             "ring of {hot} cells"
         );
         let mut attn = AttnKernels::new(gpu)?;
+        let mpos = if vision {
+            let mut b = gpu.buffer(Heap::Bar, u64::from(ctx) * 16)?;
+            // SAFETY: nothing runs yet
+            for (cell, w) in unsafe { b.bytes_mut() }.chunks_exact_mut(16).enumerate() {
+                for a in 0..3 {
+                    w[4 * a..4 * a + 4].copy_from_slice(&(cell as u32).to_le_bytes());
+                }
+            }
+            attn.set_mrope(gpu, b.addr)?;
+            Some(b)
+        } else {
+            None
+        };
         let kv_slots = crate::attn::kv_slots(ctx, hot);
         if hot < ctx {
             attn.set_hot(gpu, hot, kv_slots)?;
@@ -276,6 +309,8 @@ impl<'g> Decoder<'g> {
         }
         let ple_store = wscratch.alloc(STORE_BYTES)?.addr;
         let mut d = Decoder {
+            mpos,
+            mpos_tail: (0, 0),
             gpu,
             k,
             layers,

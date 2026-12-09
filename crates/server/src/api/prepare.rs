@@ -16,6 +16,8 @@ pub struct Prepared {
     pub tools: Option<ToolTypes>,
     /// A forced tool call: the prompt ends in `<tool_call>` + this text.
     pub call_seed: Option<String>,
+    /// The request's images; their cells are in `ids`.
+    pub images: Vec<ImageInput>,
 }
 
 /// Renders the chat template for `req` (`messages`, `tools`, `reasoning_effort`) and tokenizes it.
@@ -58,17 +60,8 @@ fn prepare_with(
                 "Assistant message must contain either 'content' or 'tool_calls'!",
             ));
         }
-        if let Some(parts) = m.get("content").and_then(Value::as_array)
-            && let Some(p) = parts
-                .iter()
-                .find(|p| p.get("type").and_then(Value::as_str) != Some("text"))
-        {
-            return Err(ApiError::bad(format!(
-                "only text content is supported (got a part of type {})",
-                p.get("type").unwrap_or(&Value::Null)
-            )));
-        }
     }
+    let images = images::collect(app.vision.as_ref(), msgs)?;
     // `chat_template_kwargs.enable_thinking: false` (llama-server's switch; Qwen Code sends it with
     // its side queries) wins over an effort that a client's configuration adds to every request.
     let off = req
@@ -181,9 +174,16 @@ fn prepare_with(
         call_seed = Some(seed);
     }
     let ids = encode(&prompt);
+    // (`/apply-template` renders only: no ids, no cells)
+    let (ids, images) = if ids.is_empty() {
+        (ids, Vec::new())
+    } else {
+        images::expand(ids, images)?
+    };
     Ok(Prepared {
         prompt,
         ids,
+        images,
         thinking,
         think_mode,
         continues,

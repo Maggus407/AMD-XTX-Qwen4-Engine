@@ -38,6 +38,7 @@ mod mtp;
 mod shortlist;
 mod step;
 mod tier;
+mod vision;
 mod window;
 
 pub const N_LAYER: usize = 40;
@@ -202,6 +203,10 @@ pub struct Decoder<'g> {
     kv_slots: u32,
     slotbufs: Vec<Buffer>,
     slot_top: [u32; 2],
+    /// Sequences with images (TODO V6): `u32 [cell][4]` = M-RoPE position (t, y, x, -) of every cell.
+    mpos: Option<Buffer>,
+    /// (cell, delta): every cell from `cell` on holds the text position `cell - delta` three times.
+    mpos_tail: (u32, u32),
     step: Buffer,
     scratch: Arena,
     states: Arena,
@@ -331,6 +336,9 @@ impl<'g> Decoder<'g> {
         self.cmd_draft.clear();
         self.elog_destroy();
         g.free(self.step);
+        if let Some(b) = self.mpos.take() {
+            g.free(b);
+        }
         g.free(self.wscratch.buffer);
         if let Some(b) = self.snap.take() {
             g.free(b);

@@ -15,6 +15,7 @@ impl<'g> Decoder<'g> {
         if !pf.exact {
             pf.gemm
                 .record_mul(r, p.wt, p.rows, p.k, p.x16, p.x16_lo, n, p.c, p.cs);
+            r.relabel(p.role);
             return;
         }
         for c0 in (0..n as u64).step_by(4) {
@@ -140,6 +141,7 @@ impl<'g> Decoder<'g> {
             },
         );
         let down = Prod {
+            role: "gemm_f16:hc_down",
             ty: mw.down_ty,
             w: mw.down,
             k: 8192,
@@ -153,6 +155,7 @@ impl<'g> Decoder<'g> {
             cs: LI,
         };
         let up = Prod {
+            role: "gemm_f16:hc_up",
             ty: mw.up_ty,
             w: mw.up,
             k: 256,
@@ -185,6 +188,7 @@ impl<'g> Decoder<'g> {
                 segs,
                 li_seg(),
             );
+            r.relabel(down.role);
         }
         r.barrier();
         r.dispatch(

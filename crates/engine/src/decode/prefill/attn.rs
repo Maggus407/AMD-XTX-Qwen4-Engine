@@ -24,11 +24,11 @@ impl<'g> Decoder<'g> {
         // decoded weights, back to back
         let mut wb = Bump(a.wbig);
         let mats = [
-            (&w.q, 8192u32, s.qf),
-            (&w.k, 512, s.kf),
-            (&w.v, 512, s.vf),
-            (&w.ik, 128, s.ikf),
-            (&w.iq, 512, s.iqf),
+            (&w.q, 8192u32, s.qf, "gemm_f16:attn_q"),
+            (&w.k, 512, s.kf, "gemm_f16:attn_k"),
+            (&w.v, 512, s.vf, "gemm_f16:attn_v"),
+            (&w.ik, 128, s.ikf, "gemm_f16:attn_ik"),
+            (&w.iq, 512, s.iqf, "gemm_f16:attn_iq"),
         ];
         let wa: Vec<u64> = mats
             .iter()
@@ -39,6 +39,7 @@ impl<'g> Decoder<'g> {
             .iter()
             .zip(&wa)
             .map(|(m, &d)| Prod {
+                role: m.3,
                 ty: m.0.ty,
                 w: m.0.addr,
                 k: 2048,
@@ -53,6 +54,7 @@ impl<'g> Decoder<'g> {
             })
             .collect();
         let out = Prod {
+            role: "gemm_f16:attn_out",
             ty: w.out.ty,
             w: w.out.addr,
             k: 4096,

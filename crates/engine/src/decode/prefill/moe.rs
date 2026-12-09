@@ -7,7 +7,7 @@ impl<'g> Decoder<'g> {
     /// experts run as f32 mat-vecs over the hit lists (slot = token × 8 + hit).
     pub(super) fn pf_moe(&self, r: &mut Recorder<'g>, pf: &Prefill, w: &MoeW, n: u32) {
         let a = &pf.a;
-        let (s, bytes) = moe_s(a.fam, pf_max() as u64, a.wbig, pf.gemm.split);
+        let (s, bytes) = moe_s(a.fam, pf_max() as u64, a.wbig, pf.exp_split);
         assert!(bytes <= a.fam_bytes);
         let (g, mv) = (&pf.gemm, &self.k.mv);
         let mut wb = Bump(a.wbig);
@@ -17,7 +17,8 @@ impl<'g> Decoder<'g> {
         let w_gi = wb.take(pf.gemm.w_scratch(1, 2048));
         let w_sd = wb.take(pf.gemm.w_scratch(2048, FF));
         assert_eq!(wb.0 - a.wbig, moe_weight_bytes(g.split));
-        let mixed = |m: &crate::moe::Mat, rows, wt, c, cs| Prod {
+        let mixed = |role, m: &crate::moe::Mat, rows, wt, c, cs| Prod {
+            role,
             ty: m.ty,
             w: m.addr,
             k: 2048,
@@ -31,12 +32,13 @@ impl<'g> Decoder<'g> {
             cs,
         };
         let first = [
-            mixed(&w.router, 256, w_router, s.logits, 256),
-            mixed(&w.sh_gate, FF, w_sg, s.sg, FF),
-            mixed(&w.sh_up, FF, w_su, s.su, FF),
-            mixed(&w.sh_gate_inp, 1, w_gi, s.sgate, 64),
+            mixed("gemm_f16:router", &w.router, 256, w_router, s.logits, 256),
+            mixed("gemm_f16:sh_gate", &w.sh_gate, FF, w_sg, s.sg, FF),
+            mixed("gemm_f16:sh_up", &w.sh_up, FF, w_su, s.su, FF),
+            mixed("gemm_f16:sh_gin", &w.sh_gate_inp, 1, w_gi, s.sgate, 64),
         ];
         let sd = Prod {
+            role: "gemm_f16:sh_down",
             ty: w.sh_down.ty,
             w: w.sh_down.addr,
             k: FF,
@@ -184,7 +186,7 @@ impl<'g> Decoder<'g> {
                 x: a.mixed,
                 slot_of_pair: s.slot_of_pair,
                 dst: s.x16p,
-                lo: if pf.gemm.split { s.x16p_lo } else { 0 },
+                lo: if pf.exp_split { s.x16p_lo } else { 0 },
                 stride: 2048,
                 pairs,
                 kg: 128,
@@ -248,7 +250,7 @@ impl<'g> Decoder<'g> {
         r.barrier();
         swiglu(r, s.g, s.u, s.h, pairs * FF);
         r.barrier();
-        g.record_pack(r, s.h, FF, FF, pairs, s.h16, s.h16_lo);
+        g.record_pack_as(r, s.h, FF, FF, pairs, s.h16, s.h16_lo, pf.exp_split);
         let int2 = pf
             .exp_int
             .as_ref()

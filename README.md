@@ -10,7 +10,7 @@ development machine (131072 context, Q8_0 K/V cache, MTP speculation depth 2, 5-
 | | llama.cpp (Vulkan, same machine) | This engine |
 | --- | --- | --- |
 | Decode | 136–147 tok/s | about 300 tok/s (305 / 297 / 300 on three prompts, warm) |
-| Prefill | about 2,200 tok/s | 2,600–2,750 tok/s |
+| Prefill | about 2,200 tok/s | 3,400–3,800 tok/s; 3,600–4,100 with `PF_MAX_TOK=2048` (`--prefill split`, the more exact form: 2,500–2,750) |
 | Model load, warm / cold page cache | — | 1.5 s / 4.4 s |
 
 Context sizes: 65536, 131072, or 262144 (the last keeps older K/V history in host memory).
@@ -23,6 +23,10 @@ Speed with a full context (one prompt of that length, then 512 generated tokens;
 | 128K (127,998 tokens) | 131072 | 300 tok/s | 2,460 tok/s | 52 s | not measured |
 | 128K (127,998 tokens) | 262144 | 279 tok/s | 2,483 tok/s | 52 s | not measured |
 | 256K (249,978 tokens) | 262144 | 260 tok/s | 1,926 tok/s | 130 s | not measured |
+
+The prefill and time-to-first-token columns of this table were measured with `--prefill split`. With
+the default since 2026-12-09 (`--prefill f16`) a 64K prompt runs at 3,630 tok/s (18 s to the first
+token) and a 128K prompt at 3,379 tok/s (38 s) on a 131072 server.
 
 Decode speed depends on the text, because it sets how many speculated tokens are accepted: that is
 why the 64K prompt decodes faster than the short ones above. A 262144 server is as fast as a 131072
@@ -86,7 +90,7 @@ Useful server flags (all in the header of `crates/server/src/main.rs`):
 | `--ctx 65536 \| 131072 \| 262144` | context size |
 | `--spec 0…3` | speculation depth with the model's own MTP block (default 2) |
 | `--idle-unload SECONDS` | free the card after this long without a request |
-| `--mmproj FILE` | image input: `image_url` parts (data: URIs, base64) through the vision tower of FILE, 1024 tokens per image (`--image-min-tokens`, `--image-max-tokens`) |
+| `--mmproj FILE` | image input: `image_url` parts (data: URIs, base64) through the vision tower of FILE, 1024 tokens per image (`--image-min-tokens`, `--image-max-tokens`); its weights go on the card as far as more than `--vision-reserve` MiB (256) of VRAM stay free, the rest is streamed from host memory |
 
 ### Before the first run
 

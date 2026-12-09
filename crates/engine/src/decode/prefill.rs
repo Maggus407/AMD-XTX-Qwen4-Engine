@@ -51,6 +51,51 @@ pub fn pf_max() -> u32 {
         n
     })
 }
+/// Number format of the prefill products (TODO F7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillFormat {
+    /// Operands in two f16 parts (about 22 bits): two or three products per multiply.
+    Split,
+    /// Dense products on single f16 operands, routed experts in two products.
+    Dense,
+    /// Single f16 operands everywhere: one product per multiply.
+    F16,
+}
+
+impl PrefillFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "0" | "split" => Some(Self::Split),
+            "dense" => Some(Self::Dense),
+            "1" | "f16" => Some(Self::F16),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Dense => "dense",
+            Self::F16 => "f16",
+        }
+    }
+}
+
+static PF_FORMAT: std::sync::OnceLock<PrefillFormat> = std::sync::OnceLock::new();
+
+/// Sets this process's format where `PF_F16` does not name one; before the first use, once.
+pub fn set_prefill_format(f: PrefillFormat) {
+    PF_FORMAT.set(f).expect("the prefill format is already set");
+}
+
+/// The format of this process: `PF_F16` (`0` / `split`, `dense`, `1` / `f16`), else what
+/// [`set_prefill_format`] gave (the server: `f16`), else split (tests, gates, benchmarks).
+pub fn prefill_format() -> PrefillFormat {
+    match std::env::var("PF_F16") {
+        Ok(v) => PrefillFormat::parse(&v).unwrap_or_else(|| panic!("PF_F16 = {v}")),
+        Err(_) => PF_FORMAT.get().copied().unwrap_or(PrefillFormat::Split),
+    }
+}
+
 /// Attention columns scored / attended per round (bounds the per-column scratch: scores, partial sums).
 const ATT_ROUND: u32 = 64;
 /// Bytes of one half of the decoded-weight scratch (largest set: GDN qkvz + beta/alpha).
@@ -320,6 +365,9 @@ pub(super) struct Prefill {
     dense2: bool,
     /// `PF_MOE_MV=1` or exact mode: routed experts through the f32 mat-vec.
     moe_mv: bool,
+    /// The routed experts' inputs have lo tiles, and the scratch is laid out for split operands. Differs
+    /// from `gemm.split` only with `PF_F16=dense`.
+    exp_split: bool,
     pub(super) buf: Buffer,
     /// Debug (`PF_EXACT=1`): every GEMM runs as exact f32 mat-vecs (4 tokens per dispatch) instead, so
     /// the chunk differs from token-by-token decoding only by the order of f32 sums.
@@ -352,7 +400,9 @@ const DENSE_TILES: [(u32, u32); 3] = [(2, 4), (2, 2), (1, 1)];
 
 /// One product of a chunk: weights (type, address, K, rows), their decoded tiles `wt`, the input as f16
 /// tiles `x16` and as f32 `x32` (`xs` floats per token), the output `c` (`cs` floats per token).
+/// `role` is the label of its `gemm_f16` dispatch in a timed recording.
 struct Prod {
+    role: &'static str,
     ty: GgmlType,
     w: u64,
     k: u32,

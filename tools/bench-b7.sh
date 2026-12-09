@@ -6,6 +6,7 @@
 #            then the two-turn mode on reason and qwen-toolcall (turn 1 ends by itself, turn 2 warm)
 #   spec0    no speculation: copy, long, reason, long80k (old 5.8: plain decode against the roof)
 #   spec1    depth 1; spec2  depth 2 without margins; spec3  depth 3: copy, long, reason
+# B7_SERVER_ARGS="--mmproj FILE" adds flags to every server (TODO V8: the protocol with the tower loaded).
 # Needs: llama-swap down (`llm down`), VRAM holding only the desktop. Pins the clock level to high
 # for the run and puts it back to auto afterwards if it was auto before.
 set -euo pipefail
@@ -41,6 +42,7 @@ unset PF_DENSE_CORRECTION PF_EXPERT_CORRECTION PF_MTP_BATCH PF_INT2 PF_INT2_OFF
 out=bench/results/B7-$(date +%Y%m%d-%H%M%S)
 mkdir "$out"
 echo "Writing results to $out (desktop VRAM $vram_mib MiB, level $level_before before)"
+echo "extra server flags: ${B7_SERVER_ARGS:-none}" | tee "$out/server-args.txt"
 start=$(date +%s)
 
 cargo build --offline --release -p server -p benchrun --bin amd-engine-server --bin bench-endpoint
@@ -81,7 +83,8 @@ start_server() {
         echo "$url is already in use" >&2
         return 1
     fi
-    "$server" --port "$port" --ctx 131072 --kv q8 "$@" > "$out/$name.server.log" 2>&1 &
+    # shellcheck disable=SC2086  # B7_SERVER_ARGS: extra flags for every server, split on spaces
+    "$server" --port "$port" --ctx 131072 --kv q8 ${B7_SERVER_ARGS:-} "$@" > "$out/$name.server.log" 2>&1 &
     pid=$!
     for ((attempt = 0; attempt < 30; attempt++)); do
         kill -0 "$pid"

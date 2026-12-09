@@ -225,3 +225,51 @@ fn attn_forms() {
     }
     vit.destroy(&gpu);
 }
+
+/// TODO V11: a streamed tower with part of its weights on the card (`Vit::keep_on_card`): the same bits
+/// as streaming everything, and the encode time by the share kept (0, a quarter, 512 MiB, everything).
+#[test]
+#[ignore = "GPU"]
+fn card_part() {
+    let Some(m) = mmproj() else {
+        return eprintln!("mmproj absent, skipped");
+    };
+    let gpu = Gpu::new().unwrap();
+    let cfg = vision::Config::from_gguf(&m).unwrap();
+    for (name, limits) in [("hd1920", (1024, 1024)), ("tall300", (8, 4096))] {
+        let Some(px) = image(&cfg, name, limits) else {
+            return;
+        };
+        let mut first: Option<Vec<f32>> = None;
+        for budget_mib in [0u64, 212, 512, 1024] {
+            let mut vit = Vit::new(&gpu, &m, 1024, Home::Stream).unwrap();
+            let kept = vit.keep_on_card(&gpu, budget_mib << 20).unwrap();
+            assert!(kept <= budget_mib << 20);
+            let (got, _) = vit.encode(&gpu, &px, false).unwrap();
+            let mut ms: Vec<f64> = (0..7)
+                .map(|_| {
+                    let t = Instant::now();
+                    vit.encode(&gpu, &px, false).unwrap();
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!(
+                "{name} ({} tokens), budget {budget_mib} MiB: {:.1} of {:.1} MiB of weights on the card, encode {:.1} ms (min {:.1})",
+                px.grid.tokens(),
+                kept as f64 / 1048576.0,
+                vit.weight_bytes() as f64 / 1048576.0,
+                ms[3],
+                ms[0]
+            );
+            match &first {
+                None => first = Some(got),
+                Some(f) => assert!(
+                    f.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{name}: weights on the card change the embeddings"
+                ),
+            }
+            vit.destroy(&gpu);
+        }
+    }
+}

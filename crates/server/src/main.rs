@@ -2,13 +2,18 @@
 //!
 //!   amd-engine-server [--host 127.0.0.1] [--port 8090] [--ctx 131072 (65536 | 262144)] [--kv q8|f16] [--spec 2]
 //!       [--margins 0.5,1[,m3] | --no-margins] [--shortlist 40960] [--idle-unload SECONDS]
-//!       [--round-log FILE] [--suffix auto|K | --no-suffix]
-//!       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024]]
+//!       [--round-log FILE] [--suffix auto|K | --no-suffix] [--prefill f16|dense|split]
+//!       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
 //!
 //! `--margins` takes three numbers with `--spec 3` (TODO S2). `--suffix K` (TODO C3): a round whose last
 //! K ≥ 3 tokens occurred earlier in the sequence verifies the tokens that followed instead of MTP drafts;
 //! `--suffix auto` (TODO C4, the default) by region: never in thinking, from 8 matched tokens in answer
 //! text, from 6 inside a tool call; `--no-suffix` = MTP drafts only.
+//!
+//! `--prefill` (TODO F7): the number format of the prompt pass. `f16` (the default since 2026-12-09) = one
+//! product on f16 operands per multiply; `split` = operands in two f16 parts (the default before, about
+//! 1.4× slower on a cold prompt); `dense` = single f16 for the dense products only. `PF_F16` in the
+//! environment overrides it.
 //!
 //! `--round-log FILE` (TODO B6): append one JSON line per generation round (draft source, drafts made /
 //! verified / accepted, their margins, certain rejection by the draft shortlist, draft / verify / round
@@ -17,6 +22,9 @@
 //! `--mmproj FILE` (TODO V): image input. `image_url` parts (data: URIs, base64) are encoded by the vision
 //! tower of FILE into 8 … 4096 embeddings each (`--image-min-tokens` / `--image-max-tokens`, both 1024 by
 //! default as on the llama.cpp route). Without it nothing of vision is built and an image part is refused.
+//! `--vision-reserve MIB` (TODO V11): the tower's weights (849 MiB) go on the card as far as the device
+//! heap, after the model is loaded, has more than MIB free (at least 256); the rest is copied from host
+//! memory for every image that is encoded. A value above the free heap keeps all of them in host memory.
 //!
 //! The model (`AMD_ENGINE_MODEL`, default the GGUF in `~/Downloads`) is opened at start for the
 //! tokenizer and the chat template; it is loaded into VRAM by the first chat request, and only if the
@@ -103,6 +111,11 @@ fn main() {
         )
     });
     opt.round_log = arg("--round-log").map(std::path::PathBuf::from);
+    let format = parsed("--prefill", "f16");
+    engine::decode::set_prefill_format(
+        engine::decode::PrefillFormat::parse(&format)
+            .unwrap_or_else(|| die(format!("--prefill {format}: f16, dense or split"))),
+    );
     // image input (TODO V7): the tower's file, and the tokens per image (the llama.cpp route's setting)
     let tokens = |flag: &str| -> u32 {
         parsed(flag, "1024")
@@ -133,6 +146,12 @@ fn main() {
         server::tower::VisionOptions {
             mmproj: p.into(),
             max_tokens: image_cap,
+            reserve: parsed("--vision-reserve", "256")
+                .parse::<u64>()
+                .ok()
+                .filter(|&mib| mib <= 1 << 20)
+                .unwrap_or_else(|| die("--vision-reserve: MiB".into()))
+                << 20,
         }
     });
     let addr = format!(
@@ -183,6 +202,7 @@ fn main() {
         "suffix": opt.suffix.map(|p| p.min_k),
         "shortlist": opt.shortlist,
         "prefill_chunk_tokens": engine::decode::pf_max(),
+        "prefill_format": engine::decode::prefill_format().name(),
         "prefill_scratch_bytes": engine::decode::Decoder::prefill_plan_bytes(opt.ctx),
         "prefill_dense_correction": std::env::var("PF_DENSE_CORRECTION").as_deref().unwrap_or("both"),
         "prefill_expert_correction": std::env::var("PF_EXPERT_CORRECTION").as_deref().unwrap_or("both"),

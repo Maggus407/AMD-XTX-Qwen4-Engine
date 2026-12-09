@@ -22,7 +22,7 @@ use gpu::{Arena, Args, Buffer, Commands, Gpu, Heap, Kernel, Recorder, Result, ke
 use std::collections::HashMap;
 
 mod prefill;
-pub use prefill::{PF_MAX, PrefillPlan, pf_max};
+pub use prefill::{PF_MAX, PrefillFormat, PrefillPlan, pf_max, prefill_format, set_prefill_format};
 
 mod ckpt;
 mod scratch;

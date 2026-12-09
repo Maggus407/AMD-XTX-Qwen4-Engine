@@ -868,7 +868,9 @@ fn slots() {
         let mut sess = Session::default();
         let t_prompt = go(&mut dec, &mut sess, &pa, depth, 1, on).stats.prompt_s;
         sess.destroy(&mut dec);
-        for (share, at) in [(0.2, 1024), (0.6, 2048)] {
+        // the first chunk ends at 1,024, or at 2,048 with `PF_MAX_TOK=2048` (TODO F3)
+        let first = (engine::decode::pf_max() as usize).min(2048);
+        for (share, at) in [(0.2, first), (0.6, 2048)] {
             let mut sess = Session::default();
             let interrupted = std::thread::scope(|s| {
                 s.spawn(|| {

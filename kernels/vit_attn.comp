@@ -12,7 +12,7 @@
 // and at the end o = O / (1024 l), f32 [patch][head · 72 + d].  Keys ≥ n are masked; queries ≥ n write nothing.
 // Grid: x = n_pad / 32 waves, y = head. A wave streams its head's whole K and V (320 B per patch): with all
 // 16 heads in one dispatch 20 MB are live at 4032 patches and the kernel is bound by memory (72 ms of a
-// 133 ms encode, 29 ms with the keys cached, TODO V10), so the host dispatches a few heads at a time.
+// 133 ms encode, 29 ms with the keys cached). All 16 heads go in one dispatch: fewer are slower (TODO V10).
 #include "common.glsl"
 #include "f16split.glsl"
 #extension GL_KHR_cooperative_matrix : require

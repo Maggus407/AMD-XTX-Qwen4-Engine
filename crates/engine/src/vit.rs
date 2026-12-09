@@ -11,7 +11,8 @@
 //! → down GEMM. The weights are f16 tiles built once on the host ([`weights::Tiles`]); they live either on
 //! the card ([`Home::Device`], 0.89 GB) or in host memory, each matrix copied to the card right before
 //! its product ([`Home::Stream`]: no card memory beyond the scratch, the configuration beside the text
-//! model).
+//! model). A streamed tower can keep part of the tiles on the card as well ([`Vit::keep_on_card`], TODO
+//! V11): as many matrices as a budget holds; those are read in place, the rest is copied as before.
 
 mod record;
 pub mod weights;
@@ -120,6 +121,10 @@ pub struct Vit {
     tiles: Tiles,
     par: Params,
     wbuf: Buffer,
+    /// Streamed tower: the matrices kept on the card ([`Vit::keep_on_card`]) and each one's byte offset
+    /// in that buffer (`None` = copied from `wbuf` before its product).
+    card: Option<Buffer>,
+    card_off: Vec<Option<u64>>,
     pbuf: Buffer,
     /// The tower's own scratch; `None` = the caller lends one per call ([`Vit::encode_in`]).
     work: Option<Buffer>,
@@ -227,6 +232,8 @@ impl Vit {
             home,
             max_tokens,
             inexact: tiles.inexact,
+            card: None,
+            card_off: vec![None; tiles.mats.len()],
             gemm: Gemm::new(gpu, false)?,
             k,
             tiles,
@@ -254,7 +261,7 @@ impl Vit {
         let w = if self.home == Home::Device {
             self.wbuf.size
         } else {
-            0
+            self.card.as_ref().map_or(0, |b| b.size)
         };
         (w + self.pbuf.size, self.work.as_ref().map_or(0, |b| b.size))
     }
@@ -295,6 +302,46 @@ impl Vit {
         (n as u32, pw as u32)
     }
 
+    /// Streamed tower: keeps the tiles of as many matrices on the card as fit into `budget` bytes (in
+    /// tower order, a matrix that does not fit is passed over), copied there from host memory; they are
+    /// then read in place instead of being copied before each product. Returns the bytes now on the
+    /// card. The allocation is subject to the device heap's budget check like every other.
+    pub fn keep_on_card(&mut self, gpu: &Gpu, budget: u64) -> Result<u64> {
+        assert!(self.home == Home::Stream && self.card.is_none());
+        let mut off = 0u64;
+        let picks: Vec<Option<u64>> = self
+            .tiles
+            .mats
+            .iter()
+            .map(|m| {
+                let bytes = m.bytes().next_multiple_of(gpu::ALIGN);
+                (off + bytes <= budget).then(|| {
+                    off += bytes;
+                    off - bytes
+                })
+            })
+            .collect();
+        if off == 0 {
+            return Ok(0);
+        }
+        let card = gpu.buffer(Heap::Device, off)?;
+        let copied = gpu.once(|r| {
+            for (m, at) in self.tiles.mats.iter().zip(&picks) {
+                if let Some(at) = *at {
+                    r.copy(&self.wbuf, m.off, &card, at, m.bytes());
+                }
+            }
+            r.barrier();
+        });
+        if let Err(e) = copied {
+            gpu.free(card);
+            return Err(e);
+        }
+        self.card = Some(card);
+        self.card_off = picks;
+        Ok(off)
+    }
+
     /// Timing experiments (TODO V10): rebuilds `vit_attn` with `kt` key tiles per chunk (4 or 8) and the
     /// ablation `abl` of the kernel's comment (0 = none; anything else gives wrong embeddings), `heads` heads
     /// per dispatch.
@@ -304,6 +351,11 @@ impl Vit {
         let k = gpu.kernel("vit_attn", kernels::VIT_ATTN, 32, &[kt, abl])?;
         gpu.destroy_kernel(std::mem::replace(&mut self.k.attn, k));
         Ok(())
+    }
+
+    /// Bytes of all weight tiles.
+    pub fn weight_bytes(&self) -> u64 {
+        self.tiles.bytes
     }
 
     /// Device bytes of scratch an image needs ([`Vit::encode_in`]).
@@ -368,7 +420,11 @@ impl Vit {
             gpu.destroy_kernel(k);
         }
         self.gemm.destroy(gpu);
-        for b in [self.wbuf, self.pbuf, self.io].into_iter().chain(self.work) {
+        for b in [self.wbuf, self.pbuf, self.io]
+            .into_iter()
+            .chain(self.work)
+            .chain(self.card)
+        {
             gpu.free(b);
         }
     }

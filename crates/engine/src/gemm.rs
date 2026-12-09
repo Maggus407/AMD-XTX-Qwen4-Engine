@@ -235,7 +235,24 @@ impl Gemm {
         dst: u64,
         dst_lo: u64,
     ) {
-        assert!(!self.split || dst_lo != 0, "split GEMM needs the lo tiles");
+        self.record_pack_as(r, x, stride, k, n, dst, dst_lo, self.split);
+    }
+
+    /// [`Gemm::record_pack`] with the lo parts written or not by `split`, whatever this GEMM's own form
+    /// (for a consumer other than [`Gemm::record_mul`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_pack_as(
+        &self,
+        r: &mut Recorder<'_>,
+        x: u64,
+        stride: u32,
+        k: u32,
+        n: u32,
+        dst: u64,
+        dst_lo: u64,
+        split: bool,
+    ) {
+        assert!(!split || dst_lo != 0, "split GEMM needs the lo tiles");
         assert_eq!(k % 16, 0);
         assert_eq!((x % 16, stride % 4, dst % 16), (0, 0, 0));
         let kg = k / 16;
@@ -250,7 +267,7 @@ impl Gemm {
                 n,
                 n_pad,
                 kg,
-                lo: if self.split { dst_lo } else { 0 },
+                lo: if split { dst_lo } else { 0 },
             },
         );
     }

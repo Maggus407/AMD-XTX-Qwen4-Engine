@@ -53,7 +53,7 @@ impl Shelved {
 pub(super) const SWAP_MIN: usize = 1024;
 
 // Includes parked token IDs, checkpoint buffers and the packed attention caches.
-const PARK_BUDGET: u64 = 4 << 30;
+const PARK_BUDGET: u64 = 10 << 30;
 
 impl Session {
     pub(super) fn make_room(

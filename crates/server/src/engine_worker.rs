@@ -400,6 +400,29 @@ fn serve(
         match r {
             Ok(g) => {
                 let s = &g.stats;
+                let prompt_n = req.prompt.len() - s.reused;
+                let gen_n = g.tokens.len();
+                eprintln!(
+                    "engine: prompt {} decoded / {} cached ({:.1}% hit, {:.1} tok/s) | gen {} ({:.1} tok/s)",
+                    prompt_n,
+                    s.reused,
+                    if req.prompt.is_empty() {
+                        0.0
+                    } else {
+                        100.0 * s.reused as f64 / req.prompt.len() as f64
+                    },
+                    if s.prompt_s > 0.0 {
+                        prompt_n as f64 / s.prompt_s
+                    } else {
+                        0.0
+                    },
+                    gen_n,
+                    if s.gen_s > 0.0 {
+                        gen_n as f64 / s.gen_s
+                    } else {
+                        0.0
+                    },
+                );
                 if let Some(f) = round_log.as_mut() {
                     write_rounds(f, &req.prompt, seed, &g);
                 }

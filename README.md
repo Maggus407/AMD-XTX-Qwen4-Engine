@@ -185,6 +185,31 @@ What was added:
 - Host PLE optimization ([crates/gguf/src/model.rs](crates/gguf/src/model.rs), [crates/model/src/ple.rs](crates/model/src/ple.rs)): 4-thread parallel prefetch of the 11.5 GB n-gram table and zero-allocation `embedding_into` (`0.06–0.10 ms/round`).
 - Opt-in chunked WMMA GDN (`PF_GDN_WMMA=1`, [kernels/pf_gdn_prep.comp](kernels/pf_gdn_prep.comp), [kernels/pf_gdn_scan.comp](kernels/pf_gdn_scan.comp)): ported from `gdn-wmma.cu`; `pf_gdn_delta.comp` remains the default as it is faster and FP32-exact.
 
+VRAM and host RAM layout at 256K (`--ctx 262144 --kv q8 --mmproj`):
+
+```mermaid
+flowchart LR
+    subgraph VRAM["RX 7900 XT VRAM (20,464 MiB)"]
+        W["Resident weights: 17,557.9 MiB\nDense + blk.40 MTP + 36/40 MoE layers"]
+        KV["KV 64K hot ring + headers: 926.9 MiB\n10 trunk (840 MiB) + MTP (84 MiB) + headers (2.9 MiB)"]
+        PF["Prefill scratch: 399.7 MiB\nShared with vision tower (396 MiB)"]
+        DEC["Decoder state & shortlist: 161.0 MiB\nGDN states (62.8) + shortlist (78.8) + scratch (19.4)"]
+        KEEP["DEVICE_KEEP headroom: 64.0 MiB"]
+        subgraph POOL["Shared MoeCache::pool (942.5 MiB / 580 slots)"]
+            MOE["Active MoE LFU slots\n580 slots (shallow) / 464 slots (deep)\nPrefill borrows 2-slot ring (832 MiB)"]
+            KVS["Tail KV slot planes: 187.0 MiB\n4,096 attn_promote blocks when pos > 63,488"]
+        end
+    end
+    subgraph HOST["Host RAM (Vulkan BDA + Page Cache)"]
+        HMOE["4 spilled MoE layers: 1,664.0 MiB\nLayers [15, 19, 20, 24]"]
+        HKV["Full 256K Q8_0 KV planes: 2,992.0 MiB\n11 attention layers"]
+        PLE["PLE n-gram table: 11.5 GB\nParallel OS page-cache prefetch"]
+        VIS["Vision weights (--mmproj)\nBF16 in Heap::Host"]
+    end
+    HMOE -->|"LFU miss DMA / prefill ring"| MOE
+    HKV -->|"attn_promote (pos > 63,488)"| KVS
+```
+
 Measured on the 7900 XT (65536 context, `UD-IQ4_XS`, `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1`, `DEVICE_KEEP=64 MiB`):
 
 | Config | KV cache | MoeCache | Prefill (2,005 tokens) | Decode (200 tokens) | Median round |

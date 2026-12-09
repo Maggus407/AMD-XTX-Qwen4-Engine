@@ -92,6 +92,10 @@ pub struct MoeCache {
     layers: Vec<Option<CachedLayer>>,
     pub spilled: Vec<usize>,
     n_slots: usize,
+    n_slots_max: usize,
+    n_slots_deep: usize,
+    kv_planes_bytes: u64,
+    kv_active: bool,
     filled: usize,
     tick: u64,
     last_used: Vec<u64>,
@@ -104,11 +108,14 @@ pub struct MoeCache {
 impl MoeCache {
     /// Builds a GPU MoE LRU cache if any trunk layer (`0..layers.len()`) has its routed experts
     /// in `Heap::Host`. Leaves `head_reserve + DEVICE_KEEP` bytes free in `Heap::Device`.
+    /// When `kv_planes_bytes > 0`, reserves that many bytes at the tail of `pool` for KV slot
+    /// planes whenever `set_kv_active(true)` is enabled.
     pub(crate) fn new(
         gpu: &Gpu,
         dw: &DeviceWeights,
         layers: &mut [Layer],
         head_reserve: u64,
+        kv_planes_bytes: u64,
     ) -> Result<Option<MoeCache>> {
         let mut spilled = Vec::new();
         let mut slot_bytes = 0u64;
@@ -177,24 +184,37 @@ impl MoeCache {
         let free_dev = gpu.budget(Heap::Device)?.free();
         let avail = free_dev.saturating_sub(head_reserve + gpu::DEVICE_KEEP);
         let max_experts = (spilled.len() * N_EXP) as u64;
-        let n_slots = (avail / slot_bytes).min(max_experts).min(u16::MAX as u64 - 1) as usize;
-        if n_slots < 32 {
+        let kv_planes_bytes = kv_planes_bytes.next_multiple_of(256);
+        let n_slots_max = (avail / slot_bytes).min(max_experts).min(u16::MAX as u64 - 1) as usize;
+        let pool_bytes = (n_slots_max as u64 * slot_bytes).max(kv_planes_bytes);
+        let n_slots_deep = ((pool_bytes.saturating_sub(kv_planes_bytes)) / slot_bytes)
+            .min(n_slots_max as u64) as usize;
+        if n_slots_max < 32 || avail < kv_planes_bytes || n_slots_deep < 32 {
             for cl in layer_entries.into_iter().flatten() {
                 gpu.free(cl.ptrs_bar);
             }
             return Ok(None);
         }
 
-        let pool = gpu.buffer(Heap::Device, n_slots as u64 * slot_bytes)?;
+        let pool = gpu.buffer(Heap::Device, pool_bytes)?;
         let ids_bar = gpu.buffer(Heap::Host, 128)?;
         let copy_cmd = gpu.reusable()?;
 
         eprintln!(
-            "moe_cache: {} spilled layers ({:?}), {} slots ({:.1} MiB in VRAM, aged LFU)",
+            "moe_cache: {} spilled layers ({:?}), {} slots ({:.1} MiB in VRAM, aged LFU{})",
             spilled.len(),
             spilled,
-            n_slots,
-            (n_slots as u64 * slot_bytes) as f64 / (1024.0 * 1024.0),
+            n_slots_max,
+            pool_bytes as f64 / (1024.0 * 1024.0),
+            if kv_planes_bytes > 0 {
+                format!(
+                    ", {} slots when KV shared ({:.1} MiB)",
+                    n_slots_deep,
+                    kv_planes_bytes as f64 / (1024.0 * 1024.0)
+                )
+            } else {
+                String::new()
+            }
         );
 
         Ok(Some(MoeCache {
@@ -206,15 +226,59 @@ impl MoeCache {
             down_off,
             layers: layer_entries,
             spilled,
-            n_slots,
+            n_slots: n_slots_max,
+            n_slots_max,
+            n_slots_deep,
+            kv_planes_bytes,
+            kv_active: false,
             filled: 0,
             tick: 0,
-            last_used: vec![0u64; n_slots],
-            owner: vec![(NONE, NONE); n_slots],
+            last_used: vec![0u64; n_slots_max],
+            owner: vec![(NONE, NONE); n_slots_max],
             slot_of: vec![[NONE; N_EXP]; layers.len()],
             freq: vec![[0u16; N_EXP]; layers.len()],
             stats: MoeCacheStats::default(),
         }))
+    }
+
+    pub(crate) fn kv_planes_base(&self) -> u64 {
+        self.pool.addr + self.pool.size - self.kv_planes_bytes
+    }
+
+    pub(crate) fn kv_active(&self) -> bool {
+        self.kv_active
+    }
+
+    pub(crate) fn set_kv_active(&mut self, active: bool) {
+        if self.kv_planes_bytes == 0 || self.kv_active == active {
+            return;
+        }
+        self.kv_active = active;
+        if active {
+            for s in self.n_slots_deep..self.n_slots_max {
+                let (old_l, old_e) = self.owner[s];
+                if old_l != NONE {
+                    self.slot_of[old_l as usize][old_e as usize] = NONE;
+                    let old_cl = self.layers[old_l as usize].as_mut().unwrap();
+                    let oe = old_e as u64;
+                    Self::write_expert_ptrs(
+                        old_cl,
+                        old_e as usize,
+                        [
+                            old_cl.host_addr[0] + oe * old_cl.stride[0],
+                            old_cl.host_addr[1] + oe * old_cl.stride[1],
+                            old_cl.host_addr[2] + oe * old_cl.stride[2],
+                        ],
+                    );
+                    self.owner[s] = (NONE, NONE);
+                    self.last_used[s] = 0;
+                }
+            }
+            self.n_slots = self.n_slots_deep;
+            self.filled = self.filled.min(self.n_slots_deep);
+        } else {
+            self.n_slots = self.n_slots_max;
+        }
     }
 
     fn init_ptrs(cl: &mut CachedLayer) {
@@ -244,7 +308,7 @@ impl MoeCache {
     fn pick_victim(&self, tick_start: u64) -> u16 {
         let mut best_slot = 0u16;
         let mut best_key = (u16::MAX, u64::MAX);
-        for (i, &(ol, oe)) in self.owner.iter().enumerate() {
+        for (i, &(ol, oe)) in self.owner[..self.n_slots].iter().enumerate() {
             if self.last_used[i] > tick_start {
                 continue;
             }
@@ -403,9 +467,14 @@ impl MoeCache {
         let layer_bytes = (N_EXPERT * cl.stride[0]).next_multiple_of(256)
             + (N_EXPERT * cl.stride[1]).next_multiple_of(256)
             + (N_EXPERT * cl.stride[2]).next_multiple_of(256);
-        let n_ring = if self.pool.size >= 2 * layer_bytes {
+        let usable = if self.kv_active {
+            self.pool.size.saturating_sub(self.kv_planes_bytes)
+        } else {
+            self.pool.size
+        };
+        let n_ring = if usable >= 2 * layer_bytes {
             2
-        } else if self.pool.size >= layer_bytes {
+        } else if usable >= layer_bytes {
             1
         } else {
             0

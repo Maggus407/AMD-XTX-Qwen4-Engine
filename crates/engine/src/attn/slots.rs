@@ -63,13 +63,23 @@ struct PromoteArgs {
 unsafe impl Args for PromoteArgs {}
 
 impl AttnCache {
-    /// Bytes of the slot block of a cache with `slots` slots (0 for none).
-    pub fn slot_bytes(ctx: u32, q8: bool, slots: u32) -> u64 {
+    /// Bytes of the header (hand, map, owner) of a slot cache with `slots` slots (0 for none).
+    pub fn slot_head_bytes(ctx: u32, slots: u32) -> u64 {
         if slots == 0 {
             return 0;
         }
-        let planes = 2 * slots as u64 * 4 * Self::cell_bytes(q8);
-        (16 + ctx as u64 + slots as u64 * 4).next_multiple_of(256) + planes
+        (16 + ctx as u64 + slots as u64 * 4).next_multiple_of(256)
+    }
+    /// Bytes of the K and V slot planes of a cache with `slots` slots (0 for none).
+    pub fn slot_planes_bytes(q8: bool, slots: u32) -> u64 {
+        if slots == 0 {
+            return 0;
+        }
+        2 * slots as u64 * 4 * Self::cell_bytes(q8)
+    }
+    /// Bytes of the slot block of a cache with `slots` slots (0 for none).
+    pub fn slot_bytes(ctx: u32, q8: bool, slots: u32) -> u64 {
+        Self::slot_head_bytes(ctx, slots) + Self::slot_planes_bytes(q8, slots)
     }
     pub fn s_hand(&self) -> u64 {
         self.slot
@@ -82,10 +92,14 @@ impl AttnCache {
     }
     /// Bytes of hand, map and owner: what an empty slot cache is filled over.
     pub fn s_head_bytes(&self) -> u64 {
-        (16 + self.ctx as u64 + self.slots as u64 * 4).next_multiple_of(256)
+        Self::slot_head_bytes(self.ctx, self.slots)
     }
     pub fn s_k(&self) -> u64 {
-        self.slot + self.s_head_bytes()
+        if self.slot_planes != 0 {
+            self.slot_planes
+        } else {
+            self.slot + self.s_head_bytes()
+        }
     }
     pub fn s_v(&self) -> u64 {
         self.s_k() + self.slots as u64 * 4 * Self::cell_bytes(self.q8)

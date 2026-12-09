@@ -138,22 +138,36 @@ fn serve(
     let t_load = Instant::now();
     let g = Gpu::new().map_err(failure)?;
     // Dynamically reserve VRAM for KV caches (10 trunk + 1 MTP), prefill scratch, fixed decoder
-    // buffers (~175 MiB), a 900 MiB MoeCache target (enough for n_ring=2 prefill + ~550 LFU slots),
+    // buffers (~175 MiB), a MoeCache target (shared with KV slot planes when tiered),
     // and DEVICE_KEEP.
-    let hot = engine::attn::kv_hot(opt.ctx, opt.kv_q8);
+    // For ctx > 131072 without explicit KV_HOT, keep a 64K hot ring in VRAM so short-context
+    // requests use full MoeCache capacity and only pay for KV slot planes above ~64K.
+    let hot = if std::env::var_os("KV_HOT").is_some() {
+        engine::attn::kv_hot(opt.ctx, opt.kv_q8)
+    } else if opt.ctx > 131072 {
+        65536
+    } else {
+        opt.ctx
+    };
     let slots = if hot < opt.ctx {
-        engine::attn::kv_slots(opt.ctx, 0)
+        engine::attn::kv_slots(opt.ctx, hot)
     } else {
         0
     };
-    let slot_bytes = if slots != 0 {
-        engine::attn::AttnCache::slot_bytes(opt.ctx, opt.kv_q8, slots) * 11
+    let slot_head_bytes = if slots != 0 {
+        engine::attn::AttnCache::slot_head_bytes(opt.ctx, slots) * 11
     } else {
         0
     };
-    let kv_bytes = engine::attn::AttnCache::bytes(hot, opt.kv_q8) * 11 + slot_bytes;
+    let slot_planes_bytes = if slots != 0 {
+        engine::attn::AttnCache::slot_planes_bytes(opt.kv_q8, slots).next_multiple_of(256) * 11
+    } else {
+        0
+    };
+    let kv_bytes = engine::attn::AttnCache::bytes_hot(opt.ctx, opt.kv_q8, hot) * 11 + slot_head_bytes;
     let pf_bytes = Decoder::prefill_plan_bytes(opt.ctx);
-    let dyn_reserve = kv_bytes + pf_bytes + (175 << 20) + (900 << 20) + gpu::DEVICE_KEEP;
+    let moe_target = (900u64 << 20).max(slot_planes_bytes + (840 << 20));
+    let dyn_reserve = kv_bytes + pf_bytes + (175 << 20) + moe_target + gpu::DEVICE_KEEP;
     let reserve = opt.reserve.max(dyn_reserve);
     let (dw, _) = engine::weights::load(&g, &w.model, reserve).map_err(failure)?;
     let mut dec = match Decoder::with_vision(
@@ -164,7 +178,7 @@ fn serve(
         w.cfg.rope_freq_base as f32,
         false,
         opt.kv_q8,
-        engine::attn::kv_hot(opt.ctx, opt.kv_q8),
+        hot,
         opt.vision.is_some(),
     ) {
         Ok(d) => d,

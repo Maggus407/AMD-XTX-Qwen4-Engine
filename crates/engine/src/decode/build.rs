@@ -212,6 +212,10 @@ impl<'g> Decoder<'g> {
         let mut caches = Vec::new();
         let mut hosts = Vec::new();
         let mut slotbufs = Vec::new();
+        let has_host_moe = (0..N_LAYER).any(|il| {
+            w.get(&format!("blk.{il}.ffn_gate_exps.weight"))
+                .is_some_and(|t| t.heap == Heap::Host)
+        });
         // one cache: its block on the card and, tiered, its host block
         let mut cache = |caches: &mut Vec<Buffer>| -> Result<AttnCache> {
             let b = gpu.buffer(Heap::Device, AttnCache::bytes_hot(ctx, kv_q8, hot))?;
@@ -223,6 +227,7 @@ impl<'g> Decoder<'g> {
                 host: 0,
                 slots: kv_slots,
                 slot: 0,
+                slot_planes: 0,
             };
             caches.push(b);
             if hot < ctx {
@@ -231,7 +236,12 @@ impl<'g> Decoder<'g> {
                 hosts.push(h);
             }
             if kv_slots != 0 {
-                let sb = gpu.buffer(Heap::Device, AttnCache::slot_bytes(ctx, kv_q8, kv_slots))?;
+                let sz = if has_host_moe {
+                    AttnCache::slot_head_bytes(ctx, kv_slots)
+                } else {
+                    AttnCache::slot_bytes(ctx, kv_q8, kv_slots)
+                };
+                let sb = gpu.buffer(Heap::Device, sz)?;
                 c.slot = sb.addr;
                 slotbufs.push(sb);
             }
@@ -268,7 +278,7 @@ impl<'g> Decoder<'g> {
             x.addr
         };
         let mcache = cache(&mut caches)?;
-        let mtp = Mtp {
+        let mut mtp = Mtp {
             eh_ty: eh.ty,
             eh: eh.addr,
             enorm: f32v("blk.40.nextn.enorm.weight", 2048),
@@ -314,7 +324,43 @@ impl<'g> Decoder<'g> {
         } else {
             460 << 20
         };
-        let moe_cache = crate::moe_cache::MoeCache::new(gpu, w, &mut layers, pf_head)?;
+        let kv_planes_per = if has_host_moe && kv_slots != 0 {
+            AttnCache::slot_planes_bytes(kv_q8, kv_slots).next_multiple_of(256)
+        } else {
+            0
+        };
+        let kv_planes_total = 11 * kv_planes_per;
+        let moe_cache =
+            crate::moe_cache::MoeCache::new(gpu, w, &mut layers, pf_head, kv_planes_total)?;
+        if kv_planes_total > 0 {
+            if let Some(ref mc) = moe_cache {
+                let base = mc.kv_planes_base();
+                let mut idx = 0u64;
+                for l in &mut layers {
+                    if let Mixer::Attn(_, ref mut c) = l.mixer {
+                        c.slot_planes = base + idx * kv_planes_per;
+                        idx += 1;
+                    }
+                }
+                mtp.cache.slot_planes = base + idx * kv_planes_per;
+            } else {
+                // MoeCache was skipped (too few slots); fall back to dedicated full slotbufs.
+                for b in slotbufs.drain(..) {
+                    gpu.free(b);
+                }
+                let full_sz = AttnCache::slot_bytes(ctx, kv_q8, kv_slots);
+                for l in &mut layers {
+                    if let Mixer::Attn(_, ref mut c) = l.mixer {
+                        let sb = gpu.buffer(Heap::Device, full_sz)?;
+                        c.slot = sb.addr;
+                        slotbufs.push(sb);
+                    }
+                }
+                let sb = gpu.buffer(Heap::Device, full_sz)?;
+                mtp.cache.slot = sb.addr;
+                slotbufs.push(sb);
+            }
+        }
         let mut d = Decoder {
             mpos,
             mpos_tail: (0, 0),

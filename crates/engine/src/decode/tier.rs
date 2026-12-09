@@ -94,6 +94,7 @@ impl<'g> Decoder<'g> {
             host: 0,
             slots: self.kv_slots,
             slot: 0,
+            slot_planes: 0,
         }
     }
 
@@ -159,6 +160,11 @@ impl<'g> Decoder<'g> {
         if shallow != a.shallow {
             a.shallow = shallow;
             self.rerecord_all()?;
+        }
+        if let Some(mc) = self.moe_cache.as_mut()
+            && mc.kv_active() != !shallow
+        {
+            mc.set_kv_active(!shallow);
         }
         if self.kv_slots != 0 {
             // A slot holds a block of the sequence it was filled on. Blocks get slots only when they are

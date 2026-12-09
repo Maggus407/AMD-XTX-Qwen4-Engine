@@ -11,6 +11,9 @@
 //! position where the two disagree, and the mean NLL of the true next token under both with the paired
 //! difference b − a ± its standard error. `--worst N` lists the N positions of the largest KL of the first
 //! pair that has the engine, with what every system predicts there.
+//! `--flips` (TODO F17) adds one table per pair: top-1 flips by a's top-2 margin (< 0.5, 0.5–1, 1–2, > 2
+//! logits; a flip at a small margin is a near-tie, one at a large margin changes what is generated), each
+//! with the positions a has at that margin, worst KL and Δ NLL, per set and pooled over the scored positions.
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
@@ -85,6 +88,43 @@ struct Agg {
 }
 
 impl Agg {
+    /// `--flips`: n | flips / positions per margin bin of a | worst KL | Δ NLL ± SE.
+    fn flips(&self) -> String {
+        const EDGES: [f64; 5] = [0.0, 0.5, 1.0, 2.0, f64::INFINITY];
+        let n = self.rows.len() as f64;
+        let bins: Vec<String> = EDGES
+            .windows(2)
+            .map(|e| {
+                let at = self
+                    .rows
+                    .iter()
+                    .filter(|(_, r)| r.margin >= e[0] && r.margin < e[1]);
+                let (flip, all) = at.fold((0, 0), |a, (_, r)| (a.0 + !r.same as usize, a.1 + 1));
+                format!("{flip:4} / {all:<5}")
+            })
+            .collect();
+        let flips = self.rows.iter().filter(|(_, r)| !r.same).count();
+        let worst = self.rows.iter().map(|(_, r)| r.kl).fold(0f64, f64::max);
+        let d = self
+            .rows
+            .iter()
+            .map(|(_, r)| r.nll_b - r.nll_a)
+            .sum::<f64>()
+            / n;
+        let var = self
+            .rows
+            .iter()
+            .map(|(_, r)| (r.nll_b - r.nll_a - d).powi(2))
+            .sum::<f64>()
+            / (n - 1.0);
+        format!(
+            "{:5} | {flips:4} ({:4.2} %) | {} | {worst:5.2} | {d:+.4} ± {:.4}",
+            self.rows.len(),
+            100.0 * flips as f64 / n,
+            bins.join(" | "),
+            (var / n).sqrt()
+        )
+    }
     fn line(&self) -> String {
         let n = self.rows.len() as f64;
         let mean = |f: &dyn Fn(&Row) -> f64| self.rows.iter().map(|(_, r)| f(r)).sum::<f64>() / n;
@@ -122,6 +162,8 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let arg = |k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].clone());
     let worst: usize = arg("--worst").map_or(0, |v| v.parse().unwrap());
+    let flips = a.iter().any(|x| x == "--flips");
+    let mut per_set: Vec<(String, String, Agg)> = Vec::new();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../refs/q91b");
     let default_pairs =
         "lcpu:lvk,lvk:eq8,lvk:ef16,lcpu:eq8,ef16:eq8,oracle:lcpu,oracle:lvk,oracle:eq8,oracle:ef16";
@@ -322,10 +364,18 @@ fn main() {
                     }
                     .line()
                 );
+                per_set.push((
+                    key.clone(),
+                    format!("{name}{part} [assistant turns]"),
+                    Agg {
+                        rows: inside.clone(),
+                    },
+                ));
                 all.entry(key.clone()).or_default().rows.extend(inside);
                 other.entry(key).or_default().rows.extend(outside);
             } else {
                 println!("{name}{part} | {key} | {}", agg.line());
+                per_set.push((key.clone(), format!("{name}{part}"), agg.clone()));
                 all.entry(key).or_default().rows.extend(agg.rows.clone());
             }
             if worst > 0 && !listed && (pa.starts_with('e') || pb.starts_with('e')) {
@@ -371,6 +421,20 @@ fn main() {
     for key in &order {
         if let Some(o) = other.get(key) {
             println!("ALL (other turns) | {key} | {}", o.line());
+        }
+    }
+    if flips {
+        for key in &order {
+            println!(
+                "\nflips of {key} (b's top-1 differs from a's), by a's top-2 margin in logits"
+            );
+            println!(
+                "set | n | flips | < 0.5: flips / positions | 0.5–1 | 1–2 | > 2 | worst KL | Δ NLL (b − a) ± SE"
+            );
+            for (_, set, agg) in per_set.iter().filter(|(k, _, _)| k == key) {
+                println!("{set} | {}", agg.flips());
+            }
+            println!("ALL (plain text + assistant turns) | {}", all[key].flips());
         }
     }
 }

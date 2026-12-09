@@ -8,7 +8,8 @@
 //! <tool_call>\n<function=NAME>\n(<parameter=ARG>\nVALUE\n</parameter>\n)*</function>\n</tool_call>
 //! ```
 //! with its arguments as a JSON object: the value of a parameter the tool's schema types as a string is
-//! taken as it stands, any other value is read as JSON (and kept as a string if it is none). A call is
+//! taken as it stands, any other value is read as JSON (Python's `True` / `False` / `None` as JSON's;
+//! kept as a string if it is none). A call is
 //! held back until its end tag and given out whole, or — [`TextStream::incremental`], for streaming
 //! answers — given out in pieces as it arrives (`call.rs`). Reasoning and content lose the whitespace around
 //! them (the chat template trims both when it renders the turn as history, so what the client sends

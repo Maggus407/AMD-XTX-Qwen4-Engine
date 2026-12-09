@@ -220,6 +220,20 @@ impl Prefill {
                     gpu.kernel("gemm_exp_q5_k", kernels::GEMM_EXP_Q5_K, 32, &[expert])?,
                 ),
             ],
+            exp1: if split && (mixer::single_role("exp_gu") || mixer::single_role("exp_down")) {
+                vec![
+                    (
+                        GgmlType::IQ4_XS,
+                        gpu.kernel("gemm_exp_iq4_xs", kernels::GEMM_EXP_IQ4_XS, 32, &[0])?,
+                    ),
+                    (
+                        GgmlType::Q4_K,
+                        gpu.kernel("gemm_exp_q4_k", kernels::GEMM_EXP_Q4_K, 32, &[0])?,
+                    ),
+                ]
+            } else {
+                Vec::new()
+            },
             exp_int: (split && !std::env::var("PF_INT2").is_ok_and(|v| v == "0"))
                 .then(|| {
                     Ok(ExpInt {
@@ -276,7 +290,7 @@ impl Prefill {
         if let Some(k) = self.mtp_in_batch {
             gpu.destroy_kernel(k);
         }
-        for (_, k) in self.exp {
+        for (_, k) in self.exp.into_iter().chain(self.exp1) {
             gpu.destroy_kernel(k);
         }
         if let Some(e) = self.exp_int {

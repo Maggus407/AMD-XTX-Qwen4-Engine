@@ -1,6 +1,6 @@
 [package]
 name = "gpu"
-description = "Vulkan compute layer for the RX 7900 XTX: device, heaps and arenas, staging, BDA kernels, recorder with timestamps"
+description = "Vulkan compute layer for RDNA3 Radeon cards (developed on the RX 7900 XTX): device, heaps and arenas, staging, BDA kernels, recorder with timestamps"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

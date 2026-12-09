@@ -135,6 +135,9 @@ pub struct Gemm {
     /// Split operands (`inc/f16split.glsl`): hi + lo / 4096 for weights and activations, 3 products.
     pub split: bool,
     pub(crate) correction: std::cell::Cell<Correction>,
+    /// Experiments (TODO F18): the next products of a split GEMM keep the hi parts only — one product
+    /// on 11-bit operands, i.e. single f16 for that product while the others stay split.
+    pub(crate) hi_only: std::cell::Cell<bool>,
 }
 
 impl Gemm {
@@ -177,6 +180,7 @@ impl Gemm {
             tile_override: std::cell::Cell::new(None),
             split,
             correction: std::cell::Cell::new(Correction::Both),
+            hi_only: std::cell::Cell::new(false),
         })
     }
 
@@ -314,11 +318,12 @@ impl Gemm {
         let (m, np) = (pad(rows), pad(n));
         assert!(segs == 1 || c_seg as u64 >= (np as u64 - 1) * c_stride as u64 + m as u64);
         assert!(c_stride >= m, "c_stride {c_stride} < padded rows {m}");
+        let split = self.split && !self.hi_only.get();
         let (tm, tn) = self
             .tile_override
             .get()
-            .unwrap_or_else(|| wave_tile(m * segs, np, self.split));
-        let correction = self.correction.get().specialization(self.split);
+            .unwrap_or_else(|| wave_tile(m * segs, np, split));
+        let correction = self.correction.get().specialization(split);
         let shape = MulVariant { tm, tn, correction };
         let mut ks = self.mul.borrow_mut();
         let idx = match ks.iter().position(|e| e.0 == shape) {

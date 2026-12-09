@@ -143,15 +143,90 @@ pub(super) fn collect(
     Ok(images)
 }
 
-/// Replaces the k-th `<|image_pad|>` of `ids` by the cells of the k-th image.
+/// The token's text. A request may hold it as text — a file about this very format, read by a tool —
+/// and then it is a plain token, as in llama.cpp (mtmd splits the prompt at its own media marker and
+/// tokenizes the text between with special tokens). Before 2026-12-09 such a request was refused,
+/// which ended G2's second session at the first source file that names the token.
+const PAD: &str = "<|image_pad|>";
+
+/// Tells the template's pads (one per image part) from pads typed as text: the request's strings are
+/// rendered with a stand-in for the token's text, so every `<|image_pad|>` of the rendered prompt is
+/// the template's; [`Shield::lift`] then puts the text back and says which pad is which.
+pub(super) struct Shield {
+    /// A text that no string of the request holds.
+    stand_in: String,
+}
+
+fn any_string(v: &Value, f: &mut impl FnMut(&str) -> bool) -> bool {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter().any(|x| any_string(x, f)),
+        Value::Object(o) => o.iter().any(|(k, x)| f(k) || any_string(x, f)),
+        _ => false,
+    }
+}
+
+impl Shield {
+    /// `None` when no string of the messages and tools holds the token's text (nearly every request:
+    /// nothing is copied then).
+    pub(super) fn of(msgs: &[Value], tools: Option<&Value>) -> Option<Shield> {
+        let all = || msgs.iter().chain(tools);
+        if !all().any(|v| any_string(v, &mut |s| s.contains(PAD))) {
+            return None;
+        }
+        let stand_in = (0..)
+            .map(|n| format!("<|text_image_pad_{n}|>"))
+            .find(|c| !all().any(|v| any_string(v, &mut |s| s.contains(c.as_str()))))
+            .unwrap();
+        Some(Shield { stand_in })
+    }
+
+    pub(super) fn text(&self, s: &str) -> String {
+        s.replace(PAD, &self.stand_in)
+    }
+
+    /// `v` with the stand-in in every string and key.
+    pub(super) fn value(&self, v: &Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(self.text(s)),
+            Value::Array(a) => Value::Array(a.iter().map(|x| self.value(x)).collect()),
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .map(|(k, x)| (self.text(k), self.value(x)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// Puts the token's text back into the rendered `prompt`; per pad of the prompt, in order: is
+    /// it the template's (an image part)? Without a shield every pad is.
+    pub(super) fn lift(shield: Option<&Shield>, prompt: &mut String) -> Vec<bool> {
+        let Some(sh) = shield else {
+            return vec![true; prompt.matches(PAD).count()];
+        };
+        let mut at: Vec<(usize, bool)> =
+            prompt.match_indices(PAD).map(|(i, _)| (i, true)).collect();
+        at.extend(prompt.match_indices(&sh.stand_in).map(|(i, _)| (i, false)));
+        at.sort_unstable();
+        *prompt = prompt.replace(&sh.stand_in, PAD);
+        at.into_iter().map(|(_, template)| template).collect()
+    }
+}
+
+/// Replaces the pads of `ids` that the template wrote (`template[k]` for the k-th pad) by the cells
+/// of the images, in order; a pad typed as text stays one token.
 pub(super) fn expand(
     ids: Vec<u32>,
     images: Vec<(prep::Pixels, u64)>,
+    template: &[bool],
 ) -> Result<(Vec<u32>, Vec<ImageInput>), ApiError> {
     let pads = ids.iter().filter(|&&t| t == IMAGE_PAD).count();
-    if pads != images.len() {
+    let slots = template.iter().filter(|&&t| t).count();
+    if pads != template.len() || slots != images.len() {
         return Err(ApiError::bad(format!(
-            "the prompt holds {pads} <|image_pad|> tokens for {} images: the token must not appear in text",
+            "the prompt holds {pads} <|image_pad|> tokens ({} in its text, {slots} of them for image parts) for {} images",
+            template.len(),
             images.len()
         )));
     }
@@ -162,8 +237,9 @@ pub(super) fn expand(
     let mut out = Vec::with_capacity(ids.len() + extra);
     let mut inputs = Vec::with_capacity(images.len());
     let mut images = images.into_iter();
+    let mut template = template.iter();
     for t in ids {
-        if t == IMAGE_PAD {
+        if t == IMAGE_PAD && *template.next().unwrap() {
             let (px, id) = images.next().unwrap();
             let n = px.grid.tokens() as usize;
             inputs.push(ImageInput {
@@ -189,5 +265,32 @@ mod tests {
         assert_eq!(base64("aGVs\nbG8").unwrap(), b"hello");
         assert_eq!(base64("-_8=").unwrap(), [0xfb, 0xff]);
         assert!(base64("a*b").is_none());
+    }
+
+    #[test]
+    fn shield_tells_text_pads_from_the_templates() {
+        let plain = [serde_json::json!({"role": "user", "content": "hi"})];
+        assert!(Shield::of(&plain, None).is_none());
+        let mut p = format!("a{PAD}b{PAD}");
+        assert_eq!(Shield::lift(None, &mut p), [true, true]);
+        // the first stand-in is taken by the request itself
+        let msgs = [
+            serde_json::json!({"role": "tool", "content": [{"type": "text",
+            "text": format!("x {PAD} <|text_image_pad_0|> {PAD}")}], format!("k{PAD}"): 1}),
+        ];
+        let sh = Shield::of(&msgs, None).unwrap();
+        assert_eq!(sh.stand_in, "<|text_image_pad_1|>");
+        let v = sh.value(&msgs[0]);
+        assert!(!v.to_string().contains(PAD));
+        // as a template would write it: an image part, the text, another image part
+        let text = v["content"][0]["text"].as_str().unwrap();
+        let mut p = format!("<|vision_start|>{PAD}<|vision_end|>{text}{PAD}!");
+        assert_eq!(Shield::lift(Some(&sh), &mut p), [true, false, false, true]);
+        assert_eq!(
+            p,
+            format!("<|vision_start|>{PAD}<|vision_end|>x {PAD} <|text_image_pad_0|> {PAD}{PAD}!")
+        );
+        let tools = serde_json::json!([{"function": {"description": PAD}}]);
+        assert!(Shield::of(&plain, Some(&tools)).is_some());
     }
 }

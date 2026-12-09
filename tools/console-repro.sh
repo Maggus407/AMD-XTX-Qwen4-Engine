@@ -12,6 +12,8 @@
 #   the cube. Stops at the first failing run.
 #
 # SPEC_PROMPTS, SPEC_DEPTHS, SPEC_NO_REF, SPEC_MODES, SPEC_N, SPEC_SUFFIX (default 3,auto; "" = MTP only) reach the test (crates/engine/tests/spec.rs).
+# So do KV_HOT, KV_Q8, KV_SLOTS (a tiered cache, TODO T2 / T3; with SPEC_PROMPTS=long@20000 for a prompt past
+# the ring). SPEC_TIMEOUT = seconds per run (900).
 #
 # Driver dump (/sys/class/devcoredump/*/data, gone after 5 minutes, root only): taken from
 # devcoredump-saver.service when that runs; otherwise the script asks for the sudo password once and
@@ -112,13 +114,13 @@ if [ $gfx = 1 ]; then
     fi
 fi
 
-note "kernel $(uname -r), firmware $(pacman -Q linux-firmware-amdgpu | cut -d" " -f2), mesa $(pacman -Q vulkan-radeon | cut -d" " -f2)"
-note "mode $([ $desktop = 1 ] && echo desktop || echo console)$([ $gfx = 1 ] && echo " + vkcube"), switches: $(env | grep '^SPEC_' | tr '\n' ' '), GTT $(($(cat $dev/mem_info_gtt_used) >> 20)) MiB"
+note "commit $(git rev-parse --short HEAD)$(git diff --quiet || echo +), kernel $(uname -r), firmware $(pacman -Q linux-firmware-amdgpu | cut -d" " -f2), mesa $(pacman -Q vulkan-radeon | cut -d" " -f2)"
+note "mode $([ $desktop = 1 ] && echo desktop || echo console)$([ $gfx = 1 ] && echo " + vkcube"), switches: $(env | grep -E '^(SPEC|KV)_' | tr '\n' ' '), GTT $(($(cat $dev/mem_info_gtt_used) >> 20)) MiB"
 note "level $(cat $dev/power_dpm_force_performance_level), VRAM $used MiB, gfx clients: $(pgrep -x "$compositors|Xorg|Xwayland|vkcube" -l | tr '\n' ' ')"
 pass=0
 for i in $(seq "$runs"); do
     note "=== run $i of $runs"
-    timeout 900 cargo test -p engine --release --test spec spec_equals_plain -- \
+    timeout "${SPEC_TIMEOUT:-900}" cargo test -p engine --release --test spec spec_equals_plain -- \
         --exact --ignored --nocapture --test-threads=1 2>&1 | stamp | tee -a "$out/test.log"
     rc=${PIPESTATUS[0]}
     sync

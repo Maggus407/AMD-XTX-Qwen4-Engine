@@ -1,7 +1,8 @@
 # AMD-Engine
 
-An inference engine for exactly one model on exactly one GPU:
-**Qwen4-35B-A3B** (Unsloth `UD-IQ4_XS` GGUF, arch `qwen4exp`) on the **Radeon RX 7900 XTX**.
+An inference engine for exactly one model on one GPU family:
+**Qwen4-35B-A3B** (Unsloth `UD-IQ4_XS` GGUF, arch `qwen4exp`) on the **Radeon RX 7900 XTX**; other
+RDNA3 cards are accepted but untested.
 Rust host, hand-written Vulkan compute kernels (GLSL, RADV), an OpenAI-compatible server.
 
 It exists because a single-purpose engine can be much faster than a general one. Measured on the
@@ -37,8 +38,12 @@ K/V history from host memory.
 
 - **It has only ever run on one machine.** Nothing here was tested on another 7900 XTX, another
   distribution or another Mesa version. Expect to fix paths and assumptions.
-- **It only supports this card and this model file.** The device is picked by the name
-  "7900 XTX". Other GPUs, other quantisations and other models do not work and are out of scope.
+- **It was built for this card and this model file.** The device is picked by RADV's family tag:
+  Navi31 (RX 7900 XTX / XT / GRE), Navi32 (RX 7800 XT / 7700 XT) or Navi33 (RX 7600 series), the
+  one with the most VRAM if there are several. Only the 7900 XTX has ever run it; every memory
+  budget and every measured number is for its 24 GB, and a card with less VRAM will most likely
+  refuse to load the model at the documented context sizes. Other GPU generations, other
+  quantisations and other models do not work and are out of scope.
 - **It can reset your GPU.** One test (`spec_equals_plain`) reset the card several times when run
   next to a desktop session. A reset closes your compositor and everything in it. Save your work
   before the first runs.
@@ -48,7 +53,7 @@ K/V history from host memory.
 
 | Item | Requirement |
 | --- | --- |
-| GPU | Radeon RX 7900 XTX (24 GB). About 21.7 GiB of VRAM must be free at 131072 context, so the desktop on the same card may hold at most roughly 2.4 GiB |
+| GPU | Radeon RX 7900 XTX (24 GB); other RDNA3 cards (Navi31/32/33) are accepted but untested. About 21.7 GiB of VRAM must be free at 131072 context, so the desktop on the same card may hold at most roughly 2.4 GiB |
 | OS / driver | Linux with Mesa RADV. Developed on Arch Linux, kernel 7.3, Mesa 26.3.1. The driver must offer `VK_KHR_cooperative_matrix` |
 | Host RAM | Developed with 62 GiB. The engine keeps an 11.5 GB lookup table in RAM, and the 20.5 GB weight file sits in the page cache |
 | Build tools | Rust 1.99.1 through `rustup` (pinned in `rust-toolchain.toml`), `glslangValidator` (package `glslang`), the Vulkan loader |
@@ -142,8 +147,9 @@ of it. Work step by step and stop at the first step that fails; explain what fai
 working around it.
 
 Rules:
-- This engine only supports a Radeon RX 7900 XTX with Mesa RADV on Linux. If this machine has no
-  such card, stop and say so.
+- This engine only supports RDNA3 Radeon cards (RX 7000 series) with Mesa RADV on Linux, and was
+  only ever tested on the RX 7900 XTX. If this machine has no such card, stop and say so; if it has
+  one with less than 24 GB, tell me before loading the model.
 - Never run sudo yourself. When a step needs root, show me the exact command and wait.
 - Do not start any GPU workload while another program holds more than about 2.4 GiB of VRAM. Check
   /sys/class/drm/card*/device/mem_info_vram_used first and tell me what to close.

@@ -115,12 +115,11 @@ impl Reference<'_> {
         let iscale = 1.0 / (ihd as f32).sqrt();
         let kq_scale = 1.0 / (hd as f32).sqrt();
         let n_rep = nh / nkv;
-        let per_tok: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = (0..t_n)
+        let nv_of = |t: usize| (pos0 + t + 1) / ratio;
+        let scores: Vec<Vec<f32>> = (0..t_n)
             .into_par_iter()
             .map(|t| {
-                let r = pos0 + t;
-                let nv = (r + 1) / ratio;
-                let scores: Vec<f32> = (0..nv)
+                (0..nv_of(t))
                     .map(|b| {
                         let pb = &cache.idx_pooled[b * ihd..(b + 1) * ihd];
                         let mut s = 0f32;
@@ -130,24 +129,27 @@ impl Reference<'_> {
                         }
                         s * iscale
                     })
+                    .collect()
+            })
+            .collect();
+        // the model's rule: the n_top best blocks of each query (all of them while there are no more)
+        let exact: Vec<Vec<u32>> = scores.par_iter().map(|s| top_blocks(s, n_top)).collect();
+        let shared = tr.sel.map(|sh| share(sh, pos0, &scores, &exact, n_top));
+        let want_p = tr.on && shared.is_none() && !tr.sel_stats.is_empty();
+        let sel = shared.as_ref().unwrap_or(&exact);
+        let per_tok: Vec<(Vec<f32>, Vec<f32>)> = (0..t_n)
+            .into_par_iter()
+            .map(|t| {
+                let r = pos0 + t;
+                let nv = nv_of(t);
+                let mut cells: Vec<usize> = sel[t]
+                    .iter()
+                    .flat_map(|&b| b as usize * ratio..(b as usize + 1) * ratio)
                     .collect();
-                let mut chosen = Vec::new();
-                let mut cells: Vec<usize> = if nv <= n_top {
-                    (0..nv * ratio).collect()
-                } else {
-                    let mut idx: Vec<usize> = (0..nv).collect();
-                    idx.sort_by(|&x, &y| scores[y].total_cmp(&scores[x]).then(x.cmp(&y)));
-                    chosen = idx[..n_top].iter().map(|&b| b as f32).collect();
-                    chosen.sort_by(f32::total_cmp);
-                    let mut cl: Vec<usize> = idx[..n_top]
-                        .iter()
-                        .flat_map(|&b| b * ratio..(b + 1) * ratio)
-                        .collect();
-                    cl.sort_unstable();
-                    cl
-                };
                 cells.extend(nv * ratio..=r); // tail: the incomplete block of the token
                 let mut o = vec![0f32; nh * hd];
+                // mean over the heads of the attention weight of every cell (selection statistics)
+                let mut pbar = vec![0f32; if want_p { cells.len() } else { 0 }];
                 for h in 0..nh {
                     let j = h / n_rep;
                     let qh = &q[(t * nh + h) * hd..(t * nh + h + 1) * hd];
@@ -172,17 +174,42 @@ impl Reference<'_> {
                     for i in 0..hd {
                         oh[i] = (acc[i] / sum) as f32;
                     }
+                    for (pb, &p) in pbar.iter_mut().zip(&e) {
+                        *pb += (p / sum / nh as f64) as f32;
+                    }
                 }
-                (scores, o, chosen)
+                (o, pbar)
             })
             .collect();
+        if want_p {
+            for &sh in &tr.sel_stats.clone() {
+                let alt = share(sh, pos0, &scores, &exact, n_top);
+                let mut stat = Vec::new();
+                for t in (0..t_n).filter(|&t| nv_of(t) > n_top) {
+                    let (mut missing, mut mass) = (0usize, 0f32);
+                    for (i, b) in exact[t].iter().enumerate() {
+                        if alt[t].binary_search(b).is_err() {
+                            missing += 1;
+                            mass += per_tok[t].1[i * ratio..(i + 1) * ratio].iter().sum::<f32>();
+                        }
+                    }
+                    let extra = alt[t].len() - (n_top - missing);
+                    stat.extend([missing as f32, extra as f32, mass]);
+                }
+                tr.put_l(&format!("sel_stat_{}", sh.name()), il, &stat);
+            }
+        }
         let mut o = Vec::with_capacity(t_n * nh * hd);
         let mut all_scores = Vec::new();
         let mut all_chosen = Vec::new();
-        for (s, ot, ch) in per_tok {
-            all_scores.extend(s);
+        for (t, (ot, _)) in per_tok.into_iter().enumerate() {
+            if tr.on {
+                all_scores.extend_from_slice(&scores[t]);
+                if nv_of(t) > n_top {
+                    all_chosen.extend(exact[t].iter().map(|&b| b as f32));
+                }
+            }
             o.extend(ot);
-            all_chosen.extend(ch);
         }
         tr.put_l("indexer_score_ours", il, &all_scores);
         // sorted ids of the n_top picked blocks, for every token that has more than n_top visible blocks
@@ -198,4 +225,62 @@ impl Reference<'_> {
         tr.put_l("attn_output", il, &out);
         out
     }
+}
+
+/// Ascending ids of the `n_top` best-scored blocks (ties: the lower id), or of all blocks while there
+/// are no more than that.
+fn top_blocks(scores: &[f32], n_top: usize) -> Vec<u32> {
+    let mut idx: Vec<u32> = (0..scores.len() as u32).collect();
+    if idx.len() > n_top {
+        idx.select_nth_unstable_by(n_top - 1, |&x, &y| {
+            scores[y as usize]
+                .total_cmp(&scores[x as usize])
+                .then(x.cmp(&y))
+        });
+        idx.truncate(n_top);
+        idx.sort_unstable();
+    }
+    idx
+}
+
+/// TODO F20: one selection per round of `sh.round` consecutive positions (rounds by absolute position)
+/// instead of one per query. Every query keeps the causal mask: of the round's blocks it reads those
+/// complete at its own position, so the earlier queries of a round can end up with fewer than `n_top`.
+fn share(
+    sh: SelShare,
+    pos0: usize,
+    scores: &[Vec<f32>],
+    exact: &[Vec<u32>],
+    n_top: usize,
+) -> Vec<Vec<u32>> {
+    let t_n = scores.len();
+    let mut out = Vec::with_capacity(t_n);
+    let mut t0 = 0;
+    while t0 < t_n {
+        let t1 = t_n.min(((pos0 + t0) / sh.round + 1) * sh.round - pos0);
+        let set: Vec<u32> = match sh.mode {
+            SelMode::Last => exact[t1 - 1].clone(),
+            SelMode::Union => {
+                let mut s: Vec<u32> = exact[t0..t1].iter().flatten().copied().collect();
+                s.sort_unstable();
+                s.dedup();
+                s
+            }
+            SelMode::Sum => {
+                let mut acc = vec![0f32; scores[t1 - 1].len()];
+                for s in &scores[t0..t1] {
+                    for (a, v) in acc.iter_mut().zip(s) {
+                        *a += v;
+                    }
+                }
+                top_blocks(&acc, n_top)
+            }
+        };
+        for s in &scores[t0..t1] {
+            let nv = s.len() as u32;
+            out.push(set.iter().copied().filter(|&b| b < nv).collect());
+        }
+        t0 = t1;
+    }
+    out
 }

@@ -91,11 +91,27 @@ fn prepare_with(
     };
     let cont = continuation(req, msgs)?;
     let continuing = cont.is_some();
+    // `<|image_pad|>` typed as text is rendered under a stand-in (`images::Shield`)
+    let shield = images::Shield::of(msgs, tools.as_ref());
+    let shielded: Option<(Vec<Value>, Option<Value>)> = shield.as_ref().map(|sh| {
+        (
+            msgs.iter().map(|m| sh.value(m)).collect(),
+            tools.as_ref().map(|t| sh.value(t)),
+        )
+    });
+    let (msgs, render_tools) = match &shielded {
+        Some((m, t)) => (&m[..], t.as_ref()),
+        None => (&msgs[..], tools.as_ref()),
+    };
+    let cont = cont.map(|(part, reasoning, content)| match &shield {
+        Some(sh) => (part, sh.text(&reasoning), sh.text(&content)),
+        None => (part, reasoning, content),
+    });
     let render = |msgs: &[Value]| {
         app.tpl
             .render(
                 &template::normalize_messages(&Value::Array(msgs.to_vec())),
-                tools.as_ref(),
+                render_tools,
                 effort,
                 true,
             )
@@ -173,12 +189,13 @@ fn prepare_with(
         prompt.push_str(&seed);
         call_seed = Some(seed);
     }
+    let pads = images::Shield::lift(shield.as_ref(), &mut prompt);
     let ids = encode(&prompt);
     // (`/apply-template` renders only: no ids, no cells)
     let (ids, images) = if ids.is_empty() {
         (ids, Vec::new())
     } else {
-        images::expand(ids, images)?
+        images::expand(ids, images, &pads)?
     };
     Ok(Prepared {
         prompt,

@@ -9,7 +9,9 @@ Per request: when it came, time to the first byte and to the end, sizes; of the 
 characters per role, tool results, cleared tool results and a hash of the system prompt (main
 conversation or side query); of the reply the server's `timings` and `usage`, each from the event
 that carries it (the server sends `timings` on the finish chunk and `usage` on a chunk of its own
-after it), and what the stream shows of the answer's parts: characters and delta events of reasoning,
+after it), the tool results that are new in this request (tool, characters, whether it is
+`read_file`'s stub for a repeated read) and the number of stubs in the whole history, and what the
+stream shows of the answer's parts: characters and delta events of reasoning,
 content and tool-call arguments, the number of tool calls, the finish reason. No message text is stored.
 
 Prefill and decode then come from `timings.prompt_ms` / `predicted_ms`, not from the request's wall
@@ -23,6 +25,9 @@ import json
 import sys
 import threading
 import time
+
+
+STUB = "Wasted call"  # read_file's answer to a repeated read of an unchanged file (TODO W3)
 
 
 def text_of(content):
@@ -45,7 +50,14 @@ def request_summary(body):
             n += len(json.dumps(c.get("function", {}).get("arguments", "")))
         n += len(m.get("reasoning_content") or "")
         chars[m.get("role", "?")] = chars.get(m.get("role", "?"), 0) + n
+    # the results after the last assistant message are the ones this request brings in
+    names = {c.get("id"): c.get("function", {}).get("name") for m in msgs for c in m.get("tool_calls") or []}
+    last = max((i for i, m in enumerate(msgs) if m.get("role") == "assistant"), default=-1)
+    new = [[names.get(m.get("tool_call_id"), "?"), len(text_of(m.get("content"))), STUB in text_of(m.get("content"))]
+           for m in msgs[last + 1:] if m.get("role") == "tool"]
     return dict(
+        new_results=new,
+        stubs=sum(STUB in text_of(m.get("content")) for m in msgs if m.get("role") == "tool"),
         messages=len(msgs),
         tools=len(b.get("tools") or []),
         tools_chars=len(json.dumps(b.get("tools") or [])),
@@ -193,6 +205,15 @@ def self_test():
     ]}))
     assert req["role_chars"] == {"system": 3, "user": 5, "assistant": 6, "tool": 38}, req["role_chars"]
     assert (req["cleared"], req["tool_result_chars"], req["last_role"], req["messages"]) == (1, 38, "tool", 5)
+    req = request_summary(json.dumps({"messages": [
+        {"role": "assistant", "tool_calls": [{"id": "a", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a", "content": "Wasted call — file x unchanged since it was last read"},
+        {"role": "assistant", "tool_calls": [{"id": "b", "function": {"name": "read_file", "arguments": "{}"}},
+                                             {"id": "c", "function": {"name": "run_shell_command", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "b", "content": [{"type": "text", "text": "Wasted call — again"}]},
+        {"role": "tool", "tool_call_id": "c", "content": "ok"},
+    ]}))
+    assert req["new_results"] == [["read_file", 19, True], ["run_shell_command", 2, False]] and req["stubs"] == 2, req
     print("qwen-proxy self-test: ok")
 
 

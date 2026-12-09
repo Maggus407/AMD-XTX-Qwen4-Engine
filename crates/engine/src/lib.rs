@@ -14,6 +14,7 @@ pub mod gemm;
 pub mod hc;
 pub mod matvec;
 pub mod moe;
+pub mod moe_cache;
 pub mod ple;
 pub mod sample;
 pub mod spec;

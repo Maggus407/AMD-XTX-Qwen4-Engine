@@ -93,11 +93,11 @@ enum Mixer {
     Attn(AttnW, AttnCache),
 }
 
-struct Layer {
+pub(crate) struct Layer {
     hc_attn: MixerW,
     hc_ffn: MixerW,
     mixer: Mixer,
-    moe: MoeW,
+    pub(crate) moe: MoeW,
 }
 
 struct Kernels {
@@ -173,9 +173,14 @@ struct Mtp {
     hc_attn: MixerW,
     hc_ffn: MixerW,
     attn: AttnW,
-    moe: MoeW,
+    pub(crate) moe: MoeW,
     head: MixerW,
     cache: AttnCache,
+}
+
+pub(super) struct SplitCmds<'g> {
+    pub(super) chunks: Vec<Commands<'g>>,
+    pub(super) layers: Vec<usize>,
 }
 
 pub struct Decoder<'g> {
@@ -271,6 +276,12 @@ pub struct Decoder<'g> {
     host: HostTimes,
     /// Expert-overlap telemetry ([`Decoder::set_expert_log`]); `None` = off.
     elog: Option<experts::ExpertLog<'g>>,
+    /// GPU MoE LRU cache for spilled (host-resident) layers; `None` = all layers resident.
+    pub(super) moe_cache: Option<crate::moe_cache::MoeCache>,
+    pub(super) cmd_split: Option<SplitCmds<'g>>,
+    pub(super) cmd_quiet_split: Option<SplitCmds<'g>>,
+    pub(super) cmd_win_split: [Option<(SplitCmds<'g>, u64)>; MAX_COLS],
+    pub(super) cmd_winq_split: [Option<(SplitCmds<'g>, u64)>; MAX_COLS],
 }
 
 /// Host time inside the decoder that [`gpu::HostClock`] does not show (TODO B4). Cumulative over the
@@ -325,6 +336,11 @@ impl<'g> Decoder<'g> {
         self.gpu.clock()
     }
 
+    /// Current GPU MoE LRU cache counters (`None` if all layers fit in VRAM).
+    pub fn moe_cache_stats(&self) -> Option<crate::moe_cache::MoeCacheStats> {
+        self.moe_cache.as_ref().map(|mc| mc.stats)
+    }
+
     pub fn destroy(mut self) {
         let g = self.gpu;
         self.cmd = None;
@@ -334,6 +350,13 @@ impl<'g> Decoder<'g> {
         self.cmd_winq = [None, None, None, None];
         self.cmd_flush = None;
         self.cmd_draft.clear();
+        self.cmd_split = None;
+        self.cmd_quiet_split = None;
+        self.cmd_win_split = [None, None, None, None];
+        self.cmd_winq_split = [None, None, None, None];
+        if let Some(mc) = self.moe_cache.take() {
+            mc.destroy(g);
+        }
         self.elog_destroy();
         g.free(self.step);
         if let Some(b) = self.mpos.take() {

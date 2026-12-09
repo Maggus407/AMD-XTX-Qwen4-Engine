@@ -136,6 +136,17 @@ impl<'g> Recorder<'g> {
     }
 
     pub fn copy(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, size: u64) {
+        self.copy_raw(src.buf, src_off, dst.buf, dst_off, size);
+    }
+
+    pub fn copy_raw(
+        &mut self,
+        src: vk::Buffer,
+        src_off: u64,
+        dst: vk::Buffer,
+        dst_off: u64,
+        size: u64,
+    ) {
         let region = vk::BufferCopy {
             src_offset: src_off,
             dst_offset: dst_off,
@@ -144,7 +155,7 @@ impl<'g> Recorder<'g> {
         unsafe {
             self.gpu
                 .device
-                .cmd_copy_buffer(self.cb, src.buf, dst.buf, &[region])
+                .cmd_copy_buffer(self.cb, src, dst, &[region])
         };
         self.after("copy");
     }

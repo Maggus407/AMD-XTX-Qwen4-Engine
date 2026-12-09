@@ -193,6 +193,222 @@ impl<'g> Decoder<'g> {
         Ok((r.finish()?, s.res[cur]))
     }
 
+    pub(super) fn record_window_split(
+        &self,
+        cols: u32,
+        quiet: bool,
+    ) -> Result<(SplitCmds<'g>, u64)> {
+        let mc = self.moe_cache.as_ref().unwrap();
+        let (k, s) = (&self.k, &self.ws);
+        let step = self.step.addr;
+        let base = self.wscratch.buffer.addr;
+        let mut chunks = Vec::with_capacity(mc.spilled.len() + 1);
+        let mut split_layers = Vec::with_capacity(mc.spilled.len());
+        let mut r: Recorder<'g> = if self.span && !self.timed {
+            self.gpu.record_span()?
+        } else {
+            self.gpu.record(self.timed)?
+        };
+        let plain = std::env::var("WIN_PLAIN").unwrap_or_default();
+        let plain = |f: &str| cols == 1 && plain.split(',').any(|x| x == f);
+        let on = |f: &str| self.records(f);
+        let (mut cur, mut m) = (0usize, 0usize);
+        let mut pending: Option<Combine> = None;
+        k.ple
+            .record_embed_cols(&mut r, &self.ple, step + STEP_WIN_TOK - 4, s.res[cur], cols);
+        r.barrier();
+        for (il, l) in self.layers.iter().enumerate() {
+            if il == 1 {
+                let c = pending.take().unwrap();
+                for col in 0..cols as u64 {
+                    k.hc.record_combine(
+                        &mut r,
+                        s.res[cur] + col * 8192 * 4,
+                        c.out + col * 2048 * 4,
+                        c.inj + col * 16,
+                    );
+                }
+                r.barrier();
+                if !on("ple") {
+                } else if plain("ple") {
+                    k.ple.record_ple(
+                        &mut r,
+                        &k.mv,
+                        &self.ple,
+                        &s.ple,
+                        self.eps,
+                        step + STEP_WIN_PLE,
+                        self.ple_win,
+                        s.res[cur],
+                    );
+                } else {
+                    k.ple.record_ple_window(
+                        &mut r,
+                        &k.mv,
+                        &self.ple,
+                        &s.ple,
+                        self.eps,
+                        step,
+                        step + STEP_WIN_PLE,
+                        self.ple_win,
+                        self.ple_store,
+                        s.res[cur],
+                        cols,
+                    );
+                }
+                r.barrier();
+            }
+            for side in 0..2 {
+                let mw = if side == 0 { &l.hc_attn } else { &l.hc_ffn };
+                if on("mixers") {
+                    self.record_mixer(
+                        &mut r,
+                        true,
+                        mw,
+                        s.res[cur],
+                        pending,
+                        s.res[1 - cur],
+                        s.mixed,
+                        s.inj[m % 2],
+                        cols,
+                    );
+                }
+                r.barrier();
+                cur = 1 - cur;
+                if side == 0 {
+                    match &l.mixer {
+                        Mixer::Gdn(..) if !on("gdn") => {}
+                        Mixer::Attn(..) if !on("attn") => {}
+                        Mixer::Gdn(w, st) if plain("gdn") => k
+                            .gdn
+                            .record(&mut r, &k.mv, w, &s.gdn, self.eps, *st, s.mixed, s.out),
+                        Mixer::Gdn(w, st) => k.gdn.record_window(
+                            &mut r,
+                            &k.mv,
+                            w,
+                            &s.gdn,
+                            self.eps,
+                            *st,
+                            self.gdn_stores[il].as_ref().unwrap(),
+                            step,
+                            s.mixed,
+                            s.out,
+                            cols,
+                        ),
+                        Mixer::Attn(w, c) => k.attn.record_cols(
+                            &mut r,
+                            &k.mv,
+                            w,
+                            &s.attn,
+                            c,
+                            self.eps,
+                            self.rope_base,
+                            step,
+                            s.mixed,
+                            s.out,
+                            cols,
+                        ),
+                    }
+                    r.barrier();
+                } else {
+                    let (routed, shared) = (on("moe") && on("routed"), on("moe") && on("shared"));
+                    if mc.spilled.contains(&il) {
+                        k.moe.record_route_and_shared(
+                            &mut r, &k.mv, &l.moe, &s.moe, s.mixed, cols, routed, shared,
+                        );
+                        r.copy(
+                            &self.wscratch.buffer,
+                            s.moe.ids - base,
+                            &mc.ids_bar,
+                            0,
+                            cols as u64 * 32,
+                        );
+                        r.barrier_host();
+                        chunks.push(r.finish()?);
+                        split_layers.push(il);
+                        r = if self.span && !self.timed {
+                            self.gpu.record_span()?
+                        } else {
+                            self.gpu.record(self.timed)?
+                        };
+                        k.moe.record_routed_and_combine(
+                            &mut r, &k.mv, &l.moe, &s.moe, s.mixed, s.out, cols, routed,
+                        );
+                    } else {
+                        k.moe.record_parts(
+                            &mut r, &k.mv, &l.moe, &s.moe, s.mixed, s.out, cols, routed, shared,
+                        );
+                    }
+                    r.barrier();
+                }
+                pending = Some(Combine {
+                    out: s.out,
+                    inj: s.inj[m % 2],
+                });
+                m += 1;
+            }
+        }
+        self.record_mixer(
+            &mut r,
+            true,
+            &self.head.mixer,
+            s.res[cur],
+            pending,
+            s.res[1 - cur],
+            s.mixed,
+            0,
+            cols,
+        );
+        cur = 1 - cur;
+        if quiet {
+            r.barrier_host();
+            chunks.push(r.finish()?);
+            return Ok((
+                SplitCmds {
+                    chunks,
+                    layers: split_layers,
+                },
+                s.res[cur],
+            ));
+        }
+        r.barrier();
+        if on("head") {
+            k.mv.record_batch(
+                &mut r,
+                self.head.ty,
+                self.head.w,
+                2048,
+                N_VOCAB,
+                s.mixed,
+                s.logits,
+                &Batch::cols(cols, 2048, N_VOCAB),
+            );
+        }
+        r.barrier();
+        if on("sampler") {
+            k.smp.record_cols(
+                &mut r,
+                s.logits,
+                N_VOCAB,
+                s.cand,
+                step + STEP_WIN_PARAMS,
+                STEP_WIN_PARAMS_STRIDE,
+                step + STEP_WIN_OUT,
+                STEP_WIN_OUT_STRIDE,
+                cols,
+            );
+        }
+        r.barrier_host();
+        chunks.push(r.finish()?);
+        Ok((
+            SplitCmds {
+                chunks,
+                layers: split_layers,
+            },
+            s.res[cur],
+        ))
+    }
+
     /// Verify window (TODO 6.3): decodes `toks` (1..=4 tokens) at positions `pos ..` in one step, as if
     /// they were decoded one by one, and samples after each of them (`params[c]` for column c). `ples` =
     /// the gathered PLE embeddings of the columns (2048 floats each). The attention caches are appended,
@@ -260,14 +476,23 @@ impl<'g> Decoder<'g> {
         assert_eq!(self.awaiting, 0, "accept() the previous window first");
         self.tier_before(tier::TRUNK, pos, cols as u32)?;
         let quiet = params.is_none();
-        if quiet && self.cmd_winq[cols - 1].is_none() {
-            self.cmd_winq[cols - 1] = Some(self.record_window(cols as u32, true, false)?);
-        }
         let log = !quiet && self.elog_tick();
-        if log {
-            self.elog_cmd(cols)?;
-        } else if !quiet && self.cmd_win[cols - 1].is_none() {
-            self.cmd_win[cols - 1] = Some(self.record_window(cols as u32, false, false)?);
+        let use_split = self.moe_cache.is_some() && !log;
+        if use_split {
+            if quiet && self.cmd_winq_split[cols - 1].is_none() {
+                self.cmd_winq_split[cols - 1] = Some(self.record_window_split(cols as u32, true)?);
+            } else if !quiet && self.cmd_win_split[cols - 1].is_none() {
+                self.cmd_win_split[cols - 1] = Some(self.record_window_split(cols as u32, false)?);
+            }
+        } else {
+            if quiet && self.cmd_winq[cols - 1].is_none() {
+                self.cmd_winq[cols - 1] = Some(self.record_window(cols as u32, true, false)?);
+            }
+            if log {
+                self.elog_cmd(cols)?;
+            } else if !quiet && self.cmd_win[cols - 1].is_none() {
+                self.cmd_win[cols - 1] = Some(self.record_window(cols as u32, false, false)?);
+            }
         }
         let tw = std::time::Instant::now();
         // SAFETY: the GPU is idle between steps (run waits for completion).
@@ -288,15 +513,31 @@ impl<'g> Decoder<'g> {
             b[o..o + p.as_bytes().len()].copy_from_slice(p.as_bytes());
         }
         self.host.write_s += tw.elapsed().as_secs_f64();
-        let (cmd, res) = if quiet {
-            self.cmd_winq[cols - 1].as_ref().unwrap()
-        } else if log {
-            self.elog.as_ref().unwrap().cmd_for(cols)
+        let (t, res) = if use_split {
+            let (sp, res) = if quiet {
+                self.cmd_winq_split[cols - 1].take().unwrap()
+            } else {
+                self.cmd_win_split[cols - 1].take().unwrap()
+            };
+            let t = self.run_split(&sp, cols);
+            if quiet {
+                self.cmd_winq_split[cols - 1] = Some((sp, res));
+            } else {
+                self.cmd_win_split[cols - 1] = Some((sp, res));
+            }
+            (t?, res)
         } else {
-            self.cmd_win[cols - 1].as_ref().unwrap()
+            let (cmd, res) = if quiet {
+                self.cmd_winq[cols - 1].as_ref().unwrap()
+            } else if log {
+                self.elog.as_ref().unwrap().cmd_for(cols)
+            } else {
+                self.cmd_win[cols - 1].as_ref().unwrap()
+            };
+            let res = *res;
+            let t = self.gpu.run(cmd)?;
+            (t, res)
         };
-        let t = self.gpu.run(cmd)?;
-        let res = *res;
         if log {
             self.elog_read(cols);
         }

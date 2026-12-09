@@ -6,10 +6,19 @@ impl<'g> Decoder<'g> {
     pub(super) fn rerecord(&mut self) -> Result<()> {
         self.cmd = None;
         self.cmd_quiet = None;
-        let (c, sec, res_final) = self.record(false)?;
-        self.cmd = Some(c);
-        self.sections = sec;
-        self.res_final = res_final;
+        self.cmd_split = None;
+        self.cmd_quiet_split = None;
+        if self.moe_cache.is_some() {
+            let (sp, sec, res_final) = self.record_split(false)?;
+            self.cmd_split = Some(sp);
+            self.sections = sec;
+            self.res_final = res_final;
+        } else {
+            let (c, sec, res_final) = self.record(false)?;
+            self.cmd = Some(c);
+            self.sections = sec;
+            self.res_final = res_final;
+        }
         Ok(())
     }
 
@@ -211,6 +220,223 @@ impl<'g> Decoder<'g> {
         Ok((r.finish()?, sec, s.res[cur]))
     }
 
+    pub(super) fn record_split(
+        &self,
+        quiet: bool,
+    ) -> Result<(SplitCmds<'g>, Vec<(&'static str, usize)>, u64)> {
+        let mc = self.moe_cache.as_ref().unwrap();
+        let (k, s) = (&self.k, &self.s);
+        let step = self.step.addr;
+        let base = self.scratch.buffer.addr;
+        let sec: Vec<(&'static str, usize)> = Vec::new();
+        let mut chunks = Vec::with_capacity(mc.spilled.len() + 1);
+        let mut split_layers = Vec::with_capacity(mc.spilled.len());
+        let mut r: Recorder<'g> = if self.span && !self.timed {
+            self.gpu.record_span()?
+        } else {
+            self.gpu.record(self.timed)?
+        };
+        let on = |f: &str| !(quiet && (f == "head" || f == "sampler")) && self.records(f);
+        let snap_res = |r: &mut Recorder<'g>, res: u64, il: usize| {
+            if let Some(sn) = &self.snap {
+                r.copy(
+                    &self.scratch.buffer,
+                    res - base,
+                    sn,
+                    il as u64 * 32768,
+                    32768,
+                );
+                r.barrier();
+            }
+        };
+        let (mut cur, mut m) = (0usize, 0usize);
+        let mut pending: Option<Combine> = None;
+        let mut pending_layer: Option<usize> = None;
+        k.ple.record_embed(&mut r, &self.ple, step, s.res[cur]);
+        r.barrier();
+        for (il, l) in self.layers.iter().enumerate() {
+            if il == 1 {
+                let c = pending.take().unwrap();
+                k.hc.record_combine(&mut r, s.res[cur], c.out, c.inj);
+                r.barrier();
+                snap_res(&mut r, s.res[cur], 0);
+                pending_layer = None;
+                if on("ple") {
+                    k.ple.record_ple(
+                        &mut r,
+                        &k.mv,
+                        &self.ple,
+                        &s.ple,
+                        self.eps,
+                        step + STEP_PLE,
+                        self.ple_win,
+                        s.res[cur],
+                    );
+                }
+                r.barrier();
+            }
+            for side in 0..2 {
+                let mw = if side == 0 { &l.hc_attn } else { &l.hc_ffn };
+                if on("mixers") {
+                    self.record_mixer(
+                        &mut r,
+                        false,
+                        mw,
+                        s.res[cur],
+                        pending,
+                        s.res[1 - cur],
+                        s.mixed,
+                        s.inj[m % 2],
+                        1,
+                    );
+                }
+                r.barrier();
+                cur = 1 - cur;
+                if let Some(pl) = pending_layer.take() {
+                    snap_res(&mut r, s.res[cur], pl);
+                }
+                if side == 0 {
+                    match &l.mixer {
+                        Mixer::Gdn(..) if !on("gdn") => {}
+                        Mixer::Attn(..) if !on("attn") => {}
+                        Mixer::Gdn(w, st) => k
+                            .gdn
+                            .record(&mut r, &k.mv, w, &s.gdn, self.eps, *st, s.mixed, s.out),
+                        Mixer::Attn(w, c) => k.attn.record(
+                            &mut r,
+                            &k.mv,
+                            w,
+                            &s.attn,
+                            c,
+                            self.eps,
+                            self.rope_base,
+                            step,
+                            s.mixed,
+                            s.out,
+                        ),
+                    }
+                    r.barrier();
+                    if let (Some(sn), Mixer::Attn(..)) = (&self.snap, &l.mixer) {
+                        r.copy(
+                            &self.scratch.buffer,
+                            s.attn.sel - base,
+                            sn,
+                            SNAP_SEL + (il as u64 / 4) * SNAP_SEL_BYTES,
+                            SNAP_SEL_BYTES,
+                        );
+                        r.barrier();
+                    }
+                } else {
+                    let (routed, shared) = (on("moe") && on("routed"), on("moe") && on("shared"));
+                    if mc.spilled.contains(&il) {
+                        k.moe.record_route_and_shared(
+                            &mut r, &k.mv, &l.moe, &s.moe, s.mixed, 1, routed, shared,
+                        );
+                        r.copy(
+                            &self.scratch.buffer,
+                            s.moe.ids - base,
+                            &mc.ids_bar,
+                            0,
+                            32,
+                        );
+                        r.barrier_host();
+                        chunks.push(r.finish()?);
+                        split_layers.push(il);
+                        r = if self.span && !self.timed {
+                            self.gpu.record_span()?
+                        } else {
+                            self.gpu.record(self.timed)?
+                        };
+                        k.moe.record_routed_and_combine(
+                            &mut r, &k.mv, &l.moe, &s.moe, s.mixed, s.out, 1, routed,
+                        );
+                    } else {
+                        k.moe.record_parts(
+                            &mut r, &k.mv, &l.moe, &s.moe, s.mixed, s.out, 1, routed, shared,
+                        );
+                    }
+                    r.barrier();
+                    pending_layer = Some(il);
+                }
+                pending = Some(Combine {
+                    out: s.out,
+                    inj: s.inj[m % 2],
+                });
+                m += 1;
+            }
+        }
+        self.record_mixer(
+            &mut r,
+            false,
+            &self.head.mixer,
+            s.res[cur],
+            pending,
+            s.res[1 - cur],
+            s.mixed,
+            0,
+            1,
+        );
+        r.barrier();
+        cur = 1 - cur;
+        snap_res(&mut r, s.res[cur], N_LAYER - 1);
+        if on("head") {
+            k.mv.record(
+                &mut r,
+                self.head.ty,
+                self.head.w,
+                2048,
+                N_VOCAB,
+                s.mixed,
+                s.logits,
+            );
+        }
+        r.barrier();
+        if on("sampler") {
+            k.smp.record(
+                &mut r,
+                s.logits,
+                N_VOCAB,
+                s.cand,
+                step + STEP_PARAMS,
+                step + STEP_OUT,
+                true,
+            );
+        }
+        r.barrier_host();
+        chunks.push(r.finish()?);
+        Ok((
+            SplitCmds {
+                chunks,
+                layers: split_layers,
+            },
+            sec,
+            s.res[cur],
+        ))
+    }
+
+    pub(super) fn run_split(&mut self, split: &SplitCmds<'g>, cols: usize) -> Result<Option<gpu::Timings>> {
+        let mut merged: Option<gpu::Timings> = None;
+        let mut merge = |t: Option<gpu::Timings>| {
+            if let Some(t) = t {
+                match &mut merged {
+                    None => merged = Some(t),
+                    Some(m) => {
+                        m.total_us += t.total_us;
+                        m.each.extend(t.each);
+                        m.barriers.extend(t.barriers);
+                    }
+                }
+            }
+        };
+        merge(self.gpu.run(&split.chunks[0])?);
+        let n_ids = cols * 8;
+        for (i, &il) in split.layers.iter().enumerate() {
+            self.moe_cache.as_mut().unwrap().ensure(self.gpu, il, n_ids)?;
+            merge(self.gpu.run(&split.chunks[i + 1])?);
+        }
+        Ok(merged)
+    }
+
     /// Empties the sequence: GDN states, conv windows and the PLE history are zeroed (attention cells
     /// beyond the sequence length are never read).
     pub fn reset(&mut self) -> Result<()> {
@@ -247,21 +473,30 @@ impl<'g> Decoder<'g> {
         self.flush()?;
         self.tier_before(tier::TRUNK, pos, 1)?;
         let tw = std::time::Instant::now();
-        // SAFETY: the GPU is idle between steps (run waits for completion).
-        let b = unsafe { self.step.bytes_mut() };
-        b[0..4].copy_from_slice(&pos.to_le_bytes());
-        b[4..8].copy_from_slice(&tok.to_le_bytes());
-        let o = STEP_PLE as usize;
-        for (i, v) in ple.iter().enumerate() {
-            b[o + 4 * i..o + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        {
+            // SAFETY: the GPU is idle between steps (run waits for completion).
+            let b = unsafe { self.step.bytes_mut() };
+            b[0..4].copy_from_slice(&pos.to_le_bytes());
+            b[4..8].copy_from_slice(&tok.to_le_bytes());
+            let o = STEP_PLE as usize;
+            for (i, v) in ple.iter().enumerate() {
+                b[o + 4 * i..o + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let o = STEP_PARAMS as usize;
+            b[o..o + p.as_bytes().len()].copy_from_slice(p.as_bytes());
         }
-        let o = STEP_PARAMS as usize;
-        b[o..o + p.as_bytes().len()].copy_from_slice(p.as_bytes());
         self.host.write_s += tw.elapsed().as_secs_f64();
-        let t = self.gpu.run(self.cmd.as_ref().unwrap())?;
+        let t = if let Some(sp) = self.cmd_split.take() {
+            let res = self.run_split(&sp, 1);
+            self.cmd_split = Some(sp);
+            res?
+        } else {
+            self.gpu.run(self.cmd.as_ref().unwrap())?
+        };
         self.h_src = HSrc::Plain { next: pos + 1 };
         let o = STEP_OUT as usize;
         let tr = std::time::Instant::now();
+        let b = unsafe { self.step.bytes_mut() };
         let out = SampleOut::from_bytes(&b[o..o + SampleOut::BYTES as usize]);
         self.host.readback_s += tr.elapsed().as_secs_f64();
         Ok((out, t))
@@ -281,7 +516,13 @@ impl<'g> Decoder<'g> {
         assert_eq!(self.awaiting, 0, "accept() the last window first");
         self.flush()?;
         self.tier_before(tier::TRUNK, pos, 1)?;
-        if self.cmd_quiet.is_none() {
+        if self.moe_cache.is_some() {
+            if self.cmd_quiet_split.is_none() {
+                let (sp, _, res_final) = self.record_split(true)?;
+                assert_eq!(res_final, self.res_final);
+                self.cmd_quiet_split = Some(sp);
+            }
+        } else if self.cmd_quiet.is_none() {
             let (c, _, res_final) = self.record(true)?;
             assert_eq!(res_final, self.res_final);
             self.cmd_quiet = Some(c);
@@ -294,7 +535,13 @@ impl<'g> Decoder<'g> {
         for (i, v) in ple.iter().enumerate() {
             b[o + 4 * i..o + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
         }
-        let t = self.gpu.run(self.cmd_quiet.as_ref().unwrap())?;
+        let t = if let Some(sp) = self.cmd_quiet_split.take() {
+            let res = self.run_split(&sp, 1);
+            self.cmd_quiet_split = Some(sp);
+            res?
+        } else {
+            self.gpu.run(self.cmd_quiet.as_ref().unwrap())?
+        };
         self.h_src = HSrc::Plain { next: pos + 1 };
         Ok(t)
     }

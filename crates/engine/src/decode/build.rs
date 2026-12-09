@@ -308,6 +308,13 @@ impl<'g> Decoder<'g> {
             });
         }
         let ple_store = wscratch.alloc(STORE_BYTES)?.addr;
+        // Leave enough VRAM for prefill_alloc + shortlist (+ DEVICE_KEEP) when sizing the MoE LRU cache.
+        let pf_head = if prefill::pf_max() > 1024 {
+            520 << 20
+        } else {
+            460 << 20
+        };
+        let moe_cache = crate::moe_cache::MoeCache::new(gpu, w, &mut layers, pf_head)?;
         let mut d = Decoder {
             mpos,
             mpos_tail: (0, 0),
@@ -365,6 +372,11 @@ impl<'g> Decoder<'g> {
             slot_free: Vec::new(),
             pf: None,
             pf_last: (0, 0),
+            moe_cache,
+            cmd_split: None,
+            cmd_quiet_split: None,
+            cmd_win_split: [None, None, None, None],
+            cmd_winq_split: [None, None, None, None],
         };
         {
             // greedy parameters for the drafts (llama.cpp drafts with the top-1 candidate)

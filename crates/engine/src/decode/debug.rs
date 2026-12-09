@@ -106,6 +106,8 @@ impl<'g> Decoder<'g> {
         self.cmd_mtp = None;
         self.cmd_win = [None, None, None, None];
         self.cmd_winq = [None, None, None, None];
+        self.cmd_win_split = [None, None, None, None];
+        self.cmd_winq_split = [None, None, None, None];
         self.elog_clear_cmds();
         self.cmd_draft.clear();
         self.rerecord()

@@ -11,7 +11,7 @@ void WALK(uint e, uint s0, uint s1) {
     uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
     uint iters = (rpg + 3u) / 4u;                     // uniform
     uint sb = sbk >> 3, ib = sbk & 7u;
-    uint64_t wa = p.w + uint64_t(e) * p.w_stride + uint64_t(136u * sb);
+    uint64_t wa = (p.w_stride != 0ul ? p.w + uint64_t(e) * p.w_stride : WPtrBuf(p.w).v[e]) + uint64_t(136u * sb);
     uint hsh = 16u + 2u * ib, lsh = 8u * (ib >> 1) + 4u * (ib & 1u);
     for (uint i = 0u; i < iters; i++) {
         uint row = r0 + stream + 4u * i;

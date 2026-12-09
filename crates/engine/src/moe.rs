@@ -335,6 +335,127 @@ impl MoeKernels {
         );
     }
 
+    /// First half of a split MoE block (for cached/spilled layers): router, `moe_route`, and the
+    /// entire shared expert (`sh_gate`, `sh_up`, `sh_gate_inp`, `swiglu`, `sh_down`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_route_and_shared(
+        &self,
+        r: &mut Recorder<'_>,
+        mv: &MatVec,
+        w: &MoeW,
+        s: &MoeScratch,
+        x: u64,
+        cols: u32,
+        routed: bool,
+        shared: bool,
+    ) {
+        assert!((1..=4).contains(&cols), "1..=4 columns");
+        let one = |r: &mut Recorder<'_>, m: &Mat, k: u64, rows: u32, x: u64, y: u64| {
+            mv.record_batch(
+                r,
+                m.ty,
+                m.addr,
+                k,
+                rows,
+                x,
+                y,
+                &Batch::cols(cols, k as u32, rows),
+            )
+        };
+        if routed {
+            one(r, &w.router, 2048, 256, x, s.logits);
+        }
+        if shared {
+            one(r, &w.sh_gate, 2048, FF, x, s.sg);
+            one(r, &w.sh_up, 2048, FF, x, s.su);
+            one(r, &w.sh_gate_inp, 2048, 1, x, s.sgate);
+        }
+        r.barrier();
+        if routed {
+            r.dispatch(
+                &self.route,
+                [cols, 1, 1],
+                &RouteArgs {
+                    logits: s.logits,
+                    ids: s.ids,
+                    wts: s.wts,
+                },
+            );
+        }
+        if shared {
+            self.swiglu(r, s.sg, s.su, s.sh, cols * FF);
+            r.barrier();
+            one(r, &w.sh_down, FF as u64, 2048, s.sh, s.sy);
+        }
+        r.barrier();
+    }
+
+    /// Second half of a split MoE block: routed `gate`/`up`/`swiglu`/`down` + `moe_combine`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_routed_and_combine(
+        &self,
+        r: &mut Recorder<'_>,
+        mv: &MatVec,
+        w: &MoeW,
+        s: &MoeScratch,
+        x: u64,
+        out: u64,
+        cols: u32,
+        routed: bool,
+    ) {
+        assert!((1..=4).contains(&cols), "1..=4 columns");
+        let gu = |m: &Mat| Batch {
+            slots: cols * N_USED,
+            expert_cols: cols,
+            ids: s.ids,
+            w_stride: m.stride,
+            x_stride: 2048,
+            y_stride: FF,
+            x_div: N_USED,
+            ..Batch::ONE
+        };
+        if routed {
+            mv.record_batch(r, w.gate.ty, w.gate.addr, 2048, FF, x, s.g, &gu(&w.gate));
+            mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, x, s.u, &gu(&w.up));
+            r.barrier();
+            self.swiglu(r, s.g, s.u, s.h, cols * N_USED * FF);
+            r.barrier();
+            mv.record_batch(
+                r,
+                w.down.ty,
+                w.down.addr,
+                FF as u64,
+                2048,
+                s.h,
+                s.ys,
+                &Batch {
+                    slots: cols * N_USED,
+                    expert_cols: cols,
+                    ids: s.ids,
+                    w_stride: w.down.stride,
+                    x_stride: FF,
+                    y_stride: 2048,
+                    ..Batch::ONE
+                },
+            );
+            r.barrier();
+        }
+        r.dispatch(
+            &self.combine,
+            [8, cols, 1],
+            &CombineArgs {
+                ys: s.ys,
+                wts: s.wts,
+                sh: s.sy,
+                sg: s.sgate,
+                out,
+                sg_stride: 1,
+                pad: 0,
+                map: 0,
+            },
+        );
+    }
+
     pub fn destroy(self, gpu: &Gpu) {
         for k in [self.route, self.swiglu, self.combine] {
             gpu.destroy_kernel(k);

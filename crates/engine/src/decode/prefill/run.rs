@@ -108,6 +108,166 @@ impl<'g> Decoder<'g> {
         Ok((r.finish()?, a.res))
     }
 
+    fn run_prefill_ring(
+        &self,
+        pf: &Prefill,
+        n: u32,
+        nr: u32,
+        pos0: u32,
+        mtp: bool,
+        n_ring: usize,
+    ) -> Result<(Option<gpu::Timings>, u64)> {
+        let mc = self.moe_cache.as_ref().unwrap();
+        let a = &pf.a;
+        let n_layers = std::env::var("PF_LAYERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(N_LAYER);
+        let spilled: Vec<usize> = mc
+            .spilled
+            .iter()
+            .copied()
+            .filter(|&il| il < n_layers)
+            .collect();
+        if spilled.is_empty() {
+            let (cmd, res) = self.record_prefill(pf, n, nr, pos0, mtp)?;
+            return Ok((self.gpu.run(&cmd)?, res));
+        }
+
+        let mut compute_chunks = Vec::with_capacity(spilled.len() + 1);
+        let mut r = self.gpu.record(false)?;
+        let mut m = 0usize;
+        let mut pending: Option<Combine> = None;
+        let combine = |r: &mut Recorder<'g>, res: u64, c: Combine| {
+            r.dispatch(
+                &pf.comb,
+                [32, n, 1],
+                &CombArgs {
+                    res,
+                    outv: c.out,
+                    inj: c.inj,
+                },
+            )
+        };
+        if mtp {
+            let dst = a.hc - pf.buf.addr;
+            match self.h_src {
+                HSrc::Zero => r.fill(&pf.buf, dst, 8192 * 4, 0),
+                HSrc::Plain { .. } => {
+                    let sc = &self.scratch.buffer;
+                    r.copy(sc, self.res_final - sc.addr, &pf.buf, dst, 8192 * 4)
+                }
+                HSrc::Chunk { .. } => {
+                    let src = self.pf_last.1 + (self.pf_last.0 as u64 - 1) * 8192 * 4;
+                    r.copy(&pf.buf, src - pf.buf.addr, &pf.buf, dst, 8192 * 4)
+                }
+                _ => unreachable!("checked by prefill()"),
+            }
+            r.barrier();
+        }
+        r.dispatch(
+            &self.k.ple.embed,
+            [8, n, 1],
+            &EmbedArgs {
+                step: pf.pstep.addr,
+                emb: self.ple.emb,
+                res: a.res,
+            },
+        );
+        r.barrier();
+        if pf.img_on {
+            pf.img.as_ref().unwrap().record_embed(&mut r, n, a.res);
+            r.barrier();
+        }
+        let mut sp_idx = 0usize;
+        for (il, l) in self.layers.iter().enumerate().take(n_layers) {
+            if il == 1 {
+                combine(&mut r, a.res, pending.take().unwrap());
+                r.barrier();
+                self.pf_ple(&mut r, pf, a.res, n, nr);
+                r.barrier();
+            }
+            for side in 0..2 {
+                let mw = if side == 0 { &l.hc_attn } else { &l.hc_ffn };
+                self.pf_mixer(&mut r, pf, mw, n, a.res, pending, a.inj[m % 2]);
+                r.barrier();
+                if side == 0 {
+                    match &l.mixer {
+                        Mixer::Gdn(w, st) => self.pf_gdn(&mut r, pf, w, *st, n, nr),
+                        Mixer::Attn(w, c) => self.pf_attn(&mut r, pf, w, c, n, nr, pos0),
+                    }
+                } else if sp_idx < spilled.len() && spilled[sp_idx] == il {
+                    compute_chunks.push(r.finish()?);
+                    r = self.gpu.record(false)?;
+                    let ring_w = mc.ring_moe_w(il, sp_idx % n_ring, &l.moe);
+                    self.pf_moe(&mut r, pf, &ring_w, n);
+                    sp_idx += 1;
+                } else {
+                    self.pf_moe(&mut r, pf, &l.moe, n);
+                }
+                r.barrier();
+                pending = Some(Combine {
+                    out: a.out,
+                    inj: a.inj[m % 2],
+                });
+                m += 1;
+            }
+        }
+        combine(&mut r, a.res, pending.unwrap());
+        if mtp {
+            r.barrier();
+            self.pf_mtp(&mut r, pf, n, nr, a.res);
+        }
+        r.barrier_host();
+        compute_chunks.push(r.finish()?);
+
+        let mut dma_chunks = Vec::with_capacity(spilled.len());
+        for (k, &il) in spilled.iter().enumerate() {
+            let mut dr = self.gpu.record(false)?;
+            mc.record_ring_copy(&mut dr, il, k % n_ring);
+            dma_chunks.push(dr.finish()?);
+        }
+
+        let dma_sem = self.gpu.timeline_semaphore(0)?;
+        let comp_sem = self.gpu.timeline_semaphore(0)?;
+        let res = (|| -> Result<()> {
+            self.gpu
+                .submit_async(&dma_chunks[0], true, None, Some((dma_sem, 1)))?;
+            self.gpu
+                .submit_async(&compute_chunks[0], false, None, Some((comp_sem, 1)))?;
+            for k in 0..spilled.len() {
+                if k + 1 < spilled.len() {
+                    let wait = if k + 1 >= n_ring {
+                        Some((comp_sem, (k + 1 - n_ring) as u64 + 2))
+                    } else {
+                        None
+                    };
+                    self.gpu.submit_async(
+                        &dma_chunks[k + 1],
+                        true,
+                        wait,
+                        Some((dma_sem, (k + 2) as u64)),
+                    )?;
+                }
+                self.gpu.submit_async(
+                    &compute_chunks[k + 1],
+                    false,
+                    Some((dma_sem, (k + 1) as u64)),
+                    Some((comp_sem, (k + 2) as u64)),
+                )?;
+            }
+            self.gpu
+                .wait_semaphore(comp_sem, (spilled.len() + 1) as u64)
+        })();
+        if res.is_err() {
+            self.gpu.wait_idle();
+        }
+        self.gpu.destroy_semaphore(dma_sem);
+        self.gpu.destroy_semaphore(comp_sem);
+        res?;
+        Ok((None, a.res))
+    }
+
     /// Prefill (TODO 7.1): decodes the prompt tokens `toks` (1 ..= [`PF_MAX`]) at positions `pos ..` in
     /// one chunk; nothing is sampled. The chunk runs padded to a multiple of 64 tokens (the padding
     /// leaves no trace, but its positions must lie inside the context: [`Decoder::prefill_fits`]). `ples` = their gathered PLE embeddings (2048
@@ -199,11 +359,26 @@ impl<'g> Decoder<'g> {
             });
             e[ples.len() * 4..n as usize * 2048 * 4].fill(0);
         }
-        let run = self
-            .record_prefill(&pf, n, nr, pos, mtp)
-            .and_then(|(cmd, res)| Ok((self.gpu.run(&cmd)?, res)));
+        let run = if let Some(mc) = self.moe_cache.as_ref() {
+            let (_, n_ring) = mc.prefill_ring_info();
+            if n_ring >= 1 && !mc.spilled.is_empty() {
+                self.run_prefill_ring(&pf, n, nr, pos, mtp, n_ring)
+            } else {
+                self.record_prefill(&pf, n, nr, pos, mtp)
+                    .and_then(|(cmd, res)| Ok((self.gpu.run(&cmd)?, res)))
+            }
+        } else {
+            self.record_prefill(&pf, n, nr, pos, mtp)
+                .and_then(|(cmd, res)| Ok((self.gpu.run(&cmd)?, res)))
+        };
         self.pf = Some(pf);
         let (t, res) = run?;
+        if let Some(mc) = self.moe_cache.as_mut() {
+            let (_, n_ring) = mc.prefill_ring_info();
+            if n_ring >= 1 && !mc.spilled.is_empty() {
+                mc.reset_after_prefill();
+            }
+        }
         self.pf_last = (nr, res);
         if mtp {
             self.mtp_pos = pos + nr;

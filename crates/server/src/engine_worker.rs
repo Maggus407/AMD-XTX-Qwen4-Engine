@@ -220,6 +220,21 @@ fn serve(
     if result.is_ok() {
         loaded.store(true, Ordering::Relaxed);
         eprintln!("engine: model loaded in {load_s:.2} s");
+        let n_ring = dec.moe_cache_info().map_or(0, |x| x.3);
+        let gdn_mode = if std::env::var_os("PF_GDN_WMMA").is_some_and(|v| v == "1") {
+            "wmma"
+        } else {
+            "delta"
+        };
+        eprintln!(
+            "engine: ctx {} | kv {} (hot {}, slots {}) | prefill ring {} | gdn {}",
+            opt.ctx,
+            if opt.kv_q8 { "q8" } else { "f16" },
+            hot,
+            slots,
+            n_ring,
+            gdn_mode,
+        );
         // TODO B9: what the load allocated, per buffer class and heap, against the heap budgets
         for l in dec.memory_report(&dw).lines() {
             eprintln!("engine: {l}");
@@ -358,8 +373,18 @@ fn serve(
                     );
                 }
             }
+            let slot_tag = if let Some((cur, max, kv_shared, _)) = dec.moe_cache_info() {
+                format!(
+                    " | slots {}/{} ({})",
+                    cur,
+                    max,
+                    if kv_shared { "kv-shared" } else { "shallow" }
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "moe_cache: hits {} misses {} ({:.1}% hit) | dma {:.1} MiB in {:.2} ms ({} miss runs / {} calls) | lookup {:.2} ms |{}",
+                "moe_cache: hits {} misses {} ({:.1}% hit) | dma {:.1} MiB in {:.2} ms ({} miss runs / {} calls) | lookup {:.2} ms{} |{}",
                 d.hits,
                 d.misses,
                 d.hit_rate() * 100.0,
@@ -368,6 +393,7 @@ fn serve(
                 d.miss_runs,
                 d.ensure_calls,
                 d.lookup_s * 1000.0,
+                slot_tag,
                 per_layer,
             );
         }

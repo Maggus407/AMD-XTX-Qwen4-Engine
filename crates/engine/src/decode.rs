@@ -341,6 +341,15 @@ impl<'g> Decoder<'g> {
         self.moe_cache.as_ref().map(|mc| mc.stats)
     }
 
+    /// `(active_slots, max_slots, kv_shared_active, prefill_ring_slots)` if `MoeCache` is active.
+    pub fn moe_cache_info(&self) -> Option<(usize, usize, bool, usize)> {
+        self.moe_cache.as_ref().map(|mc| {
+            let (cur, max) = mc.active_slots();
+            let (_, n_ring) = mc.prefill_ring_info();
+            (cur, max, mc.kv_active(), n_ring)
+        })
+    }
+
     pub fn destroy(mut self) {
         let g = self.gpu;
         self.cmd = None;

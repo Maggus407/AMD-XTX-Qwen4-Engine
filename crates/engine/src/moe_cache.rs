@@ -249,12 +249,27 @@ impl MoeCache {
         self.kv_active
     }
 
+    pub(crate) fn active_slots(&self) -> (usize, usize) {
+        (self.n_slots, self.n_slots_max)
+    }
+
+    pub(crate) fn memory_bytes(&self) -> (u64, u64, u64) {
+        let ptrs_bar: u64 = self
+            .layers
+            .iter()
+            .flatten()
+            .map(|cl| cl.ptrs_bar.size)
+            .sum();
+        (self.pool.size, ptrs_bar, self.ids_bar.size)
+    }
+
     pub(crate) fn set_kv_active(&mut self, active: bool) {
         if self.kv_planes_bytes == 0 || self.kv_active == active {
             return;
         }
         self.kv_active = active;
         if active {
+            let mut evicted = 0usize;
             for s in self.n_slots_deep..self.n_slots_max {
                 let (old_l, old_e) = self.owner[s];
                 if old_l != NONE {
@@ -272,12 +287,21 @@ impl MoeCache {
                     );
                     self.owner[s] = (NONE, NONE);
                     self.last_used[s] = 0;
+                    evicted += 1;
                 }
             }
             self.n_slots = self.n_slots_deep;
             self.filled = self.filled.min(self.n_slots_deep);
+            eprintln!(
+                "moe_cache: KV slots active -> shrinking to {}/{} slots ({} experts evicted)",
+                self.n_slots_deep, self.n_slots_max, evicted
+            );
         } else {
             self.n_slots = self.n_slots_max;
+            eprintln!(
+                "moe_cache: KV slots cleared -> expanding to {}/{} slots",
+                self.n_slots_max, self.n_slots_max
+            );
         }
     }
 

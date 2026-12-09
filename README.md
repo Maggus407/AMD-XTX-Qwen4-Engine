@@ -178,7 +178,8 @@ Branch `7900xt-moe-cache-streaming` adapts this engine for a 20 GiB Radeon RX 79
 
 What was added:
 
-- Dynamic MoE VRAM budgeting ([crates/gpu/src/lib.rs](crates/gpu/src/lib.rs), [crates/engine/src/weights.rs](crates/engine/src/weights.rs), [crates/server/src/engine_worker.rs](crates/server/src/engine_worker.rs)): matches `7900` devices, computes the VRAM reserve from KV cache, prefill scratch, a 900 MiB `MoeCache` target, and `DEVICE_KEEP`, keeps `blk.40` (MTP) and the broadest trunk layers in `Heap::Device`, and spills the sparsest MoE layers (`[15, 19, 20, 24]` at 64K `--kv q8` or `[15, 19, 20, 24, 27]` at 64K `--kv f16`) to `Heap::Host`.
+- Dynamic MoE VRAM budgeting ([crates/gpu/src/lib.rs](crates/gpu/src/lib.rs), [crates/engine/src/weights.rs](crates/engine/src/weights.rs), [crates/server/src/engine_worker.rs](crates/server/src/engine_worker.rs)): matches `7900` devices, computes the VRAM reserve from KV cache, prefill scratch, a 900 MiB `MoeCache` target, and `DEVICE_KEEP`, keeps `blk.40` (MTP) and the broadest trunk layers in `Heap::Device`, and spills the sparsest MoE layers (`[15, 19, 20, 24]` at 64K/256K `--kv q8 --mmproj`, or `[15, 19, 20, 24, 27]` at 64K `--kv f16`) to `Heap::Host`.
+- Shared KV-slot and MoE pool ([crates/engine/src/attn/slots.rs](crates/engine/src/attn/slots.rs), [crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [crates/engine/src/decode/tier.rs](crates/engine/src/decode/tier.rs)): for `ctx > 131072`, keeps a 64K hot KV ring in VRAM (`924 MiB` at 256K `--kv q8`) and shares the `187 MiB` `attn_promote` cold-block slot planes with the tail of `MoeCache::pool`. Short prompts (`≤ 63,488` tokens) use all `580` `MoeCache` slots; longer prompts shrink `MoeCache` to `464` slots on demand and restore `580` slots when returning to a short context.
 - Aged-LFU GPU MoE cache ([crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [kernels/inc/mvr_iq4_xs_walk.glsl](kernels/inc/mvr_iq4_xs_walk.glsl), [kernels/inc/mvr_q4_k_walk.glsl](kernels/inc/mvr_q4_k_walk.glsl)): caches hot experts of spilled layers in `Heap::Device` using `Heap::Bar` `u64[256]` pointer tables, CPU-cached `Heap::Host` `ids_bar` readbacks, reusable DMA commands, and per-layer hit/miss counters.
 - Ring-ahead double-buffered prefill streaming ([crates/engine/src/decode/prefill/run.rs](crates/engine/src/decode/prefill/run.rs), [crates/gpu/src/exec.rs](crates/gpu/src/exec.rs)): borrows `MoeCache::pool` as a 2-slot ring during prefill to overlap `dma_queue` host-to-device transfers with `compute_queue` via Vulkan timeline semaphores.
 - Host PLE optimization ([crates/gguf/src/model.rs](crates/gguf/src/model.rs), [crates/model/src/ple.rs](crates/model/src/ple.rs)): 4-thread parallel prefetch of the 11.5 GB n-gram table and zero-allocation `embedding_into` (`0.06–0.10 ms/round`).
@@ -197,9 +198,10 @@ Speed with a full context (`bench/workloads/long128k.txt` and `long250k.txt`, 51
 
 | Workload | Server context | MoeCache | Prefill | Decode | Time to first token |
 | --- | --- | --- | --- | --- | --- |
-| long128k (127,998 tokens) | 131072 | 437 slots (5 layers, 93.3% hit) | 1,887.6 tok/s | 186.8 tok/s | 67.8 s |
-| long128k (127,998 tokens) | 262144 | 437 slots (5 layers, 93.3% hit) | 1,869.4 tok/s | 181.9 tok/s | 68.5 s |
-| long250k (249,978 tokens) | 262144 | 437 slots (5 layers, 93.4% hit) | 1,512.8 tok/s | 187.8 tok/s | 165.3 s |
+| short (1,923 tokens, `--kv q8 --mmproj`) | 262144 | 580 slots (4 layers, 92.8% hit) | 2,817.6 tok/s | 190.7 tok/s | 0.7 s |
+| long128k (127,998 tokens, `--kv q8`) | 131072 | 437 slots (5 layers, 93.3% hit) | 1,887.6 tok/s | 186.8 tok/s | 67.8 s |
+| long128k (127,998 tokens, `--kv q8 --mmproj`) | 262144 | 464 shared slots (4 layers, 95.1% hit) | 1,942.3 tok/s | 185.4 tok/s | 65.9 s |
+| long250k (249,978 tokens, `--kv q8`, pre-shared-pool) | 262144 | 437 slots (5 layers, 93.4% hit) | 1,512.8 tok/s | 187.8 tok/s | 165.3 s |
 
 ## Credits and licence
 

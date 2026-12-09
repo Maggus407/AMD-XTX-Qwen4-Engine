@@ -236,6 +236,6 @@ Speed with a full context (`bench/workloads/long128k.txt` and `long250k.txt`, 51
 
 ## Credits and licence
 
-Upstream engine: [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine). The 7900 XT adaptations also draw on `rdna3-qwen4-opt` (dynamic per-layer MoE VRAM budgeting and GPU MoE LRU/LFU caching) and `Avalon` (`moe-ring-ahead.h` and `gdn-wmma.cu`).
+Upstream engine: [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine). The 7900 XT adaptations also draw on [Theblackcat98/rdna3-qwen4-opt](https://github.com/Theblackcat98/rdna3-qwen4-opt) (dynamic per-layer MoE VRAM budgeting and GPU MoE LRU/LFU caching) and `Avalon` (`moe-ring-ahead.h` and `gdn-wmma.cu`).
 
 MIT (declared in `Cargo.toml`). The design draws on llama.cpp and Strata (both MIT) and hipfire (Apache-2.0).

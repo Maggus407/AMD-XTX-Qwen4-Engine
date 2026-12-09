@@ -183,12 +183,14 @@ Branch `7900xt-moe-cache-streaming` adapts this engine for a **20 GiB Radeon RX 
 - **Host PLE optimization** ([crates/gguf/src/model.rs](crates/gguf/src/model.rs), [crates/model/src/ple.rs](crates/model/src/ple.rs)): 4-thread parallel prefetch of the 11.5 GB n-gram table and zero-allocation `embedding_into` (`0.06–0.10 ms/round`).
 - **Opt-in chunked WMMA GDN** (`PF_GDN_WMMA=1`, [kernels/pf_gdn_prep.comp](kernels/pf_gdn_prep.comp), [kernels/pf_gdn_scan.comp](kernels/pf_gdn_scan.comp)): Ported from `gdn-wmma.cu`; `pf_gdn_delta.comp` remains default as it is both faster and FP32-exact.
 
-### Measured Results (`--ctx 65536`, `UD-IQ4_XS`, `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1`)
-- **2,005-token prompt + 200 generated tokens** (`MTP --spec 2`, `DEVICE_KEEP=64 MiB`):
-  - **Prefill**: **`2,801.6 tok/s`** (`715.7 ms`, `TTFT 748.9 ms`)
-  - **Decode**: **`182.6 tok/s`** (`12.03 ms` median round, `min 7.92 ms`, `114/149` draft accepted)
-  - **MoE Cache**: `5` spilled layers (`[35..39]`), `519` slots (`843.4 MiB`), `87.3%` cold-start hit (`~91.3–91.9%` warm), `lookup 0.44 ms`
-- **With `--kv q8 --mmproj mmproj-BF16.gguf`**: K/V drops from `1,452 MiB` to `792 MiB`, expanding `MoeCache` to **`924` slots (`1,501.5 MiB`, 72.2% of spilled experts)** with vision running on GPU (weights in `Heap::Host`, borrowing `396 MiB` of prefill scratch).
+### Measured Results (`--ctx 65536`, `UD-IQ4_XS`, `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1`, `DEVICE_KEEP=64 MiB`)
+
+| Config | KV Cache | `MoeCache` | Prefill (`2,005` tok) | Decode (`200` tok) | Median Round |
+| --- | --- | --- | ---: | ---: | ---: |
+| **Default (`--kv f16`)** | `1,452 MiB` | `519` slots (`843.4 MiB`, `40.5%`) | **`2,801.6 tok/s`** (`715.7 ms`) | **`182.6 tok/s`** (cold) | `12.03 ms` |
+| **`--kv q8 --mmproj`** (`llama-swap` default) | `792 MiB` | **`924` slots** (`1,501.5 MiB`, `72.2%`) | `2,311.8 tok/s` (`867.3 ms`) | **`183.8 tok/s`** (cold) / **`181.1 tok/s`** (warm, `t=0.6`) | **`11.34 ms`** / **`10.83 ms`** |
+
+*(With `--kv q8`, `MoeCache` expands from `519` to `924` slots, `ple` on a warm page cache is `6–8 µs/round`, and `--mmproj mmproj-BF16.gguf` runs vision on GPU with weights in `Heap::Host`, borrowing `396 MiB` of prefill scratch.)*
 
 ## Credits & Licence
 

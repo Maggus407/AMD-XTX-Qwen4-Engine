@@ -26,6 +26,11 @@ layout(constant_id = 1) const uint HOT = 0;
 // Slot cache (TODO T3, kernels/attn_promote.comp): 0 = none. Otherwise a cold cell whose block has a
 // slot (`smap[block]` < SLOTS) is read from the slot planes `sk` / `sv` on the card: the same bytes.
 layout(constant_id = 2) const uint SLOTS = 0;
+// Phase 3, Q8_0 cells (TODO F29): 0 = a cell's three loads when the cell is accumulated — a capture shows
+// a wave waiting ≈ 300 ns for each (F28) —, 2 or 4 = the loads of that many cells are issued together and
+// the cells are accumulated then (a cell past the workgroup's last is the last one again: read, not used,
+// so that no load stands under a branch). The same sums in the same order.
+layout(constant_id = 3) const uint AHEAD = 0;
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer W32 { uint v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer QV4 { vec4 v[]; };
 layout(push_constant, scalar) uniform P {
@@ -153,7 +158,34 @@ void main() {
         [[unroll]] for (uint k = 0u; k < 4u; k++)
             [[unroll]] for (uint t = 0u; t < 8u; t++) acc[k][t] = 0.0;
         uint n_here = min(64u, n - c * 64u);
-        for (uint i = 0u; i < n_here; i++) {
+        for (uint i0 = 0u; AHEAD != 0u && KVQ8 != 0u && i0 < n_here; i0 += AHEAD) {
+            uint dw[4];
+            int va[4], vb[4];
+            [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                if (u < AHEAD) {
+                    W32 vw = W32(cell_at(p.vc, p.vh, p.sv, cells[min(i0 + u, n_here - 1u)], j, 272ul));
+                    dw[u] = vw.v[l >> 3];
+                    va[u] = int(vw.v[4u + 2u * l]);
+                    vb[u] = int(vw.v[5u + 2u * l]);
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                if (u < AHEAD && i0 + u < n_here) {
+                    float x[8];
+                    vec2 dd = unpackHalf2x16(dw[u]);
+                    float d = ((l >> 2) & 1u) == 0u ? dd.x : dd.y;
+                    [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                        x[t] = float(bitfieldExtract(va[u], int(8u * t), 8));
+                        x[4u + t] = float(bitfieldExtract(vb[u], int(8u * t), 8));
+                    }
+                    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                        float e = el[(i0 + u) * 8u + 4u * w + k] * d;
+                        [[unroll]] for (uint t = 0u; t < 8u; t++) acc[k][t] += e * x[t];
+                    }
+                }
+            }
+        }
+        for (uint i = 0u; (AHEAD == 0u || KVQ8 == 0u) && i < n_here; i++) {
             uint cell = cells[i];
             float x[8];
             float d = 1.0;

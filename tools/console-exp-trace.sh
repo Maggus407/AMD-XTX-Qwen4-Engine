@@ -11,9 +11,10 @@
 #   checked against the CPU and timed, for the served single-f16 kernels and for the two-product ones.
 # Step 2, `MESA_VK_TRACE=rgp` with a capture per submission and instruction timing: one process per
 #   (kernels, product, run); its last capture is the timed chain (one dispatch) and is kept as
-#   <kernel>-run<n>.rgp, the others (uploads, the checked run) are deleted. Open with RadeonGPUProfiler:
-#   the share of samples on the waits for global loads, for shared memory, on the barriers and in the
-#   decode arithmetic, per run size.
+#   <kernel>-run<n>.rgp, the others (uploads, the checked run) are deleted. Read with
+#   `tools/sqtt_read.py walk <file>.rgp` (per instruction: times issued, time until the wave's next one)
+#   or in RadeonGPUProfiler: the waits for global loads, for shared memory, the barriers and the decode
+#   arithmetic, per run size.
 # Stops at the first kernel amdgpu message. Results: bench/results/F24-<stamp>/.
 set -uo pipefail
 compositors='Hyprland|sway|kwin_wayland|gnome-shell|niri|river|labwc|weston'

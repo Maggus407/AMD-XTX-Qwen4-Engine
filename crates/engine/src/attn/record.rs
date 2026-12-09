@@ -56,6 +56,18 @@ pub const SCORE_MM_COLS: u32 = 64;
 /// Step-buffer word that holds the position of the token being decoded.
 pub const STEP_POS: u64 = 0;
 
+/// Cells whose V loads `attn_sparse` issues together in its phase 3 (`ATTN_SPARSE_AHEAD` = 0, 2 or 4;
+/// TODO F29). 0 = a cell's loads when the cell is accumulated.
+pub fn sparse_ahead() -> u32 {
+    static AHEAD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *AHEAD.get_or_init(|| match std::env::var("ATTN_SPARSE_AHEAD").as_deref() {
+        Err(_) | Ok("0") => 0,
+        Ok("2") => 2,
+        Ok("4") => 4,
+        Ok(v) => panic!("ATTN_SPARSE_AHEAD = {v}"),
+    })
+}
+
 impl AttnKernels {
     pub fn new(gpu: &Gpu) -> Result<AttnKernels> {
         let on = |name: &str| std::env::var(name).is_ok_and(|v| v != "0");
@@ -113,8 +125,8 @@ impl AttnKernels {
                 gpu.kernel("attn_topk_wide2", kernels::ATTN_TOPK_WIDE2, 32, &[])?,
             ],
             sparse: [
-                gpu.kernel(sname, sspv, 32, &[0])?,
-                gpu.kernel(sname, sspv, 32, &[1])?,
+                gpu.kernel(sname, sspv, 32, &[0, 0, 0, sparse_ahead()])?,
+                gpu.kernel(sname, sspv, 32, &[1, 0, 0, sparse_ahead()])?,
             ],
             combine,
             xp,

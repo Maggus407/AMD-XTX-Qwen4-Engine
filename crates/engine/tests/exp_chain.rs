@@ -9,6 +9,8 @@
 //!   EXP_ONLY=gate|down  one of the two products (default both)
 //!   EXP_SPLIT=1         the two-product kernels (`gemm_exps_iq4_xs`, `gemm_expi_q4_k`) on split operands
 //!                       instead of the served single-f16 ones (`gemm_exp_iq4_xs`, `gemm_exp_q4_k`)
+//!   EXP_AHEAD=0|1|2|4   single-f16 kernels: k-steps whose pair tiles are in flight (TODO F25; 0 = load at use)
+//!   EXP_WAHEAD=1        with EXP_AHEAD: the next weight block's words loaded before the products (TODO F25)
 //!   EXP_EXPERTS=n       upload only the first n experts (every item then reads expert `i % n`); 256
 //!   EXP_LAYER=20        trunk layer the weights come from
 //!   EXP_REPS=20         timed submissions per case; EXP_CHAIN=n dispatches per submission (1)
@@ -87,6 +89,10 @@ fn exp_chain() {
     );
     let only = std::env::var("EXP_ONLY").ok();
     let split = std::env::var("EXP_SPLIT").is_ok_and(|v| v == "1");
+    let ahead = env_u32("EXP_AHEAD", 0);
+    assert!(matches!(ahead, 0 | 1 | 2 | 4), "EXP_AHEAD = {ahead}");
+    let wahead = env_u32("EXP_WAHEAD", 0);
+    assert!(wahead <= 1 && (wahead == 0 || ahead != 0), "EXP_WAHEAD = {wahead} needs EXP_AHEAD");
     let nexp = env_u32("EXP_EXPERTS", EXPERTS).clamp(1, EXPERTS);
     let layer = env_u32("EXP_LAYER", 20);
     let reps = env_u32("EXP_REPS", 20).max(1);
@@ -113,6 +119,12 @@ fn exp_chain() {
             "single-f16 (served)"
         }
     );
+    if !split && ahead != 0 {
+        println!(
+            "EXP_AHEAD={ahead} EXP_WAHEAD={wahead}: pair tiles of {ahead} k-step(s) in flight{}, every value compared with EXP_AHEAD=0",
+            if wahead != 0 { ", the next weight block loaded before the products" } else { "" }
+        );
+    }
     println!(
         "{:<26} {:>6} {:>4} {:>5} {:>7} {:>9} {:>10} {:>10} {:>11} {:>9} {:>9}",
         "kernel",
@@ -153,9 +165,11 @@ fn exp_chain() {
         let kern = if split {
             g.kernel(kname, spv, 32, &[])
         } else {
-            g.kernel(kname, spv, 32, &[0])
+            g.kernel(kname, spv, 32, &[0, ahead, wahead])
         }
         .unwrap();
+        // the form without load-ahead, to compare every result bit with (TODO F25)
+        let kern0 = (!split && ahead != 0).then(|| g.kernel(kname, spv, 32, &[0, 0]).unwrap());
         let wbuf = g
             .buffer(Heap::Device, (stride * nexp as u64).next_multiple_of(256))
             .unwrap();
@@ -223,12 +237,38 @@ fn exp_chain() {
                 b_lo: if split { b_lo } else { 0 },
                 s: if with_s { sbuf.addr } else { 0 },
             };
+            let c_len = pairs as usize * rows as usize * 4;
+            let plain = kern0.as_ref().map(|k0| {
+                g.once(|r| {
+                    r.fill(&cbuf, 0, cbuf.size, 0x7fc0_0000);
+                    r.barrier();
+                    r.dispatch(k0, [EXPERTS, rows / 64, 1], &args);
+                })
+                .unwrap();
+                let mut c = vec![0u8; c_len];
+                g.download(&cbuf, 0, &mut c).unwrap();
+                c
+            });
             g.once(|r| {
                 r.fill(&cbuf, 0, cbuf.size, 0x7fc0_0000); // NaN: unwritten cells fail the check
                 r.barrier();
                 r.dispatch(&kern, [EXPERTS, rows / 64, 1], &args);
             })
             .unwrap();
+            if let Some(plain) = plain {
+                let mut c = vec![0u8; c_len];
+                g.download(&cbuf, 0, &mut c).unwrap();
+                let differ = c
+                    .chunks_exact(4)
+                    .zip(plain.chunks_exact(4))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    differ, 0,
+                    "{kname} run {run}: {differ} of {} values differ from EXP_AHEAD=0",
+                    c_len / 4
+                );
+            }
             // check: a few experts, their first and last pair, every row
             let mut worst = 0f64;
             for item in [0u32, 1, 97, 255] {
@@ -298,5 +338,8 @@ fn exp_chain() {
             g.free(b);
         }
         g.destroy_kernel(kern);
+        if let Some(k0) = kern0 {
+            g.destroy_kernel(k0);
+        }
     }
 }

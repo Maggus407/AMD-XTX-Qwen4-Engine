@@ -11,6 +11,8 @@ tools/tensor-dump/mtp-dump
 tools/tensor-dump/tensor-dump-vk
 # raw selection dumps of examples/sel_trace (TODO T0): 7.9 MB each, written again by a run
 bench/results/*/sel-*.bin
+# RGP captures of tools/console-exp-trace.sh (TODO F24): 16-43 MB each; their *.walk.txt is tracked
+bench/results/*/*.rgp
 # Claude Code worktrees and scratch
 .claude/worktrees/
 .claude/*.patch

@@ -10,6 +10,8 @@
 //! `real − same` is the most a form that reads each block once could take (it still reads the union,
 //! 7–8× `same`'s cells). Synthetic cells, no model file; needs `bench/results/T0-20261208/sel-*.bin`.
 //! `cargo test -p engine --release --test f9_traffic -- --ignored --nocapture`
+//!   F9_DEPTH=126000 F9_KIND=real|same|spread   one depth and one kind, one pass: the process then ends on
+//!                                              that chain (for a capture, TODO F28)
 
 use engine::attn::{AttnKernels, N_CHUNKS, TOP_BLOCKS};
 use gpu::{Gpu, Heap, Staging};
@@ -107,7 +109,18 @@ fn sparse_round_by_selection() {
         "f9_traffic: attn_sparse (Q8_0), one round of {C} queries, ms per dispatch | per 1,024 tokens \
          (16 rounds × 10 layers); union = distinct blocks of the round"
     );
+    let only_depth: Option<u32> = std::env::var("F9_DEPTH").ok().map(|v| v.parse().unwrap());
+    let only_kind: Option<usize> = std::env::var("F9_KIND").ok().map(|v| {
+        ["real", "same", "spread"]
+            .iter()
+            .position(|k| *k == v)
+            .unwrap_or_else(|| panic!("F9_KIND = {v}"))
+    });
+    let passes = if only_kind.is_some() { 1 } else { 3 };
     for depth in [32000u32, 64000, 126000] {
+        if only_depth.is_some_and(|d| d != depth) {
+            continue;
+        }
         let Some(tr) = trace(depth) else {
             println!("depth {depth}: no sel-{depth}.bin, skipped");
             continue;
@@ -115,8 +128,11 @@ fn sparse_round_by_selection() {
         let rounds = tr.len() / C as usize;
         let mut ms = [[0f64; 3]; 3];
         let mut unions = [0f64; 3];
-        for pass in 0..3 {
+        for pass in 0..passes {
             for kind in 0..3 {
+                if only_kind.is_some_and(|k| k != kind) {
+                    continue;
+                }
                 let mut union = 0usize;
                 for rep in 0..REPS {
                     // layer `rep` of round `rep % rounds`
@@ -169,7 +185,10 @@ fn sparse_round_by_selection() {
             }
         }
         for (kind, name) in ["real", "same", "spread"].into_iter().enumerate() {
-            let best = (0..3).map(|p| ms[p][kind]).fold(f64::MAX, f64::min);
+            if only_kind.is_some_and(|k| k != kind) {
+                continue;
+            }
+            let best = (0..passes).map(|p| ms[p][kind]).fold(f64::MAX, f64::min);
             println!(
                 "depth {depth:>6} {name:<6} union {:>6.0}: {:.3} / {:.3} / {:.3} ms | {:.1} ms",
                 unions[kind],
@@ -181,10 +200,13 @@ fn sparse_round_by_selection() {
         }
     }
     // the partials of the last dispatch are numbers (the kernel ran on real cells)
-    let mut b = vec![0u8; 258 * 4];
-    g.download(&ar.buffer, part - base, &mut b).unwrap();
-    let m = f32::from_le_bytes(b[..4].try_into().unwrap());
-    assert!(m.is_finite(), "the first partial's maximum is {m}");
+    // (not with F9_KIND: the process then ends on the timed chain)
+    if only_kind.is_none() {
+        let mut b = vec![0u8; 258 * 4];
+        g.download(&ar.buffer, part - base, &mut b).unwrap();
+        let m = f32::from_le_bytes(b[..4].try_into().unwrap());
+        assert!(m.is_finite(), "the first partial's maximum is {m}");
+    }
 
     st.destroy(&g);
     ak.destroy(&g);

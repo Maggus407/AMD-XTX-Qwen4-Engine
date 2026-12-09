@@ -92,6 +92,18 @@ pub fn default_lpr(ty: GgmlType, units: u32, rows: u32) -> u32 {
     }
 }
 
+/// Rows of a stream whose weights the routed mat-vecs (`mvr_*`) load together (`MVR_AHEAD` = 0, 2 or 4;
+/// TODO K11). 0 = a row's loads when the row is computed.
+pub fn mvr_ahead() -> u32 {
+    static AHEAD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *AHEAD.get_or_init(|| match std::env::var("MVR_AHEAD").as_deref() {
+        Err(_) | Ok("0") => 0,
+        Ok("2") => 2,
+        Ok("4") => 4,
+        Ok(v) => panic!("MVR_AHEAD = {v}"),
+    })
+}
+
 /// Slot layout of a batched mat-vec ([`MatVec::record_batch`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Batch {
@@ -275,7 +287,7 @@ impl MatVec {
                 None => {
                     let k = r
                         .gpu()
-                        .kernel(name, spv, sh.wave, &[expert_cols, form])
+                        .kernel(name, spv, sh.wave, &[expert_cols, form, mvr_ahead()])
                         .expect("mat-vec pipeline");
                     ks.push((key, k));
                     ks.len() - 1

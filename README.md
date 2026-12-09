@@ -231,8 +231,8 @@ Speed with a full context (`bench/workloads/long128k.txt` and `long250k.txt`, 51
 | --- | --- | --- | --- | --- | --- |
 | short (1,923 tokens, `--kv q8 --mmproj`) | 262144 | 580 slots (4 layers, 92.8% hit) | 2,817.6 tok/s | 190.7 tok/s | 0.7 s |
 | long128k (127,998 tokens, `--kv q8`) | 131072 | 437 slots (5 layers, 93.3% hit) | 1,887.6 tok/s | 186.8 tok/s | 67.8 s |
-| long128k (127,998 tokens, `--kv q8 --mmproj`) | 262144 | 464 shared slots (4 layers, 95.1% hit) | 1,942.3 tok/s | 185.4 tok/s | 65.9 s |
-| long250k (249,978 tokens, `--kv q8`, pre-shared-pool) | 262144 | 437 slots (5 layers, 93.4% hit) | 1,512.8 tok/s | 187.8 tok/s | 165.3 s |
+| long128k (127,998 tokens, `--kv q8 --mmproj`, F6) | 262144 | 463 shared slots (4 layers) | 2,128.1 tok/s | 190.9 tok/s | 60.2 s |
+| long250k (249,978 tokens, `--kv q8 --mmproj`, F6) | 262144 | 463 shared slots (4 layers) | 1,668.5 tok/s | 188.7 tok/s | 149.9 s |
 
 ## Credits and licence
 

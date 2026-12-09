@@ -180,6 +180,8 @@ impl Prefill {
             comb: k("pf_combine", kernels::PF_COMBINE)?,
             conv: k("pf_gdn_conv", kernels::PF_GDN_CONV)?,
             delta: k("pf_gdn_delta", kernels::PF_GDN_DELTA)?,
+            gdn_prep: k("pf_gdn_prep", kernels::PF_GDN_PREP)?,
+            gdn_scan: k("pf_gdn_scan", kernels::PF_GDN_SCAN)?,
             ple_mix: k("pf_ple_mix", kernels::PF_PLE_MIX)?,
             ple_conv: k("pf_ple_conv", kernels::PF_PLE_CONV)?,
             mtp_in_batch: mtp_batch()
@@ -245,6 +247,8 @@ impl Prefill {
             self.comb,
             self.conv,
             self.delta,
+            self.gdn_prep,
+            self.gdn_scan,
             self.ple_mix,
             self.ple_conv,
             self.sort,

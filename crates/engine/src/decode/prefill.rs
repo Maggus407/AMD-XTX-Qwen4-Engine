@@ -129,6 +129,28 @@ args!(DeltaArgs {
     n_all: u32,
     pad: u32
 });
+args!(GdnPrepArgs {
+    qkv: u64,
+    ba: u64,
+    dt_bias: u64,
+    a: u64,
+    tp: u64,
+    n: u32,
+    ba_stride: u32
+});
+args!(GdnScanArgs {
+    s: u64,
+    qkv: u64,
+    ba: u64,
+    dt_bias: u64,
+    a: u64,
+    tp: u64,
+    o: u64,
+    n: u32,
+    ba_stride: u32,
+    n_all: u32,
+    pad: u32
+});
 args!(PleMixArgs {
     key: u64,
     value: u64,
@@ -274,6 +296,8 @@ pub(super) struct Prefill {
     comb: Kernel,
     conv: Kernel,
     delta: Kernel,
+    gdn_prep: Kernel,
+    gdn_scan: Kernel,
     ple_mix: Kernel,
     ple_conv: Kernel,
     mtp_in_batch: Option<Kernel>,

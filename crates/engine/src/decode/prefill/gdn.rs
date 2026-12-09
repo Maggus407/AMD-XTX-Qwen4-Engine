@@ -89,22 +89,59 @@ impl<'g> Decoder<'g> {
                 }
             }
         }
-        r.dispatch(
-            &pf.delta,
-            [4, 32, 1],
-            &DeltaArgs {
-                s: state,
-                qkv: s.qkv,
-                ba: s.ba,
-                dt_bias: w.dt_bias,
-                a: w.a,
-                o: s.o,
-                n: nr,
-                ba_stride: 64,
-                n_all: n,
-                pad: 0,
-            },
-        );
+        let use_wmma = std::env::var("PF_GDN_WMMA").is_ok_and(|v| v == "1")
+            && !std::env::var("PF_EXACT").is_ok_and(|v| v == "1");
+        if nr >= 16 && use_wmma {
+            let n_chunks = nr.div_ceil(16);
+            r.dispatch(
+                &pf.gdn_prep,
+                [16, n_chunks, 1],
+                &GdnPrepArgs {
+                    qkv: s.qkv,
+                    ba: s.ba,
+                    dt_bias: w.dt_bias,
+                    a: w.a,
+                    tp: s.tp,
+                    n: nr,
+                    ba_stride: 64,
+                },
+            );
+            r.barrier();
+            r.dispatch(
+                &pf.gdn_scan,
+                [32, 1, 1],
+                &GdnScanArgs {
+                    s: state,
+                    qkv: s.qkv,
+                    ba: s.ba,
+                    dt_bias: w.dt_bias,
+                    a: w.a,
+                    tp: s.tp,
+                    o: s.o,
+                    n: nr,
+                    ba_stride: 64,
+                    n_all: n,
+                    pad: 0,
+                },
+            );
+        } else {
+            r.dispatch(
+                &pf.delta,
+                [4, 32, 1],
+                &DeltaArgs {
+                    s: state,
+                    qkv: s.qkv,
+                    ba: s.ba,
+                    dt_bias: w.dt_bias,
+                    a: w.a,
+                    o: s.o,
+                    n: nr,
+                    ba_stride: 64,
+                    n_all: n,
+                    pad: 0,
+                },
+            );
+        }
         r.barrier();
         r.dispatch(
             &self.k.gdn.norm,

@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Push constants of `swiglu_pack16.comp`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SwigluPackArgs {
+    g: u64,
+    u: u64,
+    dst: u64,
+    stride: u32,
+    n: u32,
+    n_pad: u32,
+    kg: u32,
+}
+unsafe impl Args for SwigluPackArgs {}
+
 impl<'g> Decoder<'g> {
     /// MoE block of a chunk: `mixed` → `out`. Router, shared expert and gate logit are GEMMs; the routed
     /// experts run as f32 mat-vecs over the hit lists (slot = token × 8 + hit).
@@ -248,9 +262,29 @@ impl<'g> Decoder<'g> {
             s.u,
         );
         r.barrier();
-        swiglu(r, s.g, s.u, s.h, pairs * FF);
-        r.barrier();
-        g.record_pack_as(r, s.h, FF, FF, pairs, s.h16, s.h16_lo, pf.exp_split);
+        match exp_fuse(pf.exp_split) {
+            true => {
+                let n_pad = gemm::pad(pairs);
+                r.dispatch(
+                    &self.k.moe.swiglu_pack,
+                    [n_pad * (FF / 16) / 256, 1, 1],
+                    &SwigluPackArgs {
+                        g: s.g,
+                        u: s.u,
+                        dst: s.h16,
+                        stride: FF,
+                        n: pairs,
+                        n_pad,
+                        kg: FF / 16,
+                    },
+                );
+            }
+            false => {
+                swiglu(r, s.g, s.u, s.h, pairs * FF);
+                r.barrier();
+                g.record_pack_as(r, s.h, FF, FF, pairs, s.h16, s.h16_lo, pf.exp_split);
+            }
+        }
         let int2 = pf.exp_int.as_ref().filter(|_| {
             w.down.ty == GgmlType::Q4_K && !int2_off("down") && !mixer::single_role("exp_down")
         });

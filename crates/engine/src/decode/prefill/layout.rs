@@ -182,6 +182,13 @@ pub(super) fn moe_weight_bytes(split: bool) -> u64 {
     (first + gemm::w_bytes(2048, FF)) * if split { 2 } else { 1 }
 }
 
+/// The routed experts' SwiGLU writes its f16 tiles itself (`swiglu_pack16.comp`, TODO F11): single f16
+/// operands only; `PF_PACK_FUSE=0` = `swiglu` and `pack16` as two dispatches.
+pub(super) fn exp_fuse(split: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !split && *ON.get_or_init(|| !std::env::var("PF_PACK_FUSE").is_ok_and(|v| v == "0"))
+}
+
 pub(super) fn moe_s(base: u64, t: u64, wbig: u64, split: bool) -> (MoeS, u64) {
     let mut b = Bump(base);
     let pairs = max_pairs(t as u32);
@@ -204,10 +211,22 @@ pub(super) fn moe_s(base: u64, t: u64, wbig: u64, split: bool) -> (MoeS, u64) {
     };
     let gate = route();
     let up = route();
+    // The fused SwiGLU reads gate and up while it writes the tiles: they need a place of their own.
+    let h16 = if exp_fuse(split) {
+        let bytes = gemm::x_bytes(pairs, FF);
+        if bytes <= end - tail.0 {
+            tail.take(bytes)
+        } else {
+            b.take(bytes)
+        }
+    } else {
+        up
+    };
     let shared_gate = b.take(t * ff * 4);
     let shared_up = b.take(t * ff * 4);
     // SwiGLU updates the gate in place. Its pack runs after the up values are dead, and
-    // the two packed f16 tiles together occupy the same space as the f32 up values.
+    // the two packed f16 tiles together occupy the same space as the f32 up values (the routed tiles
+    // of the fused form: `h16` above).
     let s = MoeS {
         logits: b.take(t * 256 * 4),
         sg: shared_gate,
@@ -226,7 +245,7 @@ pub(super) fn moe_s(base: u64, t: u64, wbig: u64, split: bool) -> (MoeS, u64) {
         slot_of_pair: b.take(mp * 4),
         items: b.take(max_items(t as u32) as u64 * 16),
         x16p: ys,
-        h16: up,
+        h16,
         x16p_lo: ys + packed,
         h16_lo: up + gemm::x_bytes(pairs, FF),
         hsum: b.take(mp * (ff / 256) * 32),

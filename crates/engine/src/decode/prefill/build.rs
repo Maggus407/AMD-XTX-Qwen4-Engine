@@ -176,6 +176,17 @@ impl Prefill {
         gemm.correction
             .set(gemm::Correction::from_env("PF_DENSE_CORRECTION"));
         let expert = gemm::Correction::from_env("PF_EXPERT_CORRECTION").specialization(split);
+        // k-steps whose pair tiles are in flight in the single-f16 expert GEMMs (`inc/gemm_exp.glsl`, TODO F25:
+        // bit-identical, +8 % cold prefill at 2,048-token chunks); `PF_EXP_AHEAD=0` = a tile loaded at its product
+        let exp_ahead: u32 = std::env::var("PF_EXP_AHEAD").map_or(1, |v| match v.as_str() {
+            "0" => 0,
+            "1" => 1,
+            "2" => 2,
+            "4" => 4,
+            _ => panic!("PF_EXP_AHEAD = {v}"),
+        });
+        // with it: the next weight block's words loaded before the products (`PF_EXP_WAHEAD=1`, TODO F25)
+        let exp_wahead = (exp_ahead != 0 && std::env::var("PF_EXP_WAHEAD").is_ok_and(|v| v == "1")) as u32;
         Ok(Prefill {
             gemm,
             pre: k("pf_hc_pre", kernels::PF_HC_PRE)?,
@@ -207,15 +218,15 @@ impl Prefill {
             exp: vec![
                 (
                     GgmlType::IQ4_XS,
-                    gpu.kernel("gemm_exp_iq4_xs", kernels::GEMM_EXP_IQ4_XS, 32, &[expert])?,
+                    gpu.kernel("gemm_exp_iq4_xs", kernels::GEMM_EXP_IQ4_XS, 32, &[expert, exp_ahead, exp_wahead])?,
                 ),
                 (
                     GgmlType::Q4_K,
-                    gpu.kernel("gemm_exp_q4_k", kernels::GEMM_EXP_Q4_K, 32, &[expert])?,
+                    gpu.kernel("gemm_exp_q4_k", kernels::GEMM_EXP_Q4_K, 32, &[expert, exp_ahead, exp_wahead])?,
                 ),
                 (
                     GgmlType::Q5_K,
-                    gpu.kernel("gemm_exp_q5_k", kernels::GEMM_EXP_Q5_K, 32, &[expert])?,
+                    gpu.kernel("gemm_exp_q5_k", kernels::GEMM_EXP_Q5_K, 32, &[expert, exp_ahead, exp_wahead])?,
                 ),
             ],
             exp1: if split && (mixer::single_role("exp_gu") || mixer::single_role("exp_down")) {

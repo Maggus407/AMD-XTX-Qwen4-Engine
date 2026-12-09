@@ -32,7 +32,56 @@ void WALK(uint e, uint s0, uint s1) {
     uint iters = (rpg + 15u) / 16u;                   // uniform
     uint sb = j16 >> 3, j = j16 & 7u, P = j >> 1, sh = 4u * (j & 1u);
     uint64_t wa = p.w + uint64_t(e) * p.w_stride + uint64_t(144u * sb);
-    for (uint i = 0u; i < iters; i++) {
+#ifndef Q4_I8
+    // AHEAD (TODO K11): the weights of AHEAD rows of the stream are loaded together, then the rows are
+    // computed (see inc/mvr_iq4_xs_walk.glsl). The same sums in the same order.
+    for (uint i0 = 0u; AHEAD != 0u && i0 < iters; i0 += AHEAD) {
+        uvec4 hh[4], qa[4], qb[4];
+        [[unroll]] for (uint u = 0u; u < 4u; u++) {
+            if (u < AHEAD) {
+                uint rc = min(r0 + stream + 16u * (i0 + u), p.rows - 1u);
+                W128 w = W128(wa + uint64_t(rc) * uint64_t(p.row_bytes));
+                hh[u] = w.v[0];
+                qa[u] = w.v[1u + 2u * P];
+                qb[u] = w.v[2u + 2u * P];
+            }
+        }
+        [[unroll]] for (uint u = 0u; u < 4u; u++) {
+            if (u < AHEAD && i0 + u < iters) {
+                uint row = r0 + stream + 16u * (i0 + u);
+                precise float a[H];
+                [[unroll]] for (uint c = 0u; c < H; c++) a[c] = 0.0;
+                if (row < rend) {
+                    uvec4 h = hh[u], q0 = qa[u], q1 = qb[u];
+                    vec2 dm = unpackHalf2x16(h.x);
+                    uvec2 sm = scale_min_k4(j, uint[3](h.y, h.z, h.w));
+                    uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+                    precise float s[H];
+                    [[unroll]] for (uint c = 0u; c < H; c++) s[c] = 0.0;
+                    [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                        uint q = qd[g] >> sh;
+                        vec4 wv;
+                        if (Q4B != 0u) {
+                            uint m = q & 0x0F0F0F0Fu;
+                            wv = vec4(m & 255u, (m >> 8) & 255u, (m >> 16) & 255u, m >> 24);
+                        } else {
+                            wv = vec4(q & 15u, (q >> 8) & 15u, (q >> 16) & 15u, (q >> 24) & 15u);
+                        }
+                        [[unroll]] for (uint c = 0u; c < H; c++) s[c] += dot(wv, xr[c][g]);
+                    }
+                    [[unroll]] for (uint c = 0u; c < H; c++)
+                        a[c] = dm.x * float(sm.x) * s[c] - dm.y * float(sm.y) * xs[c];
+                }
+                [[unroll]] for (uint c = 0u; c < H; c++) {
+                    float v = a[c];
+                    for (uint o = 8u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+                    if (j16 == 0u && row < rend) F32Buf(p.y).v[sl[c] * p.y_stride + row] = v;
+                }
+            }
+        }
+    }
+#endif
+    for (uint i = 0u; AHEAD == 0u && i < iters; i++) {
         uint row = r0 + stream + 16u * i;
         precise float a[H];
         [[unroll]] for (uint c = 0u; c < H; c++) a[c] = 0.0;

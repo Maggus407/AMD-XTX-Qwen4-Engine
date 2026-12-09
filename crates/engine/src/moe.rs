@@ -162,6 +162,8 @@ impl MoeScratch {
 pub struct MoeKernels {
     pub(crate) route: Kernel,
     pub(crate) swiglu: Kernel,
+    /// `swiglu` writing f16 tiles for the prefill GEMM (`swiglu_pack16.comp`, TODO F11).
+    pub(crate) swiglu_pack: Kernel,
     pub(crate) combine: Kernel,
 }
 
@@ -170,6 +172,7 @@ impl MoeKernels {
         Ok(MoeKernels {
             route: gpu.kernel("moe_route", kernels::MOE_ROUTE, 32, &[])?,
             swiglu: gpu.kernel("swiglu", kernels::SWIGLU, 32, &[])?,
+            swiglu_pack: gpu.kernel("swiglu_pack16", kernels::SWIGLU_PACK16, 32, &[])?,
             combine: gpu.kernel("moe_combine", kernels::MOE_COMBINE, 32, &[])?,
         })
     }
@@ -336,7 +339,7 @@ impl MoeKernels {
     }
 
     pub fn destroy(self, gpu: &Gpu) {
-        for k in [self.route, self.swiglu, self.combine] {
+        for k in [self.route, self.swiglu, self.swiglu_pack, self.combine] {
             gpu.destroy_kernel(k);
         }
     }

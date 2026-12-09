@@ -243,3 +243,110 @@ Numbers are against the 1,024-token chunk model in note 09 (≈360 ms per 1,024 
   <https://neurips.cc/virtual/2025/loc/san-diego/poster/118224>
 - Microsoft, *BitNet b1.58 2B-4T* — <https://huggingface.co/microsoft/bitnet-b1.58-2B-4T/discussions/47>
 - Repo records: `research/04`, `research/08`, `TODO.md` sections K9, P1–P4, X1; `TODO-history.md:349-451`.
+
+---
+
+## 9. Addendum, 2026-12-09 evening: audit against the plan, one idea killed, one new lever
+
+Asked to check how much of the list above is already tried. This section is that audit, plus a
+measurement made from the repository's own dumps (host only, no GPU, no code changed).
+
+> **Checked the same night against the tree: this section describes the plan as of 12:12 (commit
+> 55f2585), before section F was worked. Read it with these corrections** (boxes in
+> `todo/2026-12-09-prefill.md`):
+>
+> - 2,048-token chunks are gated and served (F3, F4), on single f16, which is the served format since
+>   F7 by the user's decision — not "failed". The endpoint is at 3,830–4,086 prompt tok/s on `long`,
+>   not 2,619; the gap to Carnelian's 6,016 is ≈ 1.5×, not 2.3×.
+> - §9.3 is void. F18 put one role at a time on one f16 product (`PF_SINGLE`): every role alone moves
+>   the logits as far as all together, there are no "safe roles", and F19 (mixed format) is void by
+>   that. In the served format `Correction::specialization(false)` is 0 and the expert kernels are
+>   built with 0: `PF_DENSE_CORRECTION` and `PF_EXPERT_CORRECTION` select nothing there.
+>   **`PF_DENSE_CORRECTION=weight` run all the same, 2026-12-09 22:15 (desktop, 238 s, 0 kernel amdgpu
+>   lines; `bench/results/R10-20261209/`), split prefill, `both` beside it on the same build:**
+>   `prefill_vs_steps` misses — KL mean 1.45e-2, worst 0.757, top-1 125/128 (`both` 1.80e-3 / 0.155 /
+>   126), at 3,200 tokens 1.10e-2 / 0.331, 249/256 (`both` 6.69e-3 / 0.191, 248/256); `prefill_mtp`
+>   136/144 (`both` 141/144). q91b, 4,000 positions: 6.18e-3 from `both` (84 flips, 1 above 1 logit),
+>   against llama.cpp Vulkan 1.43e-2, 132 flips, 4 above 1 logit (`both` 1.41e-2, 130, 7). So the
+>   activation-lo term of the dense matrices alone costs the distance of single f16 (F7: 1.35e-2 on
+>   `prefill_vs_steps`, 6.6e-3 from split): F18's finding once more, and no reason to build §9.3.
+> - The "71 ms of expert decode" are not a per-chunk cost (F2: the two expert kernels cost 121 ms per
+>   1,024 tokens at 1,024-token chunks and 126 at 2,048; F24 step 1: 13–22 % fixed).
+> - §9.2's conclusion stands, its table is replaced below by F9's (`union.py`, reproducible), and
+>   F9's card run gives the reason: the reads are ≤ 11 % of `attn_sparse`.
+> - State persistence has no measured demand (F23: 0 of 8 sessions continued after a process end in
+>   four days); F26 stays unbuilt.
+> - Still open and untried: F8 (4,096-token chunks), F21 (GDN scan), F25 (expert pipeline, after
+>   F24's capture). F10 is moot under single f16.
+
+### 9.1 What is actually untried (checked, not assumed)
+
+| idea | status in the repo | verdict |
+| --- | --- | --- |
+| 2,048-token chunks (`PF_MAX_TOK`) | code exists, scratch computed (383.0 MiB, B9's table), **never gate-tested end to end**: X1 ran out of VRAM and the one attempt used a since-removed allocator (X1's record) | untried, zero code |
+| 4,096-token chunks | `PF_MAX` = 2048; scoped in X1 as "later, not a priority" | untried |
+| Q8_0 / Q6_K / BF16 dense on two products | X1: "**Not done:** Q8_0 dense products (`ssm_out` …)" | untried, ~18 ms |
+| per-matrix correction budget | switches exist but are **global** (§9.3 below) | untried, ~10 lines |
+| expert kernel software pipeline (2 LDS buffers, staged commit) | only the 16-byte LDS *store* variant was tried (`TODO-history.md:451`), which is a different change | untried; needs a stall profile |
+| GDN chunk-parallel scan | X1: "Consider chunk-parallel GDN after the GEMM work" | untried, ~15 ms |
+| state persistence / warm prefix library | named in `research/06:139` as "further out", never built; park/unpark is RAM-only and dies with the process | untried |
+| attention "block-major over the round's union" | Q4 measured the *window* case and rejected it (the loads are not the cost there); never measured for prefill | **killed below** |
+| ternary, fp8, int4/int8 matrix, hipBLASLt, IREE/Mirage, own driver, megakernel, fp16 accumulate | all measured or closed in K9 / P / `research/04` / `research/08` / X1 | do not reopen |
+
+### 9.2 The attention union idea is dead — measured, not argued
+
+The proposal was: make the 64 queries of a prefill round share each K/V block read. The repository has
+the selection dumps to check it without a GPU (`bench/results/T0-20261208/sel-*.bin`, 384 teacher-forced
+steps, 10 layers). A union of 64 consecutive queries' selections:
+
+| depth | mean union (blocks) | compute vs today | traffic vs today | union / block space |
+| --- | ---: | ---: | ---: | ---: |
+| 32K | 3,885 | ×7.6 | ÷8.4 | 48.6 % |
+| 64K | 4,037 | ×7.9 | ÷8.1 | 25.2 % |
+| 126K | 4,894 | ×9.6 | ÷6.7 | 15.5 % |
+
+(Numbers of `bench/results/F9-20261209/union.py`, rounds of 64 aligned at step 0, mean over rounds and
+layers; the first version of this table had 3,881 / 3,718 / 5,065 from a script that was not kept.)
+
+Dense-over-union trades 7–8× less traffic for 8–10× more arithmetic. Even at WMMA rate the masked
+version is a wash at 20K and a loss at 126K, and `attn_sparse` is not proven traffic-bound in the first
+place (it runs at ~69 % of the 918 GB/s roof if every byte were a DRAM read, but at 5K depth the whole
+K/V set is 5 MB and lives in the 96 MB Infinity Cache). Drop it. The 36 ms stay unexplained until a
+stall profile says what they are — which is the same missing measurement as the expert decode.
+
+### 9.3 The one genuinely new lever: a correction budget per matrix
+
+`gemm::Correction` has three modes — `both` (3 products), `weight` (weight-lo only = single-f16
+activations), `activation` (activation-lo only) — and `gemm.correction` is a `Cell` read at *record*
+time (`crates/engine/src/gemm.rs:326`). Two facts:
+
+- The switches are **global per build**: `PF_DENSE_CORRECTION` applies to every three-product dense
+  product and `PF_EXPERT_CORRECTION` only reaches the non-int2 kernels, i.e. in the default serving
+  config it affects the MTP block's Q5_K experts and nothing else (`moe.rs:237,288` take `exp_int`
+  first). So the trunk experts cannot be budgeted today, and the dense matrices cannot be budgeted
+  individually.
+- Because the mode is read per recorded product, **per-matrix budgets need ~10 lines**: set
+  `pf.gemm.correction` by role before each `pf_mul`, and the three specialisations already exist.
+
+Why it could pay: the three-product dense matrices are 1.043 G MAC/token (Q8_0, Q6_K, BF16, F32). Two
+products instead of three saves 23 ms per 1,024-token chunk (6.4 %); one instead of three on the safe
+roles saves up to 30 ms. The safe roles are the ones whose output is immediately normed, gated or
+quantised anyway: attention K/V (quantised to Q8_0 in the cache right after), the mixer down/up (RMS
+norm + SiLU follow), the shared expert gate/up (SwiGLU), while `ssm_out`, `attn_output`, the GDN input
+and the router feed the residual and should keep both terms. The zero-code first step is
+`PF_DENSE_CORRECTION=weight` with `q91b` and `prefill_vs_steps`, which nobody has run (the X1 sweep
+gated the *activation-only* mode, which is the other direction).
+
+This is the only untried route below three/two products that is not the already-failed single-f16.
+
+### 9.4 What I would still bet on, in order
+
+1. `PF_DENSE_CORRECTION=weight` gate run (zero code, ~1 h of card time incl. the gates). If it passes,
+   the per-matrix table is the next 10 lines.
+2. The 2,048 profile + gates (zero code) — the largest measured-and-untried item in the whole plan.
+3. One RGP capture of a prefill chunk, to price the 36 ms of attention and the 71 ms of expert decode
+   before either rewrite.
+4. State persistence (§4.1 of the note) — the only change on any list that a user feels by an order of
+   magnitude.
+
+Nothing else in this note survived the audit as both new and large.

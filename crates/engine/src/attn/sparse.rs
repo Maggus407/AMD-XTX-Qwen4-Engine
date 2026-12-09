@@ -45,7 +45,11 @@ impl AttnKernels {
                 ])
             };
             let prep = form("attn_prep", kernels::ATTN_PREP, &[(self.mpos != 0) as u32])?;
-            let sparse = form("attn_sparse", kernels::ATTN_SPARSE, &[slots])?;
+            let sparse = form(
+                "attn_sparse",
+                kernels::ATTN_SPARSE,
+                &[slots, super::record::sparse_ahead()],
+            )?;
             // built without a slot cache too (never recorded then)
             let promote = form(
                 "attn_promote",

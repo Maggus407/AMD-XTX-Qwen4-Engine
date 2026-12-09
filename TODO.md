@@ -1612,6 +1612,35 @@ K4 first only for deep contexts.**
   experiment kernel and `--test int8dot` stay in the tree; nothing in the engine uses them. Not looked at: the routed
   gate / up (75 % of its body is the codebook, P1), the dense kernels (memory-bound at one column, K6).
 
+- [x] K11 `host` → `card` The routed expert mat-vecs with their weight loads ahead (F28, 2026-12-09:
+  a capture of `mvr_iq4_xs` and `mvr_q4_k` alone, `--test trace_chain mvr_chain`, one layer, read cold):
+  50–65 % of a wave slot's time is one wait per block of a row — two or three `global_load`, then
+  `s_waitcnt` for exactly those, ≈ 1.2–1.5 µs each — and 13–32 % of the slots are empty. The remedy of
+  F25 (prefill expert GEMMs: −25 %, +8 % cold prefill): issue the next block's loads before the present
+  block's arithmetic, with no load under a branch whose registers are copied at the join. Exact, so the
+  gates are the bit comparisons (`mvr_forms_same_bits`, `window_own`), then the window and the endpoint.
+  What it can return is open: these weights have to be read in any case (0.55 GB per column and
+  token), and how much of the wait is latency and how much is traffic the capture does not say. Measure
+  in `mvr_chain` first (1 and 3 columns), as F25 did in `exp_chain`.
+  **Built and measured 2026-12-10 (`bench/results/K11-20261210/`, 0 kernel amdgpu lines): bit-identical
+  and no gain — not adopted, `MVR_AHEAD` stays 0.** `inc/mvr_iq4_xs_walk.glsl`, `inc/mvr_q4_k_walk.glsl`,
+  spec constant `AHEAD` (0 = the form before, unchanged in its instruction count: 346 / 326): the weights
+  of 2 or 4 rows of a stream are loaded together (a row past the end from the matrix's last row, so no
+  load stands under a branch), then the rows are computed; the compiled code issues 8 loads before its
+  first wait. 96 VGPRs at one column as before, 120–144 at three (12 or 10 waves per SIMD against 16).
+  `mvr_chain`, median µs per layer, two passes, the outputs' hash equal in every form:
+
+  | | gate + up, 1 column | gate + up, 3 columns | down, 1 column | down, 3 columns |
+  | --- | --- | --- | --- | --- |
+  | AHEAD 0 (four runs) | 10.6–10.7 | 27.8–28.0 | 5.6 | 13.2–13.3 |
+  | AHEAD 2 | 11.1, 11.1 | 27.2, 27.2 | 5.7, 5.7 | 13.2, 13.2 |
+  | AHEAD 4 | 11.2, 11.2 | 27.8, 27.7 | 5.6, 5.6 | 12.9, 13.0 |
+
+  +4 % at one column, −2.5 % at best at three: the wait F28 saw is the weights arriving, not a latency
+  that overlapping hides — these kernels read their matrix once and are done. **What the capture does
+  and does not say:** a wait on loads is a candidate, not a gain; F25's tiles were small and re-read
+  per k-step (latency), these are the kernel's whole input (traffic). (The untraced timings of F28's run,
+  23.0 / 65.7 µs for the same chains, were the disturbed ones.)
 ## P — Outside proposal of 2026-12-08: compiler, megakernel, own driver
 
 A proposal to go below the engine (an AI kernel compiler and autotuner, a weight-major MoE megakernel,
@@ -2667,6 +2696,101 @@ then p += max(nx, ny)). Defaults as the llama.cpp route: 1024 tokens per image. 
   `--mmproj ~/Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf` (262144, 1024 tokens per image); the binary was
   rebuilt after V10's change. README: the flag. Not run through llama-swap yet.
 
+## AV — Video and audio input (user request 2026-12-09)
+
+Asked for after section V: does the model take more than text and images, and if so, serve it.
+What is known on 2026-12-09, by reading only:
+- **Video: the model takes it.** The chat template has a `video` part (`<|vision_start|><|video_pad|>
+  <|vision_end|>`, token 248057), the tower's patch embedding is a Conv3D with two temporal slices
+  (`v.patch_embd.weight`, `.weight.1`; a still image feeds one frame to both, `research/01` §13), and
+  press coverage of the release names text, image and video input (a web search, the model card itself
+  not read). The reference build has the path: `tools/mtmd/mtmd.cpp` (`[QWEN_VIDEO]`: frames of one video
+  merged in pairs) and `mtmd-helper-video-ffmpeg.cpp` (`MTMD_VIDEO`, needs the `ffmpeg` binary), so
+  there can be an oracle. `research/01` has the video path as an outline only (§16, item 11).
+- **Audio: no encoder in the files here.** The vocabulary has `<|audio_start|>` 248070, `<|audio_end|>`
+  248071, `<|audio_pad|>` 248076 and four `tts_*` tokens, and the template renders an `audio` part, but
+  `Qwen4-35B-A3B-mmproj-BF16.gguf` declares `clip.has_vision_encoder` alone and the search found no
+  mention of audio input. Most likely vocabulary shared across the family. AV1 settles it.
+
+Section V's constraints hold: weights and scratch inside V's budget, a text-only sequence runs exactly
+today's pipelines, media enter through prefill chunks only, no http(s) fetch.
+
+- [x] AV1 `host` What the release contains, from the upstream repository itself (model card,
+  `config.json`, `preprocessor_config.json`, `video_preprocessor_config.json`, the list of weight
+  files): input modalities, the video defaults (fps, frame and pixel limits), and whether any audio
+  tower exists. **If there is none, audio ends here** with a line in the decisions log, and AV8 is void.
+  **Done 2026-12-09 (read from `Qwen/Qwen4-35B-A3B`, revision c93e56b8; `research/01` §13.4): text, image and
+  video; no audio tower, audio ends here.** `pipeline_tag: image-text-to-text`, "Causal Language Model with
+  Vision Encoder"; `model.safetensors.index.json` lists 1,466 tensors — language model 1,101, `model.visual`
+  333, `mtp` 31, `lm_head` 1 — and none for audio; `config.json` has no `audio_config`. The audio tokens exist
+  only in the tokenizer and in the compatibility chat template. Video defaults: `video_preprocessor_config.json`
+  has the pixel budget alone (4,096 … 25,165,824 pixels over all frames = at most 12,288 embeddings per video;
+  the card recommends 469,762,048 for long videos), fps 2 and 4 … 768 frames are `Qwen3VLVideoProcessor`'s
+  class defaults (transformers 5.26.0), `temporal_patch_size` 2.
+- [x] AV2 `host` Video spec: `research/01` §13.4 from the verified reading of the HF processor and of
+  mtmd — frame sampling, resize per frame under the video pixel budget, which two frames meet the two
+  Conv3D slices, tokens per frame pair, an odd last frame, the text between frames (timestamps:
+  `mtmd_video_template`), and the (t, y, x) positions of consecutive frame pairs and the advance of p
+  after a video. No [NV] left, as V1.
+  **Done 2026-12-09: `research/01` §13.4**, from mtmd and from upstream's `processing_qwen4.py`, transformers'
+  video processor and `modeling_qwen4_moe.py`; sampling, stamps, sequence and positions are confirmed by AV3's
+  dumps. In short: 2 frames per second, 4 … 768, `round(linspace)`; one frame size per video from the pixel
+  budget; frames 2k / 2k + 1 meet `weight` / `weight.1`, an odd last frame is the still-image form; per pair
+  `<%.1f seconds>` (the pair's midpoint, 6–8 tokens) + `<|vision_start|>` + nx · ny embeddings +
+  `<|vision_end|>`; every pair is placed as an image, p += max(nx, ny).
+  **Two things are not settled by reading, because llama.cpp and upstream differ** (§13.4's table): upstream
+  keeps the template's `<|vision_start|>` / `<|vision_end|>` around the whole video, mtmd has nothing there;
+  upstream hashes a video cell as `<|video_pad|>` 248057 in PLE, llama.cpp as 248056. The engine can do either
+  (it writes the text and the cell's token itself). AV5 builds llama.cpp's form for the gates and keeps both
+  as switches; which one is served is a question for AV6 / AV7.
+- [x] AV3 `host` Oracle dumps from llama.cpp CPU (`tools/vision/refs.sh` pattern, `refs/video/`): tower
+  embeddings, positions and logits after video + question for 2–3 synthetic clips (few frames, an odd
+  frame count, one at the frame limit). First check that `libmtmd.so` of `build-ref` was built with
+  `MTMD_VIDEO` and how frames reach it without ffmpeg (bitmaps marked `is_video`).
+  **Done 2026-12-09: `tools/vision/refs-video.sh` (CPU, 116 s), clips from `tools/vision/clips.py`, dumps in
+  `refs/video/`.** `build-ref` has `MTMD_VIDEO=ON`; the frames go in through mtmd's own decoder interface
+  (`vision-dump --video FILE.rgb W H N FPS`: a decoder that hands out raw frames), so sampling, stamps and
+  the pair merge are mtmd's, not the tool's — no ffmpeg, and therefore no scaled frames: every clip is at a
+  size mtmd takes as it is. `embd.bin` now holds all media chunks of a prompt.
+
+  | case | clip | sampled | cells (embeddings) | what it is for |
+  | --- | --- | --- | --- | --- |
+  | `pairs3`, `pairs3-v` | 160 × 96, 24 frames, 8 fps | 6 → 3 pairs of 5 × 3 | 80 (45) | pairs; `-v`: `patch_bias`, `inp_pos_emb`, `layer_out-*` per pair (`#k`) |
+  | `odd5`, `odd5-v` | 96 × 128, 20 frames, 8 fps | 5 → 2 pairs + 1 of 3 × 4 | 71 (36) | the odd last frame, ny > nx |
+  | `limit768` | 64 × 32, 800 frames, 2 fps | 768 → 384 pairs of 2 × 1 | 4,513 (768) | the frame limit, 3,745 logit rows |
+  | `big4` | 384 × 256, 16 frames, 8 fps | 4 → 2 pairs of 12 × 8 | 219 (192) | the lower frame limit, a larger grid |
+  | `pairs3-outer`, `big4-outer` | | | 82, 221 | upstream's wrapper around the video written into the prompt |
+  | `pairs3-fa`, `big4-fa` | | | | flash attention in the tower: the oracle's distance to itself |
+
+  Read from them: positions and stamps as §13.4 says. **The oracle is far from itself end to end:** the two
+  tower forms give embeddings 0.5–0.9 % apart (as for images), and the logits after the video then differ by
+  a mean KL of 0.53 (`big4`) and 0.85 (`pairs3`), top-1 equal on 26 of 35 rows — AV7's end-to-end threshold
+  has to come from that pair, the tower gate from the embeddings. **And a hint on the wrapper question:** on
+  `big4` the answer's first token is `<` (p 0.55, the model continues the stamps) in mtmd's form and
+  `<think>` with upstream's wrapper; on `pairs3` it is `<think>` in both. Two clips, no generation.
+  Not in the oracle: a clip that needs resizing (ffmpeg's scaler), the PLE token 248057 (llama.cpp cannot).
+- [ ] AV4 `host` CPU reference: `crates/vision` with two different frames in the patch embedding and the
+  frame sequence; `Reference::forward` with the video positions; both against AV3.
+- [ ] AV5 `host` → `card` Engine: the patch-embed kernel with both slices (today (W0 + W1) · patch), a
+  video's frame pairs through the tower in batches that fit the prefill scratch, `<|video_pad|>` rows
+  and positions in `Session`, checkpoints and restore across a video. A text-only or image-only
+  sequence must run the pipelines of today.
+- [ ] AV6 `host` Server: a `video` / `video_url` content part. **Decision for the user before building:**
+  (a) a list of frames as image data URIs — no decoder, the client samples; (b) a video file as data
+  URI or local path decoded by an `ffmpeg` subprocess, as mtmd does — a runtime dependency. Suggested:
+  (a) first. Limits (`--video-max-frames`, tokens per frame) with the defaults AV1 finds; a prompt of
+  n frames costs n / 2 × tokens per pair of context, so the limit is a context decision too.
+  From AV1 / AV2 (2026-12-09): upstream's defaults are 2 fps, 4 … 768 frames and at most 12,288 embeddings
+  per video, plus 8–10 text cells per pair (≤ 3,840 at 384 pairs). With (a) the client's frames carry no
+  time: the part needs an `fps` (or the stamps) beside the frames — HF assumes 24 if it is missing. A second
+  decision belongs here: the form of §13.4's table that is served (wrapper around the video, PLE token).
+- [ ] AV7 `card` Gates and speed: tower and end-to-end KL against AV3, encode ms per frame pair and for
+  a clip at the frame limit, text and image requests unchanged (bits and speed), `two_turns` across a
+  video; then the `amd-engine` route, README, decisions log.
+- [x] AV8 `host` Audio — **void 2026-12-09: AV1 found no audio tower upstream.** Was: only if AV1 finds one: convert it (the mmproj here has
+  none), then spec, oracle, CPU reference, kernels and server part as V1–V9 did for vision. Write its
+  boxes then, not before.
+
 ## F — Prefill toward 3,500 tok/s (research/09, 2026-12-09)
 
 The boxes F1–F27 are in **`todo/2026-12-09-prefill.md`** (from `research/09` and, adjusted the same day,
@@ -2686,6 +2810,12 @@ Done 2026-12-09: F18 — no role carries the error of single f16: each of 12 rol
 Done 2026-12-09: F20 (CPU, 6K depth only) — a block selection shared by a round of 64 prefill queries drops
 160–227 of a query's 512 blocks (19–25 % of its attention weight), mean KL 6–7.5e-2; the union is 1,515
 blocks. No approximate selection; F9 has to mask per query.
+Done 2026-12-09: F24 — the expert kernels wait for their pair tiles: 46 / 61 / 73 % of a wave slot's time at
+runs of 32 / 64 / 128 pairs is the wait for one tile's two global loads (240–470 ns each, one tile at a time),
+the whole decode 23 / 12 / 7 %, the barriers 2–5 %; read from RGP captures with `tools/sqtt_read.py walk`.
+Done 2026-12-09: F25, first piece — the expert GEMMs load their pair tiles ahead of the products
+(`PF_EXP_AHEAD`, default 1): bit-identical, the two kernels 162.7 → 114.6 ms per 2,048-token chunk, cold prefill
+through the endpoint 4,186–4,196 → 4,544–4,569 prompt tok/s on `long`, 4,077–4,093 → 4,397–4,414 on `long128k`.
 Done 2026-12-09: F9 — void, no kernel: `attn_sparse` for a round of 64 queries costs 38 ms per 1,024 tokens
 with the recorded selections and 33.8 ms with one selection for all 64; the reads are ≤ 11 % of it.
 
@@ -2694,13 +2824,16 @@ with the recorded selections and 33.8 ms with one selection for all 64; the read
 Stage A is built: the window leaves the GDN state untouched, columns run in registers, one state read +
 write per layer and round, the accepted prefix is committed by the next round.
 
-- [ ] R1 `card` From B8: state traffic and commit share of a round (`gdn_delta_win`, flush, checkpoints of
+- [x] R1 `card` From B8: state traffic and commit share of a round (`gdn_delta_win`, flush, checkpoints of
   2.6–3.9 ms every 256 tokens). B8: `gdn_delta_win` (state read + write + commit) 340–400 µs per round
   (≈ 4 %, flat with depth); checkpoints 25.6 µs per round in B7's two-turn run. Flush not timed.
-- [ ] R2 `host` → `card` Only if R1 shows a real share: ReplaySSM on one GDN layer, CPU reference first (store
+  **Closed 2026-12-09 on B8's numbers (user): ≈ 4 % of a round is no share to build R2 for.** The flush
+  stays untimed; time it if a profile ever shows state traffic growing with depth.
+- [x] R2 `host` → `card` Only if R1 shows a real share: ReplaySSM on one GDN layer, CPU reference first (store
   recent inputs + an older checkpoint, rebuild the state; error growth over long sequences at intervals of
   2 / 4 / 8 committed steps), then all layers.
-- [ ] R3 Tree verification (TreeWY): parked — only with tree-shaped drafts, which nothing here plans.
+  **Void 2026-12-09, not built:** R1 shows ≈ 4 %.
+- R3 (no box) Tree verification (TreeWY): parked — only with tree-shaped drafts, which nothing here plans.
   Proposed again on 2026-12-08 together with Bole (section E): same answer.
 
 ## G — Quality and release (guide p. 11, P2; old 9.2–9.6)
@@ -2800,9 +2933,11 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
   the tree: the user's call. Its builds did not show in the decode rates (8 s of tool time).
 - [ ] G3 `card` Soak: 2 hours of agent traffic; VRAM flat, host memory under the 4 GiB park budget + 24
   checkpoints, no desktop stutter, clean recovery from cancelled requests. (old 9.4)
-- [ ] G4 `card` Final table against the baseline, both rerun with the same 5 seeds, per workload and context
+- [x] G4 `card` Final table against the baseline, both rerun with the same 5 seeds, per workload and context
   with the spread; into `research/00`. (old 9.3)
-- [ ] G5 `host` `amd-engine` as the default route once G1–G4 pass. (old 9.6)
+  **Void 2026-12-09 (user), not run:** no further comparison with llama.cpp — the engine is ahead on every
+  measured point; the work is its own speed. Later numbers compare against the engine's own previous run.
+- [ ] G5 `host` `amd-engine` as the default route once G1–G3 pass (G4 is void). (old 9.6)
 
 ## X — Later, parked, out of scope
 
@@ -2811,8 +2946,11 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
   saver stays enabled; the narrowing steps are in `TODO-history.md` (end of Phase 7). Reopen on the next reset.
 - Later: PM4 replay; wave64, persistent kernel, int8 KV with
   rotation, the desktop on the iGPU; the 12 open spec questions of `research/01` §16.1.
-- [ ] X1 **Optional — prefill speedup toward 3,500 tok/s.** Run this when prefill work is picked up again.
+- [x] X1 **Optional — prefill speedup toward 3,500 tok/s.** Run this when prefill work is picked up again.
   **Picked up 2026-12-09 → section F** (`research/09`); the open items below continue there.
+  **Closed 2026-12-09: the target is passed** — 4,086 prompt tok/s on `long`, 3,800 on `long128k` on the
+  endpoint (F1–F7). The target since that day is ≈ 6,000 (decisions log); its boxes are F's, in
+  `todo/2026-12-09-prefill.md`. What follows is the record.
   The 2026-12-07 cold-prefix rebaseline measured 2,204 tok/s at 19,505 tokens and 1,996 tok/s at
   127,998, with 1,024-token chunks and serving MTP. See `bench/results/prefill-20261207-125958/summary.txt`.
   The optimization sweep reached 2,769 tok/s with 1,536-token chunks and activation-only correction.
@@ -2996,3 +3134,7 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 | 2026-12-09 | Vision: the tower on the GPU with f16 operands, its weights in host memory and its scratch inside the prefill scratch; images through prefill chunks only; with `--mmproj` text runs the M-RoPE form of `attn_prep` too; the `amd-engine` route serves images | user (Reddit feedback); V5–V8: 133 ms per 1008-token image on the card, first image request 0.85–1.07 s against 3.8–4.2 s on the llama.cpp route, text logits bit-identical and text speed inside the run-to-run spread |
 | 2026-12-09 | Vision: the tower's weight tiles go on the card as far as more than 256 MiB of device heap stay free after the model is loaded (`--vision-reserve`), the rest is streamed | user, knowing it is taken from the margin the desktop grows into; V11: 495–592 of 847 MiB on the card, encode 187 / 198 / 187 → 160 / 174 / 158 ms through the endpoint, the same bits, text speed and GTT use unchanged |
 | 2026-12-09 | Device selection by RADV's family tag: Navi31 / Navi32 / Navi33 (vendor 0x1002), the largest device-local heap if there are several; `benchrun::card` = the AMD device with the most VRAM. Only the RX 7900 XTX has run the engine, budgets and numbers stay its 24 GB | found uncommitted in the tree, committed on the user's word; host check: builds, clippy clean, the loader lists `AMD Radeon RX 7900 XTX (RADV NAVI31)` beside the iGPU (`RADV RAPHAEL_MENDOCINO`, not matched), `benchrun::card` returns the 7900 XTX's sysfs device. `Gpu::new` on the card: with the next card script (`-p gpu --test device device_and_budgets`) |
+| 2026-12-09 | New section AV: video input as its own task after vision, audio only if the upstream release has an audio tower (AV1). X1 closed (target passed, F continues toward ≈ 6,000); R1 closed on B8's ≈ 4 %, R2 void, R3 no box | user; the model's template and Conv3D patch embedding carry video and the reference build has the path, the mmproj here has no audio encoder |
+| 2026-12-09 | Audio input ends: AV8 void. Video goes on (AV4) | AV1: the upstream release has 1,466 tensors, none for audio, no `audio_config`; the audio tokens are vocabulary only |
+| 2026-12-09 | Prefill: the expert GEMMs load their pair tiles ahead of the products by default (`PF_EXP_AHEAD=0` = before) | F24: 61 % of a wave slot's time at the served run was the wait for one tile at a time; F25: bit-identical, +8.5 … +8.9 % cold prefill on `long`, +7.8 % at 128K |
+| 2026-12-09 | No more comparisons with the llama.cpp route: G4 void, no baseline reruns. Speed work is measured against the engine's own last run | user: the engine is faster in every aspect, the focus is getting faster still |

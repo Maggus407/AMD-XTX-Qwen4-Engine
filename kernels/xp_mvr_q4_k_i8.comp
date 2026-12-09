@@ -17,6 +17,7 @@ layout(constant_id = 0) const uint NCOL = 1u;
 // Quants to floats (TODO K10): 1 = mask the four nibbles of a word at once and convert each byte (one
 // instruction per weight), 0 = extract each nibble, then convert (two). The same values: the same bits.
 layout(constant_id = 1) const uint Q4B = 1u;
+const uint AHEAD = 0u;   // the walk's load-ahead form (TODO K11) is not built for the int8 experiment
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t w;        // address of row 0

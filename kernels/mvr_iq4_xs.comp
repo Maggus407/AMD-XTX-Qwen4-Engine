@@ -28,6 +28,9 @@ layout(constant_id = 0) const uint NCOL = 1u;
 // `qs`, one lookup giving the values of both nibbles (fewer instructions, slower than 1 in the chains).
 // The same floats in every form: the same bits. The engine passes 1 (`MVR_LUT`).
 layout(constant_id = 1) const uint LUT = 1u;
+// Rows of a stream whose weights are loaded together (TODO K11): 0 = a row's two loads when the row is
+// computed (the form before), 2 or 4. See inc/mvr_iq4_xs_walk.glsl.
+layout(constant_id = 2) const uint AHEAD = 0u;
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t w;        // address of row 0

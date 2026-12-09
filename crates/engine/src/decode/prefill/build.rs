@@ -2,17 +2,21 @@
 
 use super::*;
 
-/// GEMM operands in two f16 parts (the serving mode); `PF_F16=1` = single f16 operands.
+/// Operands of the routed experts in two f16 parts ([`prefill_format`] split or dense). The scratch is
+/// laid out for this form.
 fn split() -> bool {
-    !std::env::var("PF_F16").is_ok_and(|v| v == "1")
+    prefill_format() != PrefillFormat::F16
 }
 
+/// Operands of the dense products in two f16 parts ([`prefill_format`] split only).
+fn dense_split() -> bool {
+    prefill_format() == PrefillFormat::Split
+}
+
+/// The MTP block's input of a tile in one dispatch (`pf_mtp_in`), the default since TODO F5;
+/// `PF_MTP_BATCH=0` = one `mtp_in` dispatch per token.
 fn mtp_batch() -> bool {
-    mtp_batch_for(pf_max())
-}
-
-fn mtp_batch_for(t: u32) -> bool {
-    std::env::var("PF_MTP_BATCH").map_or(t > 1024, |v| v == "1")
+    std::env::var("PF_MTP_BATCH").map_or(true, |v| v == "1")
 }
 
 /// The prefill scratch for chunks of `t` tokens (TODO B9): each region with its bytes, then the
@@ -43,7 +47,7 @@ impl Prefill {
             ("attention", attn_s(0, t, ctx).1),
             ("MoE", moe_s(0, t, 0, split()).1),
             ("PLE", ple_s(0, t).1),
-            ("MTP", mtp_s(0, t, mtp_batch_for(tk)).1),
+            ("MTP", mtp_s(0, t, mtp_batch()).1),
         ];
         let fam_bytes = families.iter().map(|f| f.1).max().unwrap();
         let mut regions = Vec::new();
@@ -168,7 +172,7 @@ impl Prefill {
             *x += o;
         }
         let k = |n: &'static str, s: &[u8]| gpu.kernel(n, s, 32, &[]);
-        let gemm = Gemm::new(gpu, split)?;
+        let gemm = Gemm::new(gpu, dense_split())?;
         gemm.correction
             .set(gemm::Correction::from_env("PF_DENSE_CORRECTION"));
         let expert = gemm::Correction::from_env("PF_EXPERT_CORRECTION").specialization(split);
@@ -223,10 +227,12 @@ impl Prefill {
                     })
                 })
                 .transpose()?,
-            dense2: !std::env::var("PF_INT2_OFF").is_ok_and(|v| v.split(',').any(|x| x == "dense")),
+            dense2: dense_split()
+                && !std::env::var("PF_INT2_OFF").is_ok_and(|v| v.split(',').any(|x| x == "dense")),
             moe_mv: std::env::var("PF_MOE_MV").is_ok_and(|v| v == "1")
                 || std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
             buf,
+            exp_split: split,
             exact: std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
             pstep: gpu.buffer(Heap::Bar, pstep_bytes)?,
             ple_emb: gpu.buffer(Heap::Bar, ple_bytes)?,

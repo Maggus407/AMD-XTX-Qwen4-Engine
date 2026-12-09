@@ -457,7 +457,7 @@ fn prefill_profile() {
                         println!("  {name} us each: {}", times.join(" "));
                     }
                     for &(label, us, count) in &kernels {
-                        println!("  {label:<16} {us:>9.1} us  {count:>5} x");
+                        println!("  {label:<18} {us:>9.1} us  {count:>5} x");
                     }
                 } else {
                     println!(

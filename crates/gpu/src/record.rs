@@ -65,6 +65,16 @@ impl<'g> Recorder<'g> {
         }
     }
 
+    /// Gives the operation recorded last another label in the timings (a role of a shared kernel).
+    /// The recorded commands are unchanged.
+    pub fn relabel(&mut self, label: &'static str) {
+        if self.timed
+            && let Some(l) = self.labels.last_mut()
+        {
+            *l = label;
+        }
+    }
+
     /// Dispatches recorded so far.
     pub fn dispatches(&self) -> usize {
         self.n_dispatch

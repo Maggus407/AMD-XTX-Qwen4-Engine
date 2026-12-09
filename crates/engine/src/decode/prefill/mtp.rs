@@ -93,6 +93,7 @@ impl<'g> Decoder<'g> {
             }
         }
         let eh = Prod {
+            role: "gemm_f16:mtp_eh",
             ty: m.eh_ty,
             w: m.eh,
             k: 4096,
@@ -117,10 +118,15 @@ impl<'g> Decoder<'g> {
         self.pf_mixer(r, pf, &m.hc_attn, n, s.mres, None, a.inj[0]);
         let w = &m.attn;
         let mut wb = Bump(a.wbig);
-        let mats = [(&w.k, 512u32, s.kf), (&w.v, 512, s.vf), (&w.ik, 128, s.ikf)];
+        let mats = [
+            (&w.k, 512u32, s.kf, "gemm_f16:mtp_k"),
+            (&w.v, 512, s.vf, "gemm_f16:mtp_v"),
+            (&w.ik, 128, s.ikf, "gemm_f16:mtp_ik"),
+        ];
         let prods: Vec<Prod> = mats
             .iter()
             .map(|mt| Prod {
+                role: mt.3,
                 ty: mt.0.ty,
                 w: mt.0.addr,
                 k: 2048,

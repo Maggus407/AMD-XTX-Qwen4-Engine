@@ -2524,6 +2524,14 @@ then p += max(nx, ny)). Defaults as the llama.cpp route: 1024 tokens per image. 
   `--mmproj ~/Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf` (262144, 1024 tokens per image); the binary was
   rebuilt after V10's change. README: the flag. Not run through llama-swap yet.
 
+## F — Prefill toward 3,500 tok/s (research/09, 2026-12-09)
+
+The boxes F1–F27 are in **`todo/2026-12-09-prefill.md`** (from `research/09` and, adjusted the same day,
+`research/10`; its own lists say which are for 2026-12-09, experimental or later). Its first unchecked box
+is the next prefill task; `TODO.md`'s rules apply there, except where that file's decision of 2026-12-09
+replaces the quality gate for prefill.
+Done 2026-12-09: F1–F5, F7 — single f16 and 2,048-token chunks are served, 4,086 prompt tok/s on `long`.
+
 ## R — Recurrent state (guide p. 10, P1–P2)
 
 Stage A is built: the window leaves the GDN state untouched, columns run in registers, one state read +
@@ -2581,6 +2589,7 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 - Later: PM4 replay; wave64, persistent kernel, int8 KV with
   rotation, the desktop on the iGPU; the 12 open spec questions of `research/01` §16.1.
 - [ ] X1 **Optional — prefill speedup toward 3,500 tok/s.** Run this when prefill work is picked up again.
+  **Picked up 2026-12-09 → section F** (`research/09`); the open items below continue there.
   The 2026-12-07 cold-prefix rebaseline measured 2,204 tok/s at 19,505 tokens and 1,996 tok/s at
   127,998, with 1,024-token chunks and serving MTP. See `bench/results/prefill-20261207-125958/summary.txt`.
   The optimization sweep reached 2,769 tok/s with 1,536-token chunks and activation-only correction.
@@ -2756,5 +2765,10 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 | 2026-12-08 | Indexer above 131072 (Q2, Q6, Q7) belongs to section Q; K/V compression closed | split with section T; Q8: selection is spread over depth but sticky in time (LRU of 2× the selection hits 93–95 % at 9K depth), cells compress by ≤ 6 % |
 | 2026-12-08 | `attn_score` stays the default; `attn_topk_wide` needs a multi-workgroup form before any context above 131072 is fast | Q6: one column already scans at the roof, the window gains nothing measurable at ≤ 64K depth; Q7: 115–850 µs per dispatch at 65K–262K blocks |
 | 2026-12-08 | Top-k above 131072 = a top-k per slice of 32,768 blocks + a merge | Q7: exact in 392 cases, 23–27 µs per layer at 65K–262K blocks against 115–850 for one workgroup |
+| 2026-12-09 | Prefill work reopened as section F: chunk size first (2,048), then cheap switches, then attention; the number format stays | user; `research/09`: ≈ 81 ms of a 1,024-token chunk is fixed per chunk, the products are at the kernel form's peak |
+| 2026-12-09 | Prefill: the quality gate (`q91b`, F16-cache logits) no longer blocks a change or a default, its numbers are recorded; target Carnelian's ≈ 6,000 tok/s by its means (single f16, 4K–32K chunks, fused expert and mixer kernels). Decode keeps its gates | user; `todo/2026-12-09-prefill.md` |
+| 2026-12-09 | Prefill: 2,048-token chunks are not pursued (F3, F4 void, F8's estimate void) | F2: 375–377 ms per 1,024 tokens against 371–372 at 1,024-token chunks on the same build; the expert kernels cost 121 → 126 ms per 1,024 tokens, `research/09`'s 81 ms per chunk of fixed cost does not exist |
+| 2026-12-09 | Prefill on single f16 operands is the server's default (`--prefill f16`; `split` and `dense` remain); batched MTP input is the default | user's decision of the same day (no quality gate on prefill); F5, F7: 2,736 → 3,830 prompt tok/s on `long`, 2,503 → 3,379 at 128K, mean KL against llama.cpp 1.41e-2 → 1.45e-2, the F16-cache logits gate misses (KL mean 1.35e-2, a flip at 1.35 logits), decode at 128K depth 305 → 286 tok/s in the one run |
+| 2026-12-09 | The `amd-engine` route serves 2,048-token prefill chunks (`PF_MAX_TOK=2048` in its environment) | user; F3 with single f16: 3,829 → 4,086 prompt tok/s on `long`, 3,374 → 3,562 at 128K, logits bit-identical to 1,024-token chunks, decode unchanged, fits at 262144 with the image tower. This replaces the row above that dropped 2,048 (true for split operands only) |
 | 2026-12-09 | Vision: the tower on the GPU with f16 operands, its weights in host memory and its scratch inside the prefill scratch; images through prefill chunks only; with `--mmproj` text runs the M-RoPE form of `attn_prep` too; the `amd-engine` route serves images | user (Reddit feedback); V5–V8: 133 ms per 1008-token image on the card, first image request 0.85–1.07 s against 3.8–4.2 s on the llama.cpp route, text logits bit-identical and text speed inside the run-to-run spread |
 | 2026-12-09 | Vision: the tower's weight tiles go on the card as far as more than 256 MiB of device heap stay free after the model is loaded (`--vision-reserve`), the rest is streamed | user, knowing it is taken from the margin the desktop grows into; V11: 495–592 of 847 MiB on the card, encode 187 / 198 / 187 → 160 / 174 / 158 ms through the endpoint, the same bits, text speed and GTT use unchanged |

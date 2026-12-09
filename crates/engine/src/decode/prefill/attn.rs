@@ -106,6 +106,11 @@ impl<'g> Decoder<'g> {
             },
         );
         r.barrier();
+        if let Some(split) = pf.score_mm {
+            // the rounds read the indexer queries as f16 tiles (nothing else reads them)
+            self.k.attn.record_iq16(r, s.iq, nr, split);
+            r.barrier();
+        }
         // only the real tokens wrote cells and attend (the padding's rows keep whatever they held)
         for b in 0..nr.div_ceil(ATT_ROUND) {
             let cols = ATT_ROUND.min(nr - b * ATT_ROUND);
@@ -113,18 +118,32 @@ impl<'g> Decoder<'g> {
             let rstep = step + PS_ROUND + 16 * b as u64;
             // complete blocks at the round's last position
             let nv = (pos0 + b * ATT_ROUND + cols) / 4;
-            r.dispatch(
-                &self.k.attn.score,
-                [nv.div_ceil(64).max(1), cols, 1],
-                &ScoreArgs {
-                    step: rstep,
-                    iq: s.iq + c0 * 512 * 4,
-                    pooled: cache.pooled(),
-                    score: s.score,
-                    scale: 1.0 / (128f32).sqrt(),
-                    stride: blocks,
-                },
-            );
+            if let Some(split) = pf.score_mm {
+                self.k.attn.record_score_mm(
+                    r,
+                    rstep,
+                    s.iq + c0 * 512 * 4,
+                    cache.pooled(),
+                    s.score,
+                    blocks,
+                    nv,
+                    cols,
+                    split,
+                );
+            } else {
+                r.dispatch(
+                    &self.k.attn.score,
+                    [nv.div_ceil(64).max(1), cols, 1],
+                    &ScoreArgs {
+                        step: rstep,
+                        iq: s.iq + c0 * 512 * 4,
+                        pooled: cache.pooled(),
+                        score: s.score,
+                        scale: 1.0 / (128f32).sqrt(),
+                        stride: blocks,
+                    },
+                );
+            }
             r.barrier();
             self.k.attn.record_topk_tier(
                 r,

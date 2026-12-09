@@ -2531,6 +2531,8 @@ The boxes F1–F27 are in **`todo/2026-12-09-prefill.md`** (from `research/09` a
 is the next prefill task; `TODO.md`'s rules apply there, except where that file's decision of 2026-12-09
 replaces the quality gate for prefill.
 Done 2026-12-09: F1–F5, F7 — single f16 and 2,048-token chunks are served, 4,086 prompt tok/s on `long`.
+Done 2026-12-09: F6 — the indexer scores of a prefill round as one WMMA product (`pf_attn_score`, split
+queries): 3,053 → 3,976 tok/s at 123K depth, `long128k` on the endpoint 3,322 → 3,800 prompt tok/s.
 
 ## R — Recurrent state (guide p. 10, P1–P2)
 

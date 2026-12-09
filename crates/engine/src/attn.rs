@@ -73,6 +73,29 @@ pub(crate) struct ScoreArgs {
 }
 unsafe impl Args for ScoreArgs {}
 
+/// `pf_attn_score.comp` (TODO F6).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ScoreMmArgs {
+    pub(crate) step: u64,
+    pub(crate) iq16: u64,
+    pub(crate) pooled: u64,
+    pub(crate) score: u64,
+    pub(crate) scale: f32,
+    pub(crate) stride: u32,
+    pub(crate) cols: u32,
+    pub(crate) pad: u32,
+}
+unsafe impl Args for ScoreMmArgs {}
+
+/// `pf_iq16.comp` (TODO F6).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Iq16Args {
+    pub(crate) iq: u64,
+}
+unsafe impl Args for Iq16Args {}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct TopkArgs {

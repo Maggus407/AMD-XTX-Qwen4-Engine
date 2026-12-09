@@ -199,6 +199,13 @@ impl Prefill {
                 .transpose()?,
             attn_f32: !std::env::var("PF_ATTN_WMMA").is_ok_and(|v| v == "1")
                 || std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
+            score_mm: match std::env::var("PF_ATTN_SCORE").as_deref() {
+                _ if std::env::var("PF_EXACT").is_ok_and(|v| v == "1") => None,
+                Ok("0") => None,
+                Ok("f16") => Some(false),
+                Err(_) | Ok("1") | Ok("split") => Some(true),
+                Ok(v) => panic!("PF_ATTN_SCORE = {v}"),
+            },
             exp: vec![
                 (
                     GgmlType::IQ4_XS,

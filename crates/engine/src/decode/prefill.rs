@@ -355,6 +355,11 @@ pub(super) struct Prefill {
     /// Not `PF_ATTN_WMMA=1` (or exact mode): the step's `attn_sparse`. The WMMA kernel matches it to 2.5e-7
     /// but is no faster yet (37.8 vs 39 ms per chunk, TODO 7.7), so it is opt-in.
     attn_f32: bool,
+    /// The indexer scores of a round as one WMMA product (`pf_attn_score.comp`, TODO F6) with split
+    /// queries (the default: the gates read the same as with `attn_score`) or single-f16 queries
+    /// (`PF_ATTN_SCORE=f16`: misses `prefill_vs_steps`); `None` (`PF_ATTN_SCORE=0`, exact mode) = the
+    /// step's `attn_score`, a grid row per column.
+    score_mm: Option<bool>,
     /// Expert GEMM by weight type.
     exp: Vec<(GgmlType, Kernel)>,
     /// Routed experts with exact weights in two products (TODO X1), the default with split operands;

@@ -172,7 +172,30 @@ Steps:
 9. Summarise: versions found, load time, decode speed, anything that differed from the README.
 ```
 
-## Licence
+## RX 7900 XT (20 GiB) Adaptation & Results
+
+Branch `7900xt-moe-cache-streaming` adapts this engine for a **20 GiB Radeon RX 7900 XT** (tested headless on Debian 13, kernel `6.12.118`, Mesa `26.1.6` RADV, 62 GiB host RAM):
+
+### What was added
+- **Device & dynamic MoE VRAM budgeting** ([crates/gpu/src/lib.rs](crates/gpu/src/lib.rs), [crates/engine/src/weights.rs](crates/engine/src/weights.rs)): Matches `7900` devices, prioritizes `blk.40` (MTP) + dense/attention/GDN/shared weights and as many MoE layers as fit in `Heap::Device` (`35/40` trunk layers + MTP), and spills overflowing MoE layers (`[35..39]`, `2.03 GiB`) to `Heap::Host` (GPU-readable via Vulkan BDA).
+- **Aged-LFU GPU MoE cache** ([crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [kernels/inc/mvr_iq4_xs_walk.glsl](kernels/inc/mvr_iq4_xs_walk.glsl), [kernels/inc/mvr_q4_k_walk.glsl](kernels/inc/mvr_q4_k_walk.glsl)): Caches hot experts of spilled layers in `Heap::Device` using `Heap::Bar` `u64[256]` pointer tables (`w_stride == 0`), CPU-cached `Heap::Host` `ids_bar` readbacks, `ReusableCmd` miss DMAs, and per-layer hit/miss instrumentation.
+- **Ring-ahead double-buffered prefill streaming** ([crates/engine/src/decode/prefill/run.rs](crates/engine/src/decode/prefill/run.rs), [crates/gpu/src/exec.rs](crates/gpu/src/exec.rs)): Borrows `MoeCache::pool` as a 2-slot (`A`/`B`) ring during prefill, overlapping `dma_queue` host→device transfers with `compute_queue` via Vulkan timeline semaphores.
+- **Host PLE optimization** ([crates/gguf/src/model.rs](crates/gguf/src/model.rs), [crates/model/src/ple.rs](crates/model/src/ple.rs)): 4-thread parallel prefetch of the 11.5 GB n-gram table and zero-allocation `embedding_into` (`0.06–0.10 ms/round`).
+- **Opt-in chunked WMMA GDN** (`PF_GDN_WMMA=1`, [kernels/pf_gdn_prep.comp](kernels/pf_gdn_prep.comp), [kernels/pf_gdn_scan.comp](kernels/pf_gdn_scan.comp)): Ported from `gdn-wmma.cu`; `pf_gdn_delta.comp` remains default as it is both faster and FP32-exact.
+
+### Measured Results (`--ctx 65536`, `UD-IQ4_XS`, `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1`)
+- **2,005-token prompt + 200 generated tokens** (`MTP --spec 2`, `DEVICE_KEEP=64 MiB`):
+  - **Prefill**: **`2,801.6 tok/s`** (`715.7 ms`, `TTFT 748.9 ms`)
+  - **Decode**: **`182.6 tok/s`** (`12.03 ms` median round, `min 7.92 ms`, `114/149` draft accepted)
+  - **MoE Cache**: `5` spilled layers (`[35..39]`), `519` slots (`843.4 MiB`), `87.3%` cold-start hit (`~91.3–91.9%` warm), `lookup 0.44 ms`
+- **With `--kv q8 --mmproj mmproj-BF16.gguf`**: K/V drops from `1,452 MiB` to `792 MiB`, expanding `MoeCache` to **`924` slots (`1,501.5 MiB`, 72.2% of spilled experts)** with vision running on GPU (weights in `Heap::Host`, borrowing `396 MiB` of prefill scratch).
+
+## Credits & Licence
+
+- **Upstream engine**: [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine)
+- **7900 XT adaptations draw on**:
+  - `rdna3-qwen4-opt` for dynamic per-layer MoE VRAM budgeting and GPU MoE LRU/LFU caching.
+  - `Avalon` (and `llama.cpp` / `Strata`, MIT) for ring-ahead double-buffered prefill streaming (`moe-ring-ahead.h`) and chunked WMMA GDN (`gdn-wmma.cu`).
 
 MIT (declared in `Cargo.toml`). The design draws on llama.cpp and Strata (both MIT) and hipfire
 (Apache-2.0).

@@ -3,6 +3,13 @@
 Measurements and the history of every subsystem are in `TODO.md` and `TODO-history.md`; this file lists
 what changes for someone who uses the engine.
 
+## Unreleased
+
+- Prefill attention reads the K/V cells of two adjacent prompt positions in one product
+  (`pf_pair_union`, `pf_attn_pair`): cold prefill about 7 % faster (4,874 → 5,199–5,244 prompt tok/s on a
+  19.5K prompt, 4,676 → 5,024–5,031 on a 128K prompt). Queries, cells and weights enter these products as
+  single f16. `PF_ATTN_PAIR=0` restores the previous kernel.
+
 ## 0.1.0 (2026-12-10)
 
 The first version meant to be installed by others (section U of `TODO.md`, after issue #1).

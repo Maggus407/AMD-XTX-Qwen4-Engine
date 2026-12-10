@@ -625,6 +625,122 @@ here that the captures show to be arithmetic and nothing else.
 
 ---
 
+## B14. Strata-7900XTX: the pair attention and the GDN prep / scan kernels (TODO D1) **[CODE; read 2026-12-10, nothing run]**
+
+`AlligatorDan/Strata-7900XTX`, branch `q4-turbo-gfx1100` at `af94433` (MIT), read from a shallow clone:
+`engine/src/kernels/cuda/qsa_prompt_attn.cu` lines 2750–3420 and `engine/src/prefill/kernels.cu` lines
+2496–2912. No per-stage timing of either piece is in the repository; `docs/DETAILS.md` gives for the GDN
+form "recurrence 1.6× faster, 4K–128K prompt 1.4–2.1 %" on a Radeon 8060S (gfx1151), nothing for gfx1100,
+and nothing for the pair kernel. An outside reading (MAD-Engine, its own §B13) says the same as (a) and (b)
+below; it was checked line by line against the source here.
+
+**(a) `pa_pair_union_kernel` and `prompt_attn_wmma_pair_v2_kernel` (`STRATA_PA_PAIR`).**
+
+- *Union.* One workgroup of 256 lanes per pair (queries 2i, 2i + 1). Both sorted id lists go into shared
+  memory (2 × 2,052 words, 16.4 KB); every lane takes an equal slice of the merged sequence, finds its
+  start by a binary search over the diagonal (merge path) and writes its records at an offset from a prefix
+  sum over the lanes. A record is `cell << 2 | mask`, mask bit 0 = query 0 has the cell, bit 1 = query 1.
+  When both queries are dense prefixes the kernel reads no id and writes one negative length; the
+  attention kernel then counts the cells itself and masks by position. Scratch: 2 · cap words per pair.
+- *Attention.* A workgroup per (pair, kv head), 128 lanes: wave w owns the dimensions 64w … 64w + 63 —
+  their int8 cell has one f16 scale per 64 values, so a wave has one K scale and one V scale per cell
+  (ours: one per 32 values, two per wave). The 16 rows of the query operand are the 8 q heads of query 0
+  and the 8 of query 1, each query scaled by its own power of two (2¹⁴ / its largest value) and rounded
+  to f16 once. The workgroup walks the whole union in chunks of 32 cells:
+  1. K: per 16-cell tile, the lane's cell row is loaded from global memory as four 16-byte words, turned
+     into an f16 operand in registers and multiplied (4 products per tile); the partial score of the wave
+     times the cell's K scale goes to shared memory. K never touches shared memory.
+  2. One barrier. The scores of the four waves are summed per (row, cell); a cell the row's query lacks
+     gets −∞. Softmax is online: running maximum `m` and sum `l` per row, the accumulators rescaled by
+     `exp2(m_old − m_new)` each chunk. No second pass, no array of weights beyond the chunk, no combine
+     kernel.
+  3. V: the 32 cells' int8 rows, loaded a chunk ahead, are transposed inside the wave into shared memory
+     (4 consecutive cells packed into one word per dimension), and the next chunk's ids, page table
+     entries, V scales and V rows are issued *before* the products. Then two products per 16 dimensions
+     with the operand p · (V scale / largest V scale of the chunk) · 2¹⁴.
+  4. Epilogue: acc / l, and with the gate fused the sigmoid of the gate input and an f16 store.
+- *Shared memory.* v1 20,032 B; v2 10,496 B: the scores (8,448 B, live from K to the softmax) and
+  {p, transposed V} (10,304 B, live from the softmax to the V products) share one union. The comment
+  claims six workgroups per compute-unit pair.
+- *What a missing cell costs.* Nothing beyond the union being longer: its K load, its K products and its
+  V products are done for the tile anyway and the row's weight is 0. The saving is therefore
+  1 − union / (cells of query 0 + cells of query 1) of all loads and products, and the driver prints
+  exactly that ratio (`STRATA_PA_PAIR_STAT`: "union/ind … K/V saving"). No value of it is recorded.
+- A 4-query form exists (`pa_quad_union_kernel`, 36.4 KB of shared memory, written for a 128 KiB budget).
+
+**(b) `gdn_wmma_prep_kernel` and `gdn_wmma_scan_kernel` (`STRATA_GDN_CHUNKED=3`).** Chunks of 16 tokens.
+With γ_t the gate's running sum inside the chunk and S₀ the state before it:
+A[t][i] = β_t e^(γ_t − γ_i) k_t·k_i (i < t), T = (I + A)⁻¹, P[t][i] = e^(γ_t − γ_i) q_t·k_i (i ≤ t),
+Y = β (V − e^γ K S₀), D = T Y, o = e^γ Q S₀ + P D, S = e^(γ_last) S₀ + Kᵀ (e^(γ_last − γ) D).
+
+- *Prep.* A workgroup per (key head, chunk), a wave per value head of that key head (2 here). K Kᵀ and
+  Q Kᵀ are 8 products each (f16 operands, f32 sums). A is written to shared memory in f32. **T is not
+  computed on matrix instructions:** lane c holds column c and runs the forward substitution over the 16
+  rows with `fmaf`, in f32 (a triangular 16 × 16 system: 120 fused multiply-adds per lane). T and P are
+  stored f16, row-major, 1 KB per (chunk, value head): 4 MiB for 2,048 tokens. The grid runs the key
+  heads along x so that the workgroups in flight read the same token rows (14 ms against 2.2 ms for 16K
+  tokens on gfx1151 for the other order).
+- *Scan.* A workgroup per value head (32 in all), 8 waves, wave w owns value columns 16w … 16w + 15 and
+  holds its 128 × 16 slice of the state in 8 f32 accumulators **for the whole prompt**; the state is read
+  once before the first chunk and stored once after the last. Per chunk and wave 26 products: K S₀ and
+  Q S₀ (8 each), D = T Y (1), P D (1), the state update (8). Two barriers per chunk, both waiting on
+  shared memory only (`s_waitcnt lgkmcnt(0)` + `s_barrier` in inline assembly, so that the next chunk's
+  global loads stay in flight). The chunk's k, q, v rows and its T / P word are loaded one chunk ahead; a
+  dummy load touches the lines of the chunk three ahead. The output norm and the z gate are fused; the
+  output rows are stored f16 one chunk late.
+- *The step that has no counterpart in GLSL.* The state, Y and D are accumulators that are needed as B
+  operands of the next product. The fork converts in registers (`gw_acc_to_b`: round pairs of rows to
+  f16, fetch the other half-wave's pairs with `permlanex16`, interleave with a byte permute). The exactness
+  of the whole form (T and P in f16) is measured on our CPU reference: as exact as F21's (TODO D3).
+- A 32-token variant exists (`STRATA_GDN_CHUNKED=5`, from line 2909): half the chunk iterations and
+  barriers, each state operand reused for four products.
+
+**Against our kernels.**
+
+| | the fork | here |
+| --- | --- | --- |
+| Attention, work split | a workgroup walks one pair's whole union, online softmax | `pf_attn_q8`: a workgroup per 64-cell chunk, partials merged by `attn_combine`; two passes over the weights |
+| Rows of the tile | 2 queries × 8 heads, one f16 | 8 heads hi + 8 heads lo of one query (the split) — with single f16 served, the lo rows are free |
+| K into the product | global → registers → product | global → conversion → shared memory (`ab`) → `coopMatLoad` |
+| Shared memory | 10.25 KB | 54 KB (`tl` alone 32 KB: one partial per 32-value scale block) |
+| GDN chunk | 16 tokens, T ahead, 26 products | 64 tokens, substitution for U inside the scan (F21) |
+| GDN state | in accumulators for the prompt | f16 tiles in scratch, reloaded and stored every chunk |
+
+**What does not carry over to Vulkan on this driver (checked 2026-12-10 against `vulkaninfo` and the
+installed registry, nothing run):**
+
+1. *Accumulator → operand without memory.* A `coopmat` is opaque; `VK_KHR_cooperative_matrix` converts
+   the component type of a matrix only within the same use. RADV here offers `VK_KHR_cooperative_matrix`
+   and `VK_EXT_cooperative_matrix_maintenance1` (a second properties query and saturating accumulation),
+   and no conversion extension (the SPIR-V headers know `CooperativeMatrixConversionsEXT` / `NV` / `QCOM`;
+   none is offered). So S₀, Y and D each go through `coopMatStore` → f16 → `coopMatLoad`: per chunk and
+   wave 8 + 1 + 1 round trips through shared memory where the fork has none. D3's "no state round trip
+   through memory" can mean no round trip through *global* memory; the state can stay in shared memory
+   (128 × 128 f16 = 32 KB for a whole value head — at D2's limit — or f32 accumulators plus a 4 KB f16
+   copy per wave).
+2. *int8 → f16 in registers.* The fork builds the K operand with two byte permutes and a packed add. In
+   GLSL the cell's bytes must be converted and stored before `coopMatLoad`; `pf_attn_q8`'s comment names
+   these stores as most of its instructions. The alternative here is the s8 product (N3: it runs at the
+   f16 rate and loads the int8 cells as they are stored) with an int8 query.
+3. *A barrier that waits on shared memory only.* `barrier()` in GLSL is the full one. Loads issued before
+   it are waited for — what F24 measured for the expert kernels. The "loads a chunk ahead" order is
+   still worth having (F25 gained 8–9 % with it in the expert GEMMs), but each barrier ends the overlap.
+
+**What carries over, and what it changes in D2 and D3.**
+
+- D2: the online softmax and the walk of the whole union by one workgroup remove `tl` (32 KB), `el`
+  and the partials for `attn_combine`; with our 32-value scale blocks the score partials are
+  8 × 16 × 33 floats = 16.9 KB, V staged for 32 cells 8.2 KB — about 27 KB without the fork's union
+  trick, under the limit. The pair's gain is bounded by 1 − union / (n₀ + n₁) of adjacent queries, which
+  D2's host step measures first; the union kernel is cheap and can be taken as it is (merge path, 2-bit
+  masks, the dense-prefix shortcut). The ring and host-tier address of a cell (`cell_at`) is per record,
+  as in `pf_attn_q8`.
+- D3: the prep stage is as the box describes, except that the inverse is a per-lane substitution in f32,
+  not a product — cheap, parallel over chunks, and it removes the substitution from the scan, which is
+  what F21's form spends its scan on. The scan's cost here is set by item 1: 10 store / load round trips
+  through shared memory per chunk and wave. A 32-token chunk halves them per token. The bar (below
+  1,300 µs per layer at 2,048 tokens) stands; the host has nothing more to decide before the kernel.
+
 # Synthesis — what the references imply for the engine
 
 1. **Bytes per token (derived, UD-IQ4_XS):** routed experts 8 × 3.15 M × 40 ≈ 1.01 B weights at ~4.3 bpw ≈ 0.55 GB; shared experts 126 M at Q8_0 ≈ 0.13 GB; hyper-connection mixers ≈ 338 M weights at Q8_0/Q6_K ≈ 0.32 GB; GDN projections (30 × ~34 M at Q5_K/Q8_0) ≈ 0.79 GB; QSA projections (10 × ~27 M at Q8_0) ≈ 0.29 GB; LM head 508 M at Q6_K ≈ 0.42 GB (once per sampled position). Roughly 2.5 GB per single-token pass → a bandwidth bound of ~380 tok/s at the card's nominal 960 GB/s before speculation. This is my arithmetic from tensor shapes and nominal bits-per-weight, **not a measurement**; the dense share (≈ 75–80 %) is what makes multi-token verify windows pay, as Strata and arXiv:2610.38981 describe.

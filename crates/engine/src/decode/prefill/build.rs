@@ -260,6 +260,7 @@ impl Prefill {
             attn_q8_ring: (hot != 0)
                 .then(|| gpu.kernel("pf_attn_q8", kernels::PF_ATTN_Q8, 32, &[0, hot]))
                 .transpose()?,
+            pair: pair::Pair::new(gpu, ctx, hot)?,
             attn_f32: !std::env::var("PF_ATTN_WMMA").is_ok_and(|v| v == "1")
                 || std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
             score_mm: match std::env::var("PF_ATTN_SCORE").as_deref() {
@@ -360,6 +361,7 @@ impl Prefill {
         ]
         .into_iter()
         .chain(self.attn_q8_ring)
+        .chain(self.pair.into_iter().flat_map(pair::Pair::kernels))
         {
             gpu.destroy_kernel(k);
         }

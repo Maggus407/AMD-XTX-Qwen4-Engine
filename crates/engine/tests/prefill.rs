@@ -383,6 +383,7 @@ fn prefill_profile() {
         "PF_F16",
         "PF_EXACT",
         "PF_ATTN_WMMA",
+        "PF_ATTN_PAIR",
         "PF_MOE_MV",
         "PF_MTP_BATCH",
         "PF_DENSE_CORRECTION",
@@ -583,9 +584,50 @@ fn prefill_mtp() {
 #[test]
 #[ignore = "needs the GPU"]
 fn prefill_attn_wmma() {
+    attn_against_sparse(
+        "PF_ATTN_WMMA",
+        "pf_attn_q8 (WMMA), Q8_0 cache",
+        512,
+        Some((2e-6, 1e-3)),
+    );
+}
+
+/// The pair form of the WMMA attention (`pf_pair_union` + `pf_attn_pair`, `PF_ATTN_PAIR=1`, TODO D2) in
+/// the same comparison. Queries, cells and weights are single f16 there, so the distance is recorded and
+/// only bounded loosely (prefill has no quality gate since 2026-12-09): a wrong union or mask is far
+/// outside it. `PF_ATTN_KERNEL=wmma` compares against `pf_attn_q8` instead (the same sums in exact
+/// products), which leaves the number format as the only difference.
+#[test]
+#[ignore = "needs the GPU"]
+fn prefill_attn_pair() {
+    attn_against_sparse(
+        "PF_ATTN_PAIR",
+        "pf_attn_pair, Q8_0 cache",
+        512,
+        Some((5e-3, 1e-1)),
+    );
+}
+
+/// The same in chunks of 509 tokens: rounds that end with an odd column count, pairs that start at odd
+/// positions.
+#[test]
+#[ignore = "needs the GPU"]
+fn prefill_attn_pair_odd() {
+    attn_against_sparse(
+        "PF_ATTN_PAIR",
+        "pf_attn_pair, chunks of 509",
+        509,
+        Some((5e-3, 1e-1)),
+    );
+}
+
+fn attn_against_sparse(switch: &str, what: &str, len: usize, bound: Option<(f64, f64)>) {
     let c = setup(3072);
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &c.w.model, 1 << 30).unwrap();
+    // the control: attn_sparse, or with PF_ATTN_KERNEL=wmma the exact WMMA kernel
+    let exact_wmma =
+        switch != "PF_ATTN_WMMA" && std::env::var("PF_ATTN_KERNEL").is_ok_and(|v| v == "wmma");
     let set = |n: &str, on: bool| {
         // SAFETY: single-threaded test
         unsafe {
@@ -602,7 +644,18 @@ fn prefill_attn_wmma() {
     unsafe { std::env::set_var("PF_LAYERS", &layers) };
     let run = |q8: bool, wmma: bool| -> Vec<Vec<f32>> {
         set("KV_Q8", q8);
-        set("PF_ATTN_WMMA", wmma);
+        set(switch, wmma);
+        if exact_wmma {
+            set("PF_ATTN_WMMA", !wmma);
+        }
+        // the pair form is the default: on only where it is the kernel under test
+        let pair = if switch == "PF_ATTN_PAIR" && wmma {
+            "1"
+        } else {
+            "0"
+        };
+        // SAFETY: single-threaded test
+        unsafe { std::env::set_var("PF_ATTN_PAIR", pair) };
         let mut dec = Decoder::new(
             &g,
             &dw,
@@ -614,22 +667,22 @@ fn prefill_attn_wmma() {
         .unwrap();
         let mut rows = Vec::new();
         for ch in 0..6 {
-            let pos = 512 * ch;
-            dec.prefill(&c.ids[pos..pos + 512], pos as u32, &c.ples(pos, 512), false)
+            let pos = len * ch;
+            dec.prefill(&c.ids[pos..pos + len], pos as u32, &c.ples(pos, len), false)
                 .unwrap();
             if ch == 0 || ch == 5 {
-                for t in 0..512 {
-                    rows.push(dec.prefill_residual(t).unwrap());
+                for t in 0..len {
+                    rows.push(dec.prefill_residual(t as u32).unwrap());
                 }
             }
         }
         dec.destroy();
         rows
     };
-    for (what, q8, wmma) in [("pf_attn_q8 (WMMA), Q8_0 cache", true, true)] {
+    for (q8, wmma) in [(true, true)] {
         let want = run(q8, false);
         let got = run(q8, wmma);
-        for (name, r) in [("chunk at 0", 0..512), ("chunk at 2560", 512..1024)] {
+        for (name, r) in [("first chunk", 0..len), ("sixth chunk", len..2 * len)] {
             let mut e: Vec<(f64, usize)> = r
                 .clone()
                 .map(|i| {
@@ -643,15 +696,30 @@ fn prefill_attn_wmma() {
             e.sort_by(|a, b| a.0.total_cmp(&b.0));
             println!(
                 "{what}, {name}: residual after {layers} layers against attn_sparse: median {:.2e}, 99 % {:.2e}, worst {:.2e} (token {})",
-                e[256].0, e[506].0, e[511].0, e[511].1
+                e[len / 2].0,
+                e[len * 99 / 100].0,
+                e[len - 1].0,
+                e[len - 1].1
             );
-            assert!(
-                layers != "4" || (e[256].0 < 2e-6 && e[511].0 < 1e-3),
-                "{what}, {name}"
+            let at = if name == "first chunk" { 0 } else { 5 * len };
+            let worst: Vec<String> = e[len - 6..]
+                .iter()
+                .rev()
+                .map(|(v, t)| format!("{} {v:.2e}", at + t))
+                .collect();
+            println!(
+                "{what}, {name}: the six largest by position: {}",
+                worst.join(", ")
             );
+            if let Some((median, worst)) = bound {
+                assert!(
+                    layers != "4" || (e[len / 2].0 < median && e[len - 1].0 < worst),
+                    "{what}, {name}"
+                );
+            }
         }
     }
-    for n in ["PF_LAYERS", "KV_Q8", "PF_ATTN_WMMA"] {
+    for n in ["PF_LAYERS", "KV_Q8", "PF_ATTN_WMMA", "PF_ATTN_PAIR", switch] {
         set(n, false);
     }
 }

@@ -3008,7 +3008,7 @@ Card work of N2, N3 (step 1), N4 and N5: one script and one ask.
   projections of the prompt path and the RDNA boosts use WMMA iu8 in the verify mat-vec, neither with
   a rate on gfx1100; the only rate on record stays hipEngine's (75.3 TOP/s against 84.8 TFLOP/s, W7900).
   N3's step 1 (our own rate of an s8 product) stands and is the cheapest next step of this section.
-- [ ] N2 `host` → `card` Prefill attention on the WMMA kernel, under the shared-memory limit. What is left
+- [x] N2 `host` → `card` Prefill attention on the WMMA kernel, under the shared-memory limit. What is left
   of prefill attention is `attn_sparse`: 38 ms per 1,024 tokens, flat with depth, bound by its
   arithmetic per (cell, head) (F9). `kernels/pf_attn_q8.comp` (`PF_ATTN_WMMA=1`) puts the integer cells
   into f16 products and was no faster with 54 KB of shared memory per workgroup (old 7.7; its own next
@@ -3017,6 +3017,8 @@ Card work of N2, N3 (step 1), N4 and N5: one script and one ask.
   cache (`decode/prefill/attn.rs`: the ring form falls back to `attn_sparse`). Card:
   `prefill_attn_wmma` against the f32 kernel, a chain in `f9_traffic`'s form, the profile at 6K / 123K,
   the endpoint old / new. Dropped below 3 ms saved per 1,024 tokens.
+  **Closed 2026-12-10 by D2** (`todo/2026-12-11-strata-7900xtx.md`): the pair form of this kernel, 25.6 KB
+  of shared memory, with the ring fields; 13.5–15 ms saved per 1,024 tokens.
 - [x] N3 `host` → `card` Integer cooperative matrices (s8 / u8 → i32), which the driver offers and no kernel
   here uses. Step 1, a kernel test without the model: the raw rate of an s8 product against
   `gemm_f16`'s on this driver. Only if it reaches the f16 rate: (a) N2's kernel with the Q8_0 cells as
@@ -3056,6 +3058,11 @@ Card work of N2, N3 (step 1), N4 and N5: one script and one ask.
   needles in one prompt, spread over the ring and the host tier, at 32K / 128K / 250K. One multilingual
   prompt with rare identifiers beside copy / long / reason: drafts accepted and tok/s. Host: the options
   and `--dry`.
+  **Host part done 2026-12-10 (from MAD-Engine, commit `5d420a1`; `--dry` run here):** `tools/needle.py`
+  takes `tail` as a position (the needle after the last kept line) and `--triple` (one request per size
+  with a needle at every `--at` position, passed only if all are found); `--dry` builds 32K / 128K / 250K
+  with both. `bench/workloads/multilingual.txt`: eight identifiers (CJK, Hangul, Cyrillic, German,
+  Arabic, Greek, an emoji, `θ₁`) to be repeated exactly. Open: the card run.
 
 ## R — Recurrent state (guide p. 10, P1–P2)
 
@@ -3472,3 +3479,5 @@ more are accepted unverified.
 | 2026-12-09 | No more comparisons with the llama.cpp route: G4 void, no baseline reruns. Speed work is measured against the engine's own last run | user: the engine is faster in every aspect, the focus is getting faster still |
 | 2026-12-09 | Outside proposal "Basalt-inspired RDNA3 optimization" → section N: partitioned top-k, device-side routing and WMMA prefill are built; no box for an expert spill path (none exists: experts stay resident, K/V is tiered) or a persistent kernel (section P); N1–N5 added for what has no record | checked against Q1, Q6, Q7, K1–K10, F6, F7, F9, T4, P, old 1.5 / 7.7, nothing run: untried are `pf_attn_q8` below 32 KB of shared memory, s8 cooperative-matrix products, the prefill profile and the shared score read above 131072, tail-marker / multi-needle checks on single f16, and four sources not yet read |
 | 2026-12-10 | Public support: RX 7900 XTX verified, other Navi31 cards with 24 GB or more unverified, smaller RDNA3 cards refused; `~/Downloads` stays the last place the model is looked for | section U: the weights need 19.2 GiB on the card and there is no host path for them; the served route starts without a model argument |
+| 2026-12-10 | The fork MAD-Engine (github.com/sxiii/MAD-Engine, read at `ad3bea8`; it changes no kernel) → taken: the host part of N5 and the `chunked_prep` column of the GDN probe (D3). Not taken: `--mtp-tail` (F27), the 4-bit K/V emulation (F22), its terminal HUD, `bench/s5_replay.py` | F27 and F22 are closed on its numbers (a loss; outside the kvq8 gate). Its replay of a `--spec 3` round log found no margin gate, static or by region, position or the previous round, that brings its 20K prose prompt from 284.6 to 300 tok/s (best 281.2; picking the width per round with hindsight 308.4), which is S3's verdict again: do not re-propose depth 3 by margin without a new signal. Its 456 tok/s on `copy` is this engine on another 7900 XTX with other prompt files |
+| 2026-12-10 | Prefill attention with two columns per WMMA tile (`pf_pair_union` + `pf_attn_pair`, D2) is the default on the Q8_0 cache; `PF_ATTN_PAIR=0` = `attn_sparse`. N2 is closed by it | user: "if good accept as default". Cold prefill 4,874–4,923 → 5,199–5,244 prompt tok/s on `long`, 4,676–4,707 → 5,024–5,031 on `long128k`; q91b against llama.cpp Vulkan mean KL 1.39e-2 → 1.43e-2, top-1 96.8 → 96.5 %; decode medians over 20 seeds within −1.1 … +6.3 %. One rule set before the run was missed by one position (`prefill_vs_steps` on Q8_0: top-1 123 → 122 of 128) |

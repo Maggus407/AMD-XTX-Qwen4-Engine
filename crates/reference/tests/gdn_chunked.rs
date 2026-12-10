@@ -188,6 +188,132 @@ fn chunked(
     o
 }
 
+/// One value head in the prep form of the Strata-7900XTX fork (`gdn_wmma_prep_kernel` /
+/// `gdn_wmma_scan_kernel`, chunks of 16; TODO D3). This function is from the MAD-Engine fork of this
+/// repository (github.com/sxiii/MAD-Engine, MIT; see THIRD-PARTY-NOTICES.md):
+/// the Gram matrices are f16-operand products with f32 sums; T = (I + A)⁻¹ by f32 forward substitution and
+/// stored f16; P likewise stored f16; the scan's products (X = K S₀, D = T·Y, o, the state update) take
+/// their operands in f16 with f32 sums, the state itself in f32. The algebra is the `chunked` form's
+/// (T stored transposed there, the same matrix); what differs is the f16 storage of T and P and which
+/// side of each product the decay ratio lands on.
+#[allow(clippy::too_many_arguments)]
+fn chunked_prep(
+    cs: usize,
+    s: &mut [f64],
+    k: &[f64],
+    q: &[f64],
+    v: &[f64],
+    a: &[f64],
+    b: &[f64],
+) -> Vec<f64> {
+    let t_n = a.len();
+    let w = |x: f32| x as f64; // every sum in the kernel is f32; widened for storage
+    let mut o = vec![0f64; t_n * SD];
+    let mut t0 = 0;
+    while t0 < t_n {
+        let n = cs.min(t_n - t0);
+        let (kc, qc) = (&k[t0 * SD..(t0 + n) * SD], &q[t0 * SD..(t0 + n) * SD]);
+        // gamma: the gate's running sum inside the chunk, f32 (the kernel's shuffle scan)
+        let mut lg = vec![0f32; n];
+        let mut acc = 0.0f32;
+        for t in 0..n {
+            acc += a[t0 + t].ln() as f32;
+            lg[t] = acc;
+        }
+        let ratio = |t: usize, i: usize| (lg[t] - lg[i]).exp();
+        // the Gram matrices on WMMA: f16 operands, f32 sums (dot widens back to f64)
+        let gram = |t: usize, i: usize, qrow: bool| {
+            let yt = if qrow {
+                &qc[t * SD..(t + 1) * SD]
+            } else {
+                &kc[t * SD..(t + 1) * SD]
+            };
+            dot(
+                Fmt::F16,
+                yt.iter().copied(),
+                kc[i * SD..(i + 1) * SD].iter().copied(),
+            )
+        };
+        // A[t][i] = b_t exp(gamma_t − gamma_i) k_t·k_i (i < t), f32; P[t][i] = exp(…) q_t·k_i (i ≤ t), stored f16
+        let mut sa = vec![0f64; n * n];
+        let mut pp = vec![0f64; n * n];
+        for t in 0..n {
+            for i in 0..t {
+                sa[t * n + i] = w(b[t0 + t] as f32 * ratio(t, i) * gram(t, i, false) as f32);
+            }
+            for i in 0..=t {
+                pp[t * n + i] = r16(w(ratio(t, i) * gram(t, i, true) as f32));
+            }
+        }
+        // T = (I + A)⁻¹: one lane per column, f32 forward substitution, each entry stored f16
+        let mut tt = vec![0f64; n * n];
+        for col in 0..n {
+            let mut tc = vec![0f32; n];
+            for t in 0..n {
+                let mut x = if t == col { 1.0f32 } else { 0.0f32 };
+                for kk in 0..t {
+                    x = (-sa[t * n + kk] as f32).mul_add(tc[kk], x); // the kernel's fmaf, in f32
+                }
+                tc[t] = x;
+                tt[t * n + col] = r16(w(x));
+            }
+        }
+        for r in 0..SD {
+            let s0: Vec<f64> = s[r * SD..(r + 1) * SD].to_vec();
+            // X = K S₀ and QS = Q S₀: f16 operands, f32 sums; Y = beta (V − exp(gamma) X), f32
+            let xk: Vec<f32> = (0..n)
+                .map(|t| {
+                    dot(
+                        Fmt::F16,
+                        kc[t * SD..(t + 1) * SD].iter().copied(),
+                        s0.iter().copied(),
+                    ) as f32
+                })
+                .collect();
+            let xq: Vec<f32> = (0..n)
+                .map(|t| {
+                    dot(
+                        Fmt::F16,
+                        qc[t * SD..(t + 1) * SD].iter().copied(),
+                        s0.iter().copied(),
+                    ) as f32
+                })
+                .collect();
+            let y: Vec<f32> = (0..n)
+                .map(|t| b[t0 + t] as f32 * (v[(t0 + t) * SD + r] as f32 - lg[t].exp() * xk[t]))
+                .collect();
+            // D = T·Y: the stored f16 T against Y as an f16 operand
+            let d: Vec<f32> = (0..n)
+                .map(|t| {
+                    dot(
+                        Fmt::F16,
+                        tt[t * n..(t + 1) * n].iter().copied(),
+                        y.iter().map(|&x| x as f64),
+                    ) as f32
+                })
+                .collect();
+            // o = exp(gamma) QS + P·D, over the f16-stored P and D as an f16 operand
+            for t in 0..n {
+                let pd = dot(
+                    Fmt::F16,
+                    pp[t * n..(t + 1) * n].iter().copied(),
+                    d.iter().map(|&x| x as f64),
+                );
+                o[(t0 + t) * SD + r] = w(lg[t].exp() * xq[t] + pd as f32) / (SD as f64).sqrt();
+            }
+            // S = exp(gamma_last) S₀ + Kᵀ (exp(gamma_last − gamma) ∘ D): the ratio lands on D, f16 operands
+            for i in 0..SD {
+                let wd: Vec<f64> = (0..n).map(|t| w(ratio(n - 1, t) * d[t])).collect();
+                let col: Vec<f64> = (0..n).map(|t| kc[t * SD + i]).collect();
+                s[r * SD + i] = w(lg[n - 1].exp() * s0[i] as f32
+                    + dot(Fmt::F16, wd.iter().copied(), col.iter().copied()) as f32);
+            }
+        }
+        t0 += n;
+    }
+    o
+}
+
 fn rel(a: &[f64], b: &[f64]) -> f64 {
     let (mut d, mut n) = (0f64, 0f64);
     for (x, y) in a.iter().zip(b) {
@@ -249,8 +375,14 @@ fn chunked_against_sequential() {
         toks.len()
     );
     println!(
-        "{:>5} {:>21} | {:>3} {:>21} {:>21} {:>21}",
-        "layer", "sequential f32", "C", "chunked f64", "chunked f32", "chunked, f16 operands"
+        "{:>5} {:>21} | {:>3} {:>21} {:>21} {:>21} {:>21}",
+        "layer",
+        "sequential f32",
+        "C",
+        "chunked f64",
+        "chunked f32",
+        "chunked, f16 operands",
+        "prep, f16 T / P"
     );
     for il in 0..=last {
         let get = |n: &str| {
@@ -271,9 +403,9 @@ fn chunked_against_sequential() {
         let t_n = toks.len();
         let heads = [0usize, 5, 17, 31];
         let mut seq32 = (0f64, 0f64);
-        let mut rows: Vec<(usize, [(f64, f64); 3])> = [16usize, 32, 64]
+        let mut rows: Vec<(usize, [(f64, f64); 4])> = [16usize, 32, 64]
             .iter()
-            .map(|&c| (c, [(0.0, 0.0); 3]))
+            .map(|&c| (c, [(0.0, 0.0); 4]))
             .collect();
         for &j in &heads {
             let h = j % hk;
@@ -308,12 +440,18 @@ fn chunked_against_sequential() {
                         res[fi].1.max(rel(&st, &truth_s)),
                     );
                 }
+                let mut st = s_init.to_vec();
+                let o = chunked_prep(*cs, &mut st, &kj, &qj, &vj, &aj, &bj);
+                res[3] = (
+                    res[3].0.max(rel(&o, &truth)),
+                    res[3].1.max(rel(&st, &truth_s)),
+                );
             }
         }
         for (i, (cs, res)) in rows.iter().enumerate() {
             let p = |x: (f64, f64)| format!("{:.2e} / {:.2e}", x.0, x.1);
             println!(
-                "{:>5} {:>21} | {cs:>3} {:>21} {:>21} {:>21}",
+                "{:>5} {:>21} | {cs:>3} {:>21} {:>21} {:>21} {:>21}",
                 if i == 0 {
                     il.to_string()
                 } else {
@@ -322,7 +460,8 @@ fn chunked_against_sequential() {
                 if i == 0 { p(seq32) } else { String::new() },
                 p(res[0]),
                 p(res[1]),
-                p(res[2])
+                p(res[2]),
+                p(res[3])
             );
         }
     }

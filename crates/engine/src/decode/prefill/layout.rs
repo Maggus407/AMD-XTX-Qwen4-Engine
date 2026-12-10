@@ -47,6 +47,8 @@ pub(super) struct AttnS {
     pub(super) iq: u64,
     pub(super) score: u64,
     pub(super) sel: u64,
+    /// Union lists of a round's column pairs (`pair::UNION_BYTES`).
+    pub(super) uni: u64,
     pub(super) part: u64,
     pub(super) o: u64,
     pub(super) o16: u64,
@@ -170,6 +172,7 @@ pub(super) fn attn_s(base: u64, t: u64, ctx: u32) -> (AttnS, u64) {
         iq: b.take(t * 512 * 4),
         score: round,
         sel: b.take(rb * (TOP_BLOCKS as u64 + 4) * 4),
+        uni: b.take(pair::UNION_BYTES),
         part: round,
         o: kf,
         o16: qf,

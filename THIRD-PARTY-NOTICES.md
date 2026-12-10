@@ -54,6 +54,12 @@ SOFTWARE.
 The design draws on Strata (MIT) and hipfire (Apache-2.0): ideas and measurements, described in
 `research/` and `TODO-history.md`. No code of either project is part of this repository.
 
+## MAD-Engine
+
+MAD-Engine (github.com/sxiii/MAD-Engine) is a fork of this repository under the same MIT licence. Taken
+from it: the `tail` position and `--triple` in `tools/needle.py`, `bench/workloads/multilingual.txt`,
+and the function `chunked_prep` in `crates/reference/tests/gdn_chunked.rs`.
+
 ## Rust dependencies
 
 The crates this workspace depends on are listed with their versions in `Cargo.lock`; each is distributed

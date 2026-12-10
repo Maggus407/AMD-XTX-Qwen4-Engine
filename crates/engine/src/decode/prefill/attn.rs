@@ -156,42 +156,48 @@ impl<'g> Decoder<'g> {
             );
             r.barrier();
             assert_eq!(CHUNK, 64);
-            let sparse = if cache.q8 && !pf.attn_f32 {
-                match &pf.attn_q8_ring {
-                    Some(ring) if !self.k.attn.shallow() => ring,
-                    _ => &pf.attn_q8,
-                }
+            let deep = !self.k.attn.shallow();
+            if let Some(pair) = pf.pair.as_ref().filter(|_| cache.q8) {
+                let q = s.q + c0 * 4096 * 4;
+                pair.record(r, cache, deep, rstep, s.sel, q, s.uni, s.part, cols);
             } else {
-                self.k.attn.sparse_k(cache.q8)
-            };
-            let slot = if cache.slots != 0 && !self.k.attn.shallow() {
-                cache.slot_args()
-            } else {
-                (0, 0, 0)
-            };
-            r.dispatch(
-                sparse,
-                [N_CHUNKS, 2 * cols, 1],
-                &SparseArgs {
-                    step: rstep,
-                    sel: s.sel,
-                    nsel: s.sel + TOP_BLOCKS as u64 * 4,
-                    q: s.q + c0 * 4096 * 4,
-                    kc: cache.k(),
-                    vc: cache.v(),
-                    part: s.part,
-                    scale: 1.0 / 16.0,
-                    chunk: CHUNK,
-                    sel_stride: TOP_BLOCKS + 4,
-                    pad: 0,
-                    kh: cache.hk(),
-                    vh: cache.hv(),
-                    // the ring form of `attn_sparse` reads slots; `pf_attn_q8` has no such fields
-                    smap: slot.0,
-                    sk: slot.1,
-                    sv: slot.2,
-                },
-            );
+                let sparse = if cache.q8 && !pf.attn_f32 {
+                    match &pf.attn_q8_ring {
+                        Some(ring) if !self.k.attn.shallow() => ring,
+                        _ => &pf.attn_q8,
+                    }
+                } else {
+                    self.k.attn.sparse_k(cache.q8)
+                };
+                let slot = if cache.slots != 0 && !self.k.attn.shallow() {
+                    cache.slot_args()
+                } else {
+                    (0, 0, 0)
+                };
+                r.dispatch(
+                    sparse,
+                    [N_CHUNKS, 2 * cols, 1],
+                    &SparseArgs {
+                        step: rstep,
+                        sel: s.sel,
+                        nsel: s.sel + TOP_BLOCKS as u64 * 4,
+                        q: s.q + c0 * 4096 * 4,
+                        kc: cache.k(),
+                        vc: cache.v(),
+                        part: s.part,
+                        scale: 1.0 / 16.0,
+                        chunk: CHUNK,
+                        sel_stride: TOP_BLOCKS + 4,
+                        pad: 0,
+                        kh: cache.hk(),
+                        vh: cache.hv(),
+                        // the ring form of `attn_sparse` reads slots; `pf_attn_q8` has no such fields
+                        smap: slot.0,
+                        sk: slot.1,
+                        sv: slot.2,
+                    },
+                );
+            }
             r.barrier();
             self.k
                 .attn

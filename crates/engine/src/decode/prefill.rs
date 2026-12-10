@@ -33,6 +33,7 @@ mod image;
 mod mixer;
 mod moe;
 mod mtp;
+mod pair;
 mod ple;
 
 /// Attention columns scored / attended per round (bounds the per-column scratch: scores, partial sums).
@@ -298,6 +299,8 @@ pub(super) struct Prefill {
     attn_q8: Kernel,
     /// Its form for a tiered cache (`HOT` = the ring), used unless the chunk is shallow (TODO T3).
     attn_q8_ring: Option<Kernel>,
+    /// Two columns per tile (TODO D2), the default on the Q8_0 cache; `PF_ATTN_PAIR=0` = the kernels above.
+    pair: Option<pair::Pair>,
     /// Not `PF_ATTN_WMMA=1` (or exact mode): the step's `attn_sparse`. The WMMA kernel matches it to 2.5e-7
     /// but is no faster yet (37.8 vs 39 ms per chunk, TODO 7.7), so it is opt-in.
     attn_f32: bool,

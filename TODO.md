@@ -3254,7 +3254,10 @@ more are accepted unverified.
   session was building for a card run).
   **Done 2026-12-10:** published, the second run on GitHub is green in both jobs (`build-test` 2.5 min,
   `style` 18 s). `actions/checkout` v4 → v5 (the runner warned that v4 targets Node.js 20).
-- [ ] U9 `host` Publish, tag v0.1.0 (`publish.sh --tag`), answer issue #1.
+- [x] U9 `host` Publish, tag v0.1.0 (`publish.sh --tag`), answer issue #1.
+  **Done 2026-12-10.** Published with `CHANGELOG.md` dating 0.1.0, `actions/cache` v4 → v5 as well (the
+  same Node.js 20 warning); CI green on the published commit, then `publish.sh --tag v0.1.0 --push`.
+  Issue #1 is answered by the owner, not from here (user, 2026-12-10).
 - [ ] U10 `card` Server start and one `bench-endpoint` run from a clean clone; one start with `--ctx 32768`.
 
 ## X — Later, parked, out of scope

@@ -186,4 +186,20 @@ impl<'g> Decoder<'g> {
             split.chunks.iter().map(|c| c.barriers()).sum(),
         ))
     }
+    /// Enables host-side phase timers of the verify window path: `tier_before`, the per-layer expert
+    /// `ensure`s and the per-chunk `gpu.run`s. Off by default; `round_profile` reads them with
+    /// [`Decoder::phase_us`].
+    pub fn set_phases(&mut self, on: bool) {
+        self.phases_on = on;
+        if on {
+            self.ph_tier.clear();
+            self.ph_ensure.clear();
+            self.ph_run.clear();
+        }
+    }
+
+    /// (tier_before, ensure, chunk runs) host µs per call, in call order.
+    pub fn phase_us(&self) -> (&[f64], &[f64], &[f64]) {
+        (&self.ph_tier, &self.ph_ensure, &self.ph_run)
+    }
 }

@@ -423,6 +423,10 @@ impl<'g> Decoder<'g> {
             cmd_quiet_split: None,
             cmd_win_split: [None, None, None, None],
             cmd_winq_split: [None, None, None, None],
+            phases_on: false,
+            ph_tier: Vec::new(),
+            ph_ensure: Vec::new(),
+            ph_run: Vec::new(),
         };
         {
             // greedy parameters for the drafts (llama.cpp drafts with the top-1 candidate)

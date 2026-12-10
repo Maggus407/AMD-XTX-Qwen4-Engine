@@ -282,6 +282,11 @@ pub struct Decoder<'g> {
     pub(super) cmd_quiet_split: Option<SplitCmds<'g>>,
     pub(super) cmd_win_split: [Option<(SplitCmds<'g>, u64)>; MAX_COLS],
     pub(super) cmd_winq_split: [Option<(SplitCmds<'g>, u64)>; MAX_COLS],
+    /// Host-side phase timers of the window path ([`Decoder::set_phases`]); off by default.
+    phases_on: bool,
+    ph_tier: Vec<f64>,
+    ph_ensure: Vec<f64>,
+    ph_run: Vec<f64>,
 }
 
 /// Host time inside the decoder that [`gpu::HostClock`] does not show (TODO B4). Cumulative over the

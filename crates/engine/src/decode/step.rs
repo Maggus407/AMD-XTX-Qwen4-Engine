@@ -428,11 +428,23 @@ impl<'g> Decoder<'g> {
                 }
             }
         };
+        let t0 = std::time::Instant::now();
         merge(self.gpu.run(&split.chunks[0])?);
+        if self.phases_on {
+            self.ph_run.push(1e6 * t0.elapsed().as_secs_f64());
+        }
         let n_ids = cols * 8;
         for (i, &il) in split.layers.iter().enumerate() {
+            let t1 = std::time::Instant::now();
             self.moe_cache.as_mut().unwrap().ensure(self.gpu, il, n_ids)?;
+            if self.phases_on {
+                self.ph_ensure.push(1e6 * t1.elapsed().as_secs_f64());
+            }
+            let t2 = std::time::Instant::now();
             merge(self.gpu.run(&split.chunks[i + 1])?);
+            if self.phases_on {
+                self.ph_run.push(1e6 * t2.elapsed().as_secs_f64());
+            }
         }
         Ok(merged)
     }

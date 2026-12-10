@@ -474,7 +474,11 @@ impl<'g> Decoder<'g> {
         );
         assert_eq!(ples.len(), cols * 2048);
         assert_eq!(self.awaiting, 0, "accept() the previous window first");
+        let t_ph = std::time::Instant::now();
         self.tier_before(tier::TRUNK, pos, cols as u32)?;
+        if self.phases_on {
+            self.ph_tier.push(1e6 * t_ph.elapsed().as_secs_f64());
+        }
         let quiet = params.is_none();
         let log = !quiet && self.elog_tick();
         let use_split = self.moe_cache.is_some() && !log;

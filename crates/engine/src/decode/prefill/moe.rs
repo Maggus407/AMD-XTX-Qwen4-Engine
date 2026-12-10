@@ -241,48 +241,74 @@ impl<'g> Decoder<'g> {
                 })
                 .map(|e| &e.iq4_xs)
         };
-        exp(
-            r,
-            scaled(&w.gate).or(one("exp_gu", &w.gate)).unwrap_or(kg),
-            &w.gate,
-            2048,
-            FF,
-            s.x16p,
-            s.x16p_lo,
-            s.g,
-        );
-        exp(
-            r,
-            scaled(&w.up).or(one("exp_gu", &w.up)).unwrap_or(ku),
-            &w.up,
-            2048,
-            FF,
-            s.x16p,
-            s.x16p_lo,
-            s.u,
-        );
-        r.barrier();
-        match exp_fuse(pf.exp_split) {
-            true => {
-                let n_pad = gemm::pad(pairs);
-                r.dispatch(
-                    &self.k.moe.swiglu_pack,
-                    [n_pad * (FF / 16) / 256, 1, 1],
-                    &SwigluPackArgs {
-                        g: s.g,
-                        u: s.u,
-                        dst: s.h16,
-                        stride: FF,
-                        n: pairs,
-                        n_pad,
-                        kg: FF / 16,
-                    },
-                );
-            }
-            false => {
-                swiglu(r, s.g, s.u, s.h, pairs * FF);
-                r.barrier();
-                g.record_pack_as(r, s.h, FF, FF, pairs, s.h16, s.h16_lo, pf.exp_split);
+        // gate + up + SwiGLU in one kernel (TODO F13): the same tiles of h, no f32 gate / up
+        let gu = pf.exp_gu.as_ref().filter(|_| {
+            w.gate.ty == GgmlType::IQ4_XS
+                && w.up.ty == GgmlType::IQ4_XS
+                && w.gate.stride == w.up.stride
+                && exp_fuse(pf.exp_split)
+        });
+        if let Some(k) = gu {
+            r.dispatch(
+                k,
+                [items, FF / 64, 1],
+                &ExpGuArgs {
+                    wg: w.gate.addr,
+                    wu: w.up.addr,
+                    w_stride: w.gate.stride,
+                    items: s.items,
+                    b: s.x16p,
+                    h: s.h16,
+                    row_bytes: w.gate.ty.row_bytes(2048) as u32,
+                    k: 2048,
+                    rows: FF,
+                    pad: 0,
+                },
+            );
+        } else {
+            exp(
+                r,
+                scaled(&w.gate).or(one("exp_gu", &w.gate)).unwrap_or(kg),
+                &w.gate,
+                2048,
+                FF,
+                s.x16p,
+                s.x16p_lo,
+                s.g,
+            );
+            exp(
+                r,
+                scaled(&w.up).or(one("exp_gu", &w.up)).unwrap_or(ku),
+                &w.up,
+                2048,
+                FF,
+                s.x16p,
+                s.x16p_lo,
+                s.u,
+            );
+            r.barrier();
+            match exp_fuse(pf.exp_split) {
+                true => {
+                    let n_pad = gemm::pad(pairs);
+                    r.dispatch(
+                        &self.k.moe.swiglu_pack,
+                        [n_pad * (FF / 16) / 256, 1, 1],
+                        &SwigluPackArgs {
+                            g: s.g,
+                            u: s.u,
+                            dst: s.h16,
+                            stride: FF,
+                            n: pairs,
+                            n_pad,
+                            kg: FF / 16,
+                        },
+                    );
+                }
+                false => {
+                    swiglu(r, s.g, s.u, s.h, pairs * FF);
+                    r.barrier();
+                    g.record_pack_as(r, s.h, FF, FF, pairs, s.h16, s.h16_lo, pf.exp_split);
+                }
             }
         }
         let int2 = pf.exp_int.as_ref().filter(|_| {

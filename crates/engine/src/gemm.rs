@@ -118,11 +118,45 @@ pub fn wave_tile(m: u32, n: u32, split: bool) -> (u32, u32) {
     }
 }
 
+/// Form of the product kernel (`gemm_f16.comp`, todo/2026-12-09-prefill.md F15). Every form gives the
+/// same bits; the default is the form before F15.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Form {
+    /// Waves of a workgroup along the rows: 0 or 1 = all eight along the tokens (a block of 64 rows ×
+    /// 512 tokens at 4 × 4 tiles), 2 = 128 × 256, 4 = 256 × 128, 8 = 512 × 64.
+    pub wm: u32,
+    /// Grid x counts the row blocks instead of the token blocks.
+    pub xrows: bool,
+    /// k-steps per straight block with the next step's operands loaded ahead of the products; 0 = a
+    /// loop of one step. Used for single-f16 products whose K range is a multiple of it.
+    pub ahead: u32,
+}
+
+impl Form {
+    /// `PF_GEMM_WM` (1, 2, 4, 8), `PF_GEMM_XROWS` (0, 1), `PF_GEMM_AHEAD` (0, 2, 4, 8, 16).
+    pub fn from_env() -> Form {
+        let get = |key: &str, allowed: &[u32]| {
+            std::env::var(key).map_or(0, |v| match v.parse() {
+                Ok(n) if allowed.contains(&n) => n,
+                _ => panic!("{key} = {v}, expected one of {allowed:?}"),
+            })
+        };
+        Form {
+            wm: get("PF_GEMM_WM", &[1, 2, 4, 8]),
+            xrows: get("PF_GEMM_XROWS", &[0, 1]) == 1,
+            ahead: get("PF_GEMM_AHEAD", &[0, 2, 4, 8, 16]),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct MulVariant {
     tm: u32,
     tn: u32,
     correction: u32,
+    wm: u32,
+    xrows: bool,
+    ahead: u32,
 }
 
 pub struct Gemm {
@@ -138,6 +172,8 @@ pub struct Gemm {
     /// Experiments (TODO F18): the next products of a split GEMM keep the hi parts only — one product
     /// on 11-bit operands, i.e. single f16 for that product while the others stay split.
     pub(crate) hi_only: std::cell::Cell<bool>,
+    /// Form of the product kernel for the products recorded from here on.
+    pub form: std::cell::Cell<Form>,
 }
 
 impl Gemm {
@@ -181,6 +217,7 @@ impl Gemm {
             split,
             correction: std::cell::Cell::new(Correction::Both),
             hi_only: std::cell::Cell::new(false),
+            form: std::cell::Cell::new(Form::default()),
         })
     }
 
@@ -324,7 +361,24 @@ impl Gemm {
             .get()
             .unwrap_or_else(|| wave_tile(m * segs, np, split));
         let correction = self.correction.get().specialization(split);
-        let shape = MulVariant { tm, tn, correction };
+        let form = self.form.get();
+        let wm = form.wm.max(1);
+        assert!(WAVES.is_multiple_of(wm), "gemm form: {wm} of {WAVES} waves along the rows");
+        // the straight blocks are written for one product per step and whole blocks of K
+        let steps = k / 16 / segs;
+        let ahead = if correction == 0 && form.ahead != 0 && steps.is_multiple_of(form.ahead) {
+            form.ahead
+        } else {
+            0
+        };
+        let shape = MulVariant {
+            tm,
+            tn,
+            correction,
+            wm,
+            xrows: form.xrows,
+            ahead,
+        };
         let mut ks = self.mul.borrow_mut();
         let idx = match ks.iter().position(|e| e.0 == shape) {
             Some(i) => i,
@@ -335,16 +389,24 @@ impl Gemm {
                         "gemm_f16",
                         kernels::GEMM_F16,
                         32,
-                        &[32 * WAVES, tm, tn, correction],
+                        &[32 * WAVES, tm, tn, correction, wm, form.xrows as u32, ahead],
                     )
                     .expect("gemm pipeline");
                 ks.push((shape, k));
                 ks.len() - 1
             }
         };
+        let (row_blocks, token_blocks) = (
+            (m / (16 * tm)).div_ceil(wm),
+            (np / (16 * tn)).div_ceil(WAVES / wm),
+        );
         r.dispatch(
             &ks[idx].1,
-            [(np / (16 * tn)).div_ceil(WAVES), m / (16 * tm), segs],
+            if form.xrows {
+                [row_blocks, token_blocks, segs]
+            } else {
+                [token_blocks, row_blocks, segs]
+            },
             &MulArgs {
                 a,
                 b,

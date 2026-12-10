@@ -193,7 +193,11 @@ impl AttnKernels {
     /// The indexer queries of `cols` columns (`iq`: f32 `[col][512]`) become the f16 tiles of
     /// [`Self::record_score_mm`], in place (8 KB per 4 columns; the last tile is converted whole).
     pub fn record_iq16(&self, r: &mut Recorder<'_>, iq: u64, cols: u32, split: bool) {
-        r.dispatch(&self.iq16[split as usize], [cols.div_ceil(4), 1, 1], &Iq16Args { iq });
+        r.dispatch(
+            &self.iq16[split as usize],
+            [cols.div_ceil(4), 1, 1],
+            &Iq16Args { iq },
+        );
     }
 
     /// The scores of [`Self::record_score_grid`] for a prefill round of up to 64 columns as one
@@ -213,7 +217,18 @@ impl AttnKernels {
         split: bool,
     ) {
         let k = &self.score_mm[split as usize];
-        Self::record_score_mm_k(r, k, SCORE_MM_KT, step, iq16, pooled, score, blocks, scan, cols)
+        Self::record_score_mm_k(
+            r,
+            k,
+            SCORE_MM_KT,
+            step,
+            iq16,
+            pooled,
+            score,
+            blocks,
+            scan,
+            cols,
+        )
     }
 
     /// `pf_attn_score` built with [`Self::score_mm_kernel`] for `kt` pairs of key tiles per workgroup.
@@ -252,7 +267,12 @@ impl AttnKernels {
 
     /// `pf_attn_score` with split or single-f16 queries and `kt` pairs of key tiles per workgroup.
     pub fn score_mm_kernel(gpu: &Gpu, split: bool, kt: u32) -> Result<Kernel> {
-        gpu.kernel("pf_attn_score", kernels::PF_ATTN_SCORE, 32, &[split as u32, kt])
+        gpu.kernel(
+            "pf_attn_score",
+            kernels::PF_ATTN_SCORE,
+            32,
+            &[split as u32, kt],
+        )
     }
 
     /// The indexer top-k of `cols` columns (column c at position `step word 0 + c`): scores

@@ -52,10 +52,15 @@ pub(super) fn resume(
             r_live,
         )?;
         let bytes = dec.park_size(fed) + u64::from(fed) * 4;
+        let keep = best.map(|(_, used)| used);
         if dec.checkpoint_at(fed) == Some(fed)
-            && sess.make_room(dec, park, bytes, best.map(|(_, used)| used))
+            && sess.make_room(dec, park, bytes, keep, dec.parks_handed(fed))
         {
-            match dec.park(fed) {
+            // the sequence that comes back below: a handed-over one gives its host blocks at once
+            let next = (sess.shelf.iter_mut())
+                .find(|s| Some(s.used) == keep)
+                .map(|s| &mut s.p);
+            match dec.park_for(fed, next) {
                 Ok(p) => {
                     sess.clock += 1;
                     sess.shelf.push(Shelved {

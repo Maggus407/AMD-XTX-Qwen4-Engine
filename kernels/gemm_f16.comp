@@ -25,6 +25,19 @@ layout(constant_id = 3) const uint SPLIT = 0;
 // Published split path is 1. Modes 2 and 3 isolate one correction for precision/performance tests.
 const bool WEIGHT_LO = SPLIT == 1u || SPLIT == 2u;
 const bool ACTIVATION_LO = SPLIT == 1u || SPLIT == 3u;
+// Forms of todo/2026-12-09-prefill.md F15; the defaults are the form before, and every form adds the same
+// products to an accumulator in the same order (equal bits).
+// WM: waves of a workgroup along the rows (1, 2, 4, 8 of WG / 32). A workgroup's block of C is
+// 64·WM rows × 64·(WG / 32 / WM) tokens at 4 × 4 tiles: 64 × 512 with 1, 128 × 256 with 2.
+layout(constant_id = 4) const uint WM = 1;
+// 1: grid x counts the row blocks and y the token blocks (x runs fastest: the token block's activations
+// stay in the cache while the weights stream past once; 0 is the other way round).
+layout(constant_id = 5) const uint XROWS = 0;
+// > 0: K runs in straight blocks of AHEAD k-steps (the host gives a K range that is a multiple), and
+// inside a block the operands of the next step are loaded before the products that hide the wait: the
+// weight tiles at the step's start, each activation tile after the last product of the tile it replaces.
+// Single f16 only (SPLIT 0).
+layout(constant_id = 6) const uint AHEAD = 0;
 
 layout(push_constant, scalar) uniform P {
     uint64_t a;
@@ -45,7 +58,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer A16
 void main() {
     uint wave = gl_LocalInvocationIndex / 32u;
     // wave tile (mt, nt) in units of 16·TM rows and 16·TN tokens; the operand layouts are always in tiles of 64
-    uint mt = gl_WorkGroupID.y, nt = gl_WorkGroupID.x * (WG / 32u) + wave;
+    uint wn = WG / 32u / WM;
+    uint gm = XROWS != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y, gn = XROWS != 0u ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint mt = gm * WM + wave / wn, nt = gn * wn + wave % wn;
     uint m0 = mt * 16u * TM, n0 = nt * 16u * TN;
     if (m0 >= p.M || n0 >= p.N) return;
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[TM * TN];
@@ -62,6 +77,33 @@ void main() {
     // for its K / 16 serial steps; each segment writes its own partial C and the reader adds them in order.
     uint seg = gl_WorkGroupID.z;
     uint k0 = seg * p.kseg, k1 = p.kseg == 0u ? kg : min(k0 + p.kseg, kg);
+    if (AHEAD != 0u) {
+        for (uint kb = k0; kb < k1; kb += AHEAD) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> am[TM], an[TM];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bm[TN], bn[TN];
+            [[unroll]] for (uint i = 0u; i < TM; i++)
+                coopMatLoad(am[i], A.v, ao + kb * 1024u + 256u * i, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < TN; j++)
+                coopMatLoad(bm[j], B.v, bo + kb * 1024u + 256u * j, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint s = 0u; s < AHEAD; s++) {
+                bool more = s + 1u < AHEAD;
+                uint kn = kb + s + 1u;
+                if (more)
+                    [[unroll]] for (uint i = 0u; i < TM; i++)
+                        coopMatLoad(an[i], A.v, ao + kn * 1024u + 256u * i, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < TN; j++) {
+                    [[unroll]] for (uint i = 0u; i < TM; i++)
+                        acc[i * TN + j] = coopMatMulAdd(am[i], bm[j], acc[i * TN + j]);
+                    if (more)
+                        coopMatLoad(bn[j], B.v, bo + kn * 1024u + 256u * j, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                if (more) {
+                    [[unroll]] for (uint i = 0u; i < TM; i++) am[i] = an[i];
+                    [[unroll]] for (uint j = 0u; j < TN; j++) bm[j] = bn[j];
+                }
+            }
+        }
+    } else
     for (uint k = k0; k < k1; k++) {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> am[TM];
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bm[TN];

@@ -21,6 +21,13 @@
 //! The kernels are the plain ones while a submission ends at or below [`crate::attn::shallow_limit`]
 //! (TODO T3): no cell is cold by the rule above and cell `c` is in slot `c` there, so nothing changes
 //! for this file.
+//!
+//! Parking (TODO T5): a sequence longer than the ring is parked by handing its host blocks over
+//! ([`Decoder::park`]) — the cells are not copied. The decoder goes on with other host blocks (the
+//! spare ones, new ones, or those of the sequence that comes back), which hold nothing: `m` = 0 with
+//! the ring as it was, until a restore inside the parked sequence copies the prefix it keeps
+//! ([`Decoder::restore_from`]), a reset empties the sequence, or a parked sequence takes its place
+//! ([`Decoder::tier_replaced`]: its cells come back into the ring by the refill above).
 
 use super::*;
 use crate::attn::HOT_AHEAD;
@@ -71,6 +78,27 @@ impl Tier {
         let r = (self.m.max(self.lo), len.min(self.hi));
         self.m = self.m.max(len);
         (r.0 < r.1).then_some(r)
+    }
+
+    /// Host memory holds the cells below `len` of a sequence and the ring nothing of it.
+    fn replaced(len: u32) -> Tier {
+        Tier {
+            m: len,
+            lo: 0,
+            hi: 0,
+        }
+    }
+
+    /// The host blocks went away with a parked sequence: the new ones hold nothing, the ring is as
+    /// it was. The sequence cannot go on from here (its cold cells are gone) until [`Tier::prefix`].
+    fn handed(&mut self) {
+        self.m = 0;
+    }
+
+    /// Host memory was given the sequence's cells below `len` again, and the sequence is cut back
+    /// to `len` or below.
+    fn prefix(&mut self, len: u32) {
+        self.m = len;
     }
 }
 
@@ -201,11 +229,57 @@ impl<'g> Decoder<'g> {
     pub(super) fn tier_replaced(&mut self, len: u32) {
         // the slots hold blocks of the sequence that was replaced: the next submission empties the maps
         self.slot_top = [u32::MAX; 2];
-        self.tier = [Tier {
-            m: len,
-            lo: 0,
-            hi: 0,
-        }; 2];
+        self.tier = [Tier::replaced(len); 2];
+    }
+
+    /// The host blocks were handed over with the sequence ([`Decoder::park`]) and the ones in
+    /// their place hold nothing.
+    pub(super) fn tier_handed(&mut self) {
+        for t in &mut self.tier {
+            t.handed();
+        }
+    }
+
+    /// The host blocks were given the cells below `len` of the sequence that was handed over
+    /// ([`Decoder::restore_from`]), which is cut back to `len`.
+    pub(super) fn tier_prefix(&mut self, len: u32) {
+        for t in &mut self.tier {
+            t.prefix(len);
+        }
+    }
+
+    /// Puts `set` in place of the host blocks and gives back the old ones. Every cache gets its
+    /// block's address; the recorded command buffers still hold the old ones, so
+    /// [`Decoder::rerecord_all`] has to follow.
+    pub(super) fn hosts_swap(&mut self, set: Vec<Buffer>) -> Vec<Buffer> {
+        assert_eq!(
+            set.len(),
+            self.hosts.len(),
+            "host blocks of another decoder"
+        );
+        let old = std::mem::replace(&mut self.hosts, set);
+        let mut at = self.hosts.iter().map(|b| b.addr);
+        for l in &mut self.layers {
+            if let Mixer::Attn(_, c) = &mut l.mixer {
+                c.host = at.next().unwrap();
+            }
+        }
+        self.mtp.cache.host = at.next().unwrap();
+        assert!(at.next().is_none());
+        old
+    }
+
+    /// Bytes of the spare host blocks: a set that a parked sequence left behind when it came back,
+    /// kept for the next sequence that is handed over.
+    pub fn host_spare_bytes(&self) -> u64 {
+        self.host_spare.iter().map(|b| b.size).sum()
+    }
+
+    /// Releases the spare host blocks.
+    pub fn host_spare_drop(&mut self) {
+        for b in self.host_spare.drain(..) {
+            self.gpu.free(b);
+        }
     }
 }
 
@@ -213,7 +287,8 @@ impl<'g> Decoder<'g> {
 mod tests {
     use super::*;
 
-    type Parked = (Vec<u32>, Vec<(u32, u32)>);
+    /// (the sequence, its cells in host memory, handed over)
+    type Parked = (Vec<u32>, Vec<(u32, u32)>, bool);
 
     /// A cache as the kernels see it: ring slots and host cells hold (cell, version); `seq[c]` = the
     /// version of cell `c` of the sequence.
@@ -311,8 +386,9 @@ mod tests {
                 seen: [0; 5],
                 shallow: true,
             };
-            // (the parked sequence, its cells)
             let mut parked: Option<Parked> = None;
+            // handovers, of which: the decoder went on inside the parked sequence
+            let mut handed = [0u32; 2];
             for _ in 0..6000 {
                 let pos = m.seq.len() as u32;
                 match rnd(100) {
@@ -338,19 +414,43 @@ mod tests {
                         m.cut(pos - back);
                     }
                     // park the sequence, or bring the parked one back at a prefix
-                    75..=76 if pos > 0 => match parked.take() {
+                    75..=79 if pos > 0 => match parked.take() {
                         None => {
                             let r = m.t.sync(pos);
                             m.copy(r, true);
-                            parked = Some((m.seq.clone(), m.host[..pos as usize].to_vec()));
+                            if rnd(2) == 0 {
+                                // handed over (TODO T5; the decoder does it above `hot` cells, the
+                                // rule holds at any length): the decoder goes on with host blocks
+                                // that hold nothing, from a prefix of the parked sequence or from 0
+                                let blank = vec![(u32::MAX, 0); ctx as usize];
+                                let cells = std::mem::replace(&mut m.host, blank);
+                                m.t.handed();
+                                handed[0] += 1;
+                                let keep = if rnd(2) == 0 { rnd(pos + 1) } else { 0 };
+                                if keep > 0 {
+                                    let k = keep as usize;
+                                    m.host[..k].copy_from_slice(&cells[..k]);
+                                    m.t.prefix(keep);
+                                    handed[1] += 1;
+                                }
+                                parked = Some((m.seq.clone(), cells, true));
+                                m.cut(keep);
+                            } else {
+                                parked =
+                                    Some((m.seq.clone(), m.host[..pos as usize].to_vec(), false));
+                            }
                         }
-                        Some((seq, cells)) => {
+                        Some((seq, cells, true)) => {
+                            // its host blocks take the place of the decoder's
+                            m.host = cells;
+                            m.t = Tier::replaced(seq.len() as u32);
+                            m.seq = seq;
+                            let keep = rnd(m.seq.len() as u32 + 1);
+                            m.cut(keep);
+                        }
+                        Some((seq, cells, false)) => {
                             m.host[..cells.len()].copy_from_slice(&cells);
-                            m.t = Tier {
-                                m: cells.len() as u32,
-                                lo: 0,
-                                hi: 0,
-                            };
+                            m.t = Tier::replaced(cells.len() as u32);
                             m.seq = seq;
                             let keep = rnd(m.seq.len() as u32 + 1);
                             m.cut(keep);
@@ -366,7 +466,11 @@ mod tests {
                 "the run did not exercise the tier: {:?}",
                 m.seen
             );
-            println!("ring {hot}: {:?}", m.seen);
+            assert!(
+                handed[0] > 10 && handed[1] > 3,
+                "the run handed no host blocks over: {handed:?}"
+            );
+            println!("ring {hot}: {:?}, handed over {handed:?}", m.seen);
         }
     }
 }

@@ -324,6 +324,7 @@ impl<'g> Decoder<'g> {
             kv_q8,
             kv_hot: hot,
             hosts,
+            host_spare: Vec::new(),
             tier: Default::default(),
             kv_slots,
             slotbufs,

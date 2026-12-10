@@ -196,6 +196,8 @@ pub struct Decoder<'g> {
     kv_hot: u32,
     /// Tiered cache: the host block of every cache (as `caches`); empty otherwise.
     hosts: Vec<Buffer>,
+    /// A second set of host blocks without a sequence (TODO T5, [`Decoder::park`]); mostly empty.
+    host_spare: Vec<Buffer>,
     /// Tiered cache: what host memory and the rings hold, trunk caches and MTP cache.
     tier: [tier::Tier; 2],
     /// Slot cache (TODO T3, `attn/slots.rs`): slots per cache (0 = none), the slot block of every
@@ -361,7 +363,10 @@ impl<'g> Decoder<'g> {
         for b in self.caches {
             g.free(b);
         }
-        for b in self.hosts.into_iter().chain(self.slotbufs) {
+        for b in (self.hosts.into_iter())
+            .chain(self.host_spare)
+            .chain(self.slotbufs)
+        {
             g.free(b);
         }
         let k = self.k;

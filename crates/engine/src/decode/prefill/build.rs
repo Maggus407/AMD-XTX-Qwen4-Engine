@@ -175,6 +175,8 @@ impl Prefill {
         let gemm = Gemm::new(gpu, dense_split())?;
         gemm.correction
             .set(gemm::Correction::from_env("PF_DENSE_CORRECTION"));
+        // the product kernel's block shape, grid order and loads ahead (TODO F15); unset = the form before
+        gemm.form.set(gemm::Form::from_env());
         let expert = gemm::Correction::from_env("PF_EXPERT_CORRECTION").specialization(split);
         // k-steps whose pair tiles are in flight in the single-f16 expert GEMMs (`inc/gemm_exp.glsl`, TODO F25:
         // bit-identical, +8 % cold prefill at 2,048-token chunks); `PF_EXP_AHEAD=0` = a tile loaded at its product
@@ -186,9 +188,43 @@ impl Prefill {
             _ => panic!("PF_EXP_AHEAD = {v}"),
         });
         // with it: the next weight block's words loaded before the products (`PF_EXP_WAHEAD=1`, TODO F25)
-        let exp_wahead = (exp_ahead != 0 && std::env::var("PF_EXP_WAHEAD").is_ok_and(|v| v == "1")) as u32;
+        let exp_wahead =
+            (exp_ahead != 0 && std::env::var("PF_EXP_WAHEAD").is_ok_and(|v| v == "1")) as u32;
+        // the mixer's up product and last part in one kernel (TODO F14: bit-identical, +2 … +3 % cold prefill
+        // at 2,048-token chunks); `PF_HC_FUSE=0` = the two kernels, `WG.TN.TI.XI` = another shape
+        let upmix = match std::env::var("PF_HC_FUSE").as_deref().unwrap_or("256.1.1.1") {
+            "0" => None,
+            _ if gemm.split || std::env::var("PF_EXACT").is_ok_and(|v| v == "1") => None,
+            v => {
+                let f: Vec<u32> = v.split('.').map(|x| x.parse().unwrap_or(u32::MAX)).collect();
+                let (wg, tn) = (f[0], f.get(1).copied().unwrap_or(u32::MAX));
+                let (ti, xi) = (f.get(2).copied().unwrap_or(1), f.get(3).copied().unwrap_or(0));
+                // 16 accumulators and 32 KB of shared memory at most; 4 element tiles spill
+                let ok = wg.is_multiple_of(32)
+                    && wg <= 256
+                    && [1, 2, 4].contains(&tn)
+                    && [1, 2].contains(&ti)
+                    && xi <= 1
+                    && ti * tn <= 4
+                    && wg / 32 * ti * tn <= 8;
+                assert!(ok && f.len() <= 4, "PF_HC_FUSE = {v}, expected WG.TN[.TI.XI] (128.1.2.1, 64.2 …)");
+                // timing experiments only (wrong results): `PF_HC_FUSE_ABL`, see the kernel
+                let abl = std::env::var("PF_HC_FUSE_ABL").map_or(0, |v| v.parse().expect("PF_HC_FUSE_ABL"));
+                let kern = gpu.kernel("pf_hc_upmix", kernels::PF_HC_UPMIX, 32, &[wg, tn, abl, ti, xi])?;
+                Some((kern, [wg / 32, tn, ti, xi]))
+            }
+        };
+        // gate + up + SwiGLU of the routed experts in one kernel (TODO F13: +6 % cold prefill at 2,048-token
+        // chunks; h one f16 step off in 6e-5 of its values), single f16; `PF_EXP_GU=0` = the three kernels
+        let exp_gu = (!std::env::var("PF_EXP_GU").is_ok_and(|v| v == "0")
+            && !split
+            && !std::env::var("PF_EXACT").is_ok_and(|v| v == "1"))
+        .then(|| gpu.kernel("gemm_expgu_iq4_xs", kernels::GEMM_EXPGU_IQ4_XS, 32, &[]))
+        .transpose()?;
         Ok(Prefill {
             gemm,
+            upmix,
+            exp_gu,
             pre: k("pf_hc_pre", kernels::PF_HC_PRE)?,
             mid: k("pf_hc_mid", kernels::PF_HC_MID)?,
             post: k("pf_hc_post", kernels::PF_HC_POST)?,
@@ -218,15 +254,30 @@ impl Prefill {
             exp: vec![
                 (
                     GgmlType::IQ4_XS,
-                    gpu.kernel("gemm_exp_iq4_xs", kernels::GEMM_EXP_IQ4_XS, 32, &[expert, exp_ahead, exp_wahead])?,
+                    gpu.kernel(
+                        "gemm_exp_iq4_xs",
+                        kernels::GEMM_EXP_IQ4_XS,
+                        32,
+                        &[expert, exp_ahead, exp_wahead],
+                    )?,
                 ),
                 (
                     GgmlType::Q4_K,
-                    gpu.kernel("gemm_exp_q4_k", kernels::GEMM_EXP_Q4_K, 32, &[expert, exp_ahead, exp_wahead])?,
+                    gpu.kernel(
+                        "gemm_exp_q4_k",
+                        kernels::GEMM_EXP_Q4_K,
+                        32,
+                        &[expert, exp_ahead, exp_wahead],
+                    )?,
                 ),
                 (
                     GgmlType::Q5_K,
-                    gpu.kernel("gemm_exp_q5_k", kernels::GEMM_EXP_Q5_K, 32, &[expert, exp_ahead, exp_wahead])?,
+                    gpu.kernel(
+                        "gemm_exp_q5_k",
+                        kernels::GEMM_EXP_Q5_K,
+                        32,
+                        &[expert, exp_ahead, exp_wahead],
+                    )?,
                 ),
             ],
             exp1: if split && (mixer::single_role("exp_gu") || mixer::single_role("exp_down")) {
@@ -292,6 +343,12 @@ impl Prefill {
         .into_iter()
         .chain(self.attn_q8_ring)
         {
+            gpu.destroy_kernel(k);
+        }
+        if let Some(k) = self.exp_gu {
+            gpu.destroy_kernel(k);
+        }
+        if let Some((k, _)) = self.upmix {
             gpu.destroy_kernel(k);
         }
         if let Some(k) = self.mtp_in_batch {

@@ -92,7 +92,10 @@ fn exp_chain() {
     let ahead = env_u32("EXP_AHEAD", 0);
     assert!(matches!(ahead, 0 | 1 | 2 | 4), "EXP_AHEAD = {ahead}");
     let wahead = env_u32("EXP_WAHEAD", 0);
-    assert!(wahead <= 1 && (wahead == 0 || ahead != 0), "EXP_WAHEAD = {wahead} needs EXP_AHEAD");
+    assert!(
+        wahead <= 1 && (wahead == 0 || ahead != 0),
+        "EXP_WAHEAD = {wahead} needs EXP_AHEAD"
+    );
     let nexp = env_u32("EXP_EXPERTS", EXPERTS).clamp(1, EXPERTS);
     let layer = env_u32("EXP_LAYER", 20);
     let reps = env_u32("EXP_REPS", 20).max(1);
@@ -122,7 +125,11 @@ fn exp_chain() {
     if !split && ahead != 0 {
         println!(
             "EXP_AHEAD={ahead} EXP_WAHEAD={wahead}: pair tiles of {ahead} k-step(s) in flight{}, every value compared with EXP_AHEAD=0",
-            if wahead != 0 { ", the next weight block loaded before the products" } else { "" }
+            if wahead != 0 {
+                ", the next weight block loaded before the products"
+            } else {
+                ""
+            }
         );
     }
     println!(
@@ -264,7 +271,8 @@ fn exp_chain() {
                     .filter(|(a, b)| a != b)
                     .count();
                 assert_eq!(
-                    differ, 0,
+                    differ,
+                    0,
                     "{kname} run {run}: {differ} of {} values differ from EXP_AHEAD=0",
                     c_len / 4
                 );

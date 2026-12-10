@@ -149,6 +149,29 @@ args!(PostArgs {
     mixed16: u64,
     mixed_lo: u64
 });
+args!(UpMixArgs {
+    a: u64,
+    b: u64,
+    res: u64,
+    scale: u64,
+    gamma: u64,
+    mixed: u64,
+    mixed16: u64,
+    n: u32,
+    n_pad: u32
+});
+args!(ExpGuArgs {
+    wg: u64,
+    wu: u64,
+    w_stride: u64,
+    items: u64,
+    b: u64,
+    h: u64,
+    row_bytes: u32,
+    k: u32,
+    rows: u32,
+    pad: u32
+});
 args!(CombArgs {
     res: u64,
     outv: u64,
@@ -316,6 +339,14 @@ pub(super) struct Prefill {
     pre: Kernel,
     mid: Kernel,
     post: Kernel,
+    /// The mixer's up product and `post` in one kernel (`pf_hc_upmix.comp`, TODO F14) with its shape —
+    /// waves per workgroup, token tiles and element tiles per wave, grid x along the elements:
+    /// `PF_HC_FUSE=WG.TN.TI.XI` (`WG.TN` = TI 1, XI 0), single f16 only; `None` = the two kernels.
+    upmix: Option<(Kernel, [u32; 4])>,
+    /// Gate + up + SwiGLU of the routed experts in one kernel (`gemm_expgu_iq4_xs.comp`, TODO F13):
+    /// the default with single f16 where gate and up are IQ4_XS; `None` (`PF_EXP_GU=0`, split, exact
+    /// mode) = two products and `swiglu_pack16`.
+    exp_gu: Option<Kernel>,
     comb: Kernel,
     conv: Kernel,
     delta: Kernel,

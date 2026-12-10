@@ -233,6 +233,30 @@ impl<'g> Decoder<'g> {
             },
         );
         r.barrier();
+        if let Some((kern, [waves, tn, ti, xi])) = &pf.upmix {
+            let n_pad = gemm::pad(n);
+            let (el, tok) = (2048 / (16 * ti), n_pad / (16 * tn));
+            r.dispatch(
+                kern,
+                if *xi != 0 {
+                    [el.div_ceil(*waves), tok, 1]
+                } else {
+                    [tok.div_ceil(*waves), el, 1]
+                },
+                &UpMixArgs {
+                    a: up.wt,
+                    b: up.x16,
+                    res,
+                    scale: a.scale,
+                    gamma: mw.norm,
+                    mixed: a.mixed,
+                    mixed16: a.mixed16,
+                    n,
+                    n_pad,
+                },
+            );
+            return;
+        }
         self.pf_mul(r, pf, &up, n);
         r.barrier();
         r.dispatch(

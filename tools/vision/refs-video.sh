@@ -25,6 +25,9 @@ run pairs3 pairs3 -p "$Q"
 run odd5 odd5 -p "$Q"
 run limit768 limit768 -p "$Q"
 run big4 big4 -p "$Q"
+# the same with the language model's graph tensors, per chunk (crates/reference/tests/video.rs)
+run pairs3-lf pairs3 -p "$Q" --lf '^(l_last|hc_combine)-[0-9]+$' --lf '^(Qcur|Kcur|indexer_pool_k_new|indexer_q)-3$' \
+  --lf '^(model.input_embed|hc_init|ple_embd)$'
 # the upstream processor's form: the template's <|vision_start|> ... <|vision_end|> stays around the whole video
 W=$(printf '<|im_start|>user\n<|vision_start|><__media__><|vision_end|>Describe this video.<|im_end|>\n<|im_start|>assistant\n')
 run pairs3-outer pairs3 -p "$W"

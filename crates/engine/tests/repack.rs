@@ -10,7 +10,6 @@
 use engine::matvec::{Batch, MatVec, MvArgs, dense_rows_kernel};
 use gguf::{GgmlType, Model};
 use gpu::{Gpu, Heap, Staging, kernels};
-use std::path::Path;
 
 const K: usize = 4096;
 const ROWS: usize = 2048;
@@ -51,10 +50,7 @@ fn repack_round_trip() {
 #[test]
 #[ignore = "needs the GPU"]
 fn mvd_q8_0_repack() {
-    let m = Model::open(
-        Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
-    )
-    .unwrap();
+    let m = Model::open(gguf::locate::model_path()).unwrap();
     let d =
         dense_rows_kernel(GgmlType::Q8_0, K as u64, ROWS as u32).expect("MVD turns mvd_q8_0 off");
     let g = Gpu::new().unwrap();

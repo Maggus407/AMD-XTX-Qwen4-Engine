@@ -26,8 +26,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
 #[test]
 #[ignore = "needs the GPU"]
 fn mvr_q4_k_int8() {
-    let mp = std::path::Path::new(env!("HOME"))
-        .join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let m = gguf::Model::open(&mp).unwrap();
     let g = Gpu::new().unwrap();
     let (dw, _) = engine::weights::load(&g, &m, 1 << 30).unwrap();

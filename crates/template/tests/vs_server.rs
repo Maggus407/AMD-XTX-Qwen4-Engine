@@ -69,8 +69,7 @@ fn effort(b: &Value) -> Option<Effort> {
 
 #[test]
 fn renders_equal_llama_server() {
-    let src_path = std::path::Path::new(env!("HOME"))
-        .join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let src_path = gguf::locate::model_path();
     if !src_path.exists()
         || server(&json!({"messages": [{"role": "user", "content": "x"}]})).is_none()
     {

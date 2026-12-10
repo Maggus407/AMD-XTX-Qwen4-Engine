@@ -8,7 +8,6 @@ use engine::ple::{PleKernels, PleScratch, PleW, WIN_BYTES};
 use engine::weights::load;
 use gpu::{Gpu, Heap, Staging};
 use reference::{Logits, Opts, Reference, State, Trace};
-use std::path::Path;
 
 const TOL: f64 = 2e-6;
 
@@ -32,7 +31,7 @@ fn bytes(v: &[f32]) -> Vec<u8> {
 #[test]
 #[ignore = "needs the GPU"]
 fn embed_and_ple_vs_reference() {
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     // an EOS inside resets the n-gram window; 14+ tokens exercise every conv tap

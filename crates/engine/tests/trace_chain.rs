@@ -13,7 +13,6 @@
 use engine::matvec::{Batch, MatVec};
 use gguf::Model;
 use gpu::{Args, Gpu, Heap, Staging, kernels};
-use std::path::Path;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -138,7 +137,7 @@ fn mvr_chain() {
         "MVR_ROLE = {role}"
     );
     let m = Model::open(
-        Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
+        gguf::locate::model_path(),
     )
     .unwrap();
     let g = Gpu::new().unwrap();

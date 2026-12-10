@@ -11,7 +11,6 @@ use engine::sample::{N_VOCAB, SampleParams};
 use engine::weights::load;
 use gpu::Gpu;
 use reference::{Logits, Opts, Reference, State, Trace, ops::Act};
-use std::path::Path;
 use std::time::Instant;
 
 /// Largest oracle margin (logit units) at which a different greedy pick counts as a near-tie.
@@ -156,7 +155,7 @@ fn run_case(c: &Ctx, dec: &mut Decoder, name: &str, ids: &[u32], n_gen: usize, t
 }
 
 fn setup() -> (model::Weights, tokenizer::Tokenizer, template::ChatTemplate) {
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let tpl = template::ChatTemplate::from_gguf(&w.model).unwrap();
@@ -164,7 +163,7 @@ fn setup() -> (model::Weights, tokenizer::Tokenizer, template::ChatTemplate) {
 }
 
 fn prompt_file(f: &str) -> String {
-    std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts").join(f)).unwrap()
+    gguf::locate::prompt(f)
 }
 
 const ORACLE: Opts = Opts {
@@ -266,7 +265,7 @@ fn greedy_long_context() {
 #[test]
 #[ignore = "needs the GPU"]
 fn drift() {
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let ids = tok.encode(

@@ -118,12 +118,7 @@ fn main() {
         depths.iter().chain(&whole).all(|d| d.is_multiple_of(chunk)) && tail.is_multiple_of(chunk)
     );
 
-    let mp = std::env::var("AMD_ENGINE_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-            env!("HOME")
-        )
-    });
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let vocab = w.cfg.vocab;
     let tk = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();

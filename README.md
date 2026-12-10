@@ -1,8 +1,7 @@
 # AMD-Engine
 
 An inference engine for exactly one model on one GPU family:
-**Qwen4-35B-A3B** (Unsloth `UD-IQ4_XS` GGUF, arch `qwen4exp`) on the **Radeon RX 7900 XTX**; other
-RDNA3 cards are accepted but untested.
+**Qwen4-35B-A3B** (Unsloth `UD-IQ4_XS` GGUF, arch `qwen4exp`) on the **Radeon RX 7900 XTX** (24 GB).
 Rust host, hand-written Vulkan compute kernels (GLSL, RADV), an OpenAI-compatible server.
 
 It exists because a single-purpose engine can be much faster than a general one. Measured on the
@@ -38,13 +37,14 @@ K/V history from host memory.
 ## Status: read this first
 
 - **It has only ever run on one machine.** Nothing here was tested on another 7900 XTX, another
-  distribution or another Mesa version. Expect to fix paths and assumptions.
-- **It was built for this card and this model file.** The device is picked by RADV's family tag:
-  Navi31 (RX 7900 XTX / XT / GRE), Navi32 (RX 7800 XT / 7700 XT) or Navi33 (RX 7600 series), the
-  one with the most VRAM if there are several. Only the 7900 XTX has ever run it; every memory
-  budget and every measured number is for its 24 GB, and a card with less VRAM will most likely
-  refuse to load the model at the documented context sizes. Other GPU generations, other
-  quantisations and other models do not work and are out of scope.
+  distribution or another Mesa version. Server, tools and tests no longer assume that machine's
+  paths; the scripts under `tools/` still do (see "Benchmark").
+- **It needs a 24 GB card.** The weights alone take 19.2 GiB of VRAM and none of them can stay in
+  host memory, so the 8, 16 and 20 GB cards of the RX 7000 series cannot load the model: the engine
+  refuses with the amount it would need. The RX 7900 XTX is the only card that has run it. Other
+  RDNA3 cards with 24 GB or more (the Radeon Pro siblings) are opened and unverified; any other
+  card only with `--device`, also unverified.
+- **One model file.** Another quantisation or another model is refused when it is opened.
 - **It can reset your GPU.** One test (`spec_equals_plain`) reset the card several times when run
   next to a desktop session. A reset closes your compositor and everything in it. Save your work
   before the first runs.
@@ -54,11 +54,30 @@ K/V history from host memory.
 
 | Item | Requirement |
 | --- | --- |
-| GPU | Radeon RX 7900 XTX (24 GB); other RDNA3 cards (Navi31/32/33) are accepted but untested. About 21.7 GiB of VRAM must be free at 131072 context, so the desktop on the same card may hold at most roughly 2.4 GiB |
+| GPU | Radeon RX 7900 XTX (24 GB). About 21.7 GiB of VRAM must be free at 131072 context, so the desktop on the same card may hold at most roughly 2.4 GiB |
 | OS / driver | Linux with Mesa RADV. Developed on Arch Linux, kernel 7.3, Mesa 26.3.1. The driver must offer `VK_KHR_cooperative_matrix` |
 | Host RAM | Developed with 62 GiB. The engine keeps an 11.5 GB lookup table in RAM, and the 20.5 GB weight file sits in the page cache |
-| Build tools | Rust 1.99.1 through `rustup` (pinned in `rust-toolchain.toml`), `glslangValidator` (package `glslang`), the Vulkan loader |
-| Model | Both shards of `Qwen4-35B-A3B-UD-IQ4_XS` (`…-00001-of-00002.gguf`, 20.5 GB, and `…-00002-of-00002.gguf`, 11.5 GB) in the same directory |
+| Build tools | Rust 1.99.1 through `rustup` (pinned in `rust-toolchain.toml`), `glslangValidator` from glslang 16.6 or newer (package `glslang`; Ubuntu 24.04 ships 15.1, which fails on one kernel: take the release from <https://github.com/KhronosGroup/glslang/releases>), the Vulkan loader |
+| Model | Both shards of `Qwen4-35B-A3B-UD-IQ4_XS`, 32 GB together (next section) |
+
+## Get the model
+
+The files are Unsloth's, from <https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF>. Put them into one
+directory:
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` | 20,516,282,464 | `9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832` |
+| `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf` | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+| `Qwen4-35B-A3B-mmproj-BF16.gguf` (only for image input) | 902,822,144 | `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` |
+
+The engine looks for the first shard in `./models/`, `~/.local/share/amd-engine/` and `~/Downloads/`;
+`--model FILE` or `AMD_ENGINE_MODEL=FILE` names any other place. The second shard is found beside
+the first.
+
+The first shard changed on 2026-12-07, when Qwen replaced the draft (MTP) block; the hash above is
+the file since then. A download from before (`513d029c…`) runs too, with fewer accepted drafts and
+so a lower decode speed; `amd-engine info` says which one a file is.
 
 ## Build and run
 
@@ -67,10 +86,7 @@ git clone https://github.com/Maggus407/AMD-XTX-Qwen4-Engine.git
 cd AMD-XTX-Qwen4-Engine
 cargo build --release -p server -p cli
 
-# Path of the first shard. Default: ~/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-export AMD_ENGINE_MODEL=/path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-
-# No GPU needed: prints the model configuration if the files are readable.
+# No GPU needed: prints the model configuration if the files are found and are the right ones.
 target/release/amd-engine info
 
 # The server. Nothing touches the GPU until the first chat request, which loads the model.
@@ -89,13 +105,18 @@ Endpoints: `/v1/chat/completions` (streaming and tool calls), `/v1/models`, `/to
 `/apply-template`, `/metrics`. One request at a time. There is no authentication: keep it on
 `127.0.0.1`.
 
-Useful server flags (all in the header of `crates/server/src/main.rs`):
+`amd-engine-server --help` lists every option; an option it does not know is refused. The ones
+most often needed:
 
 | Flag | Meaning |
 | --- | --- |
-| `--ctx 65536 \| 131072 \| 262144` | context size |
+| `--model FILE` | the first shard, if it is not in one of the places above |
+| `--ctx 65536 \| 131072 \| 262144` | context size (default 131072). `16384` and `32768` start as well and leave more VRAM to the desktop; they have not been measured |
+| `--host ADDR`, `--port N` | where to listen (127.0.0.1, 8090) |
+| `--device INDEX\|NAME`, `--list-devices` | which card to open, if the default (the RDNA3 card with the most VRAM) is not the right one |
 | `--spec 0…3` | speculation depth with the model's own MTP block (default 2) |
 | `--idle-unload SECONDS` | free the card after this long without a request |
+| `PF_MAX_TOK=2048` (environment) | prompt tokens per prefill chunk (default 1024): faster on long prompts, needs more VRAM |
 | `--mmproj FILE` | image input: `image_url` parts (data: URIs, base64) through the vision tower of FILE, 1024 tokens per image (`--image-min-tokens`, `--image-max-tokens`); its weights go on the card as far as more than `--vision-reserve` MiB (256) of VRAM stay free, the rest is streamed from host memory |
 
 ### Before the first run
@@ -117,11 +138,58 @@ Useful server flags (all in the header of `crates/server/src/main.rs`):
    `LimitMEMLOCK=infinity` in a systemd unit). Without it the server prints "n-gram table not
    locked" and still works.
 
+### If it does not start
+
+| Message | Meaning |
+| --- | --- |
+| `model not found (tried …)` | none of the listed paths holds the first shard: `--model FILE` |
+| `not the Unsloth UD-IQ4_XS quantisation …` | another quant of the model; only UD-IQ4_XS runs |
+| `architecture …, expected qwen4exp` / `unsupported model: …` | another model |
+| `no RDNA3 Radeon card on the RADV driver … found …` | the card is not an RX 7000 on Mesa's RADV; the message lists what the Vulkan loader offers |
+| `… has no VK_KHR_cooperative_matrix …` | the Mesa version is too old for the card |
+| `cannot load: … need … GiB, only … GiB free` (HTTP 503 on the first request) | not enough free VRAM: close what holds it, or use a smaller `--ctx` |
+| `glslangValidator not found` (while building) | install the `glslang` package |
+| `shader compile failed: … extension not supported` (while building) | glslang is older than 16.6 |
+
 ### Qwen Code
 
 `tools/qwen-code/settings.json` is a provider entry for the `qwen` CLI. Its `baseUrl` points at
 port 8080 (a llama-swap router on the development machine); change it to the port you started the
 server on.
+
+## Benchmark
+
+The requests of `bench/PROTOCOL.md` against a running server; the prompt files are in
+`bench/workloads/`:
+
+```sh
+target/release/amd-engine-server --ctx 131072 &          # port 8090
+cargo run --release -p benchrun --bin bench-endpoint -- --prompts copy,long,reason
+```
+
+One warm-up request (`--no-warmup` skips it), then every prompt with seeds 1 to 5 and 512 generated
+tokens each. It prints decode and prefill tokens per second per prompt and writes every request to
+`bench/results/endpoint-STAMP.jsonl`, with the commit, the model files' hashes, driver versions and
+the card's state in the first line. `--help` lists the options; `bench/workloads/README.md` describes
+the prompts (`long80k`, `long128k`, `long250k` and replayed Qwen Code requests for deeper contexts).
+The numbers at the top of this page were taken with the clocks pinned (step 2 above) and nothing
+else on the card.
+
+`tools/bench-b7.sh` and the other scripts in `tools/` are the development machine's own runs: they
+assume its `card1`, its services and a text console. Read them before running one.
+
+## Tests
+
+`./check.sh` runs the format check, clippy and `cargo test --workspace --release`. The tests that
+run by default need no GPU; those that read the model skip without it. Everything that needs the
+card is `#[ignore]`d and run on purpose, one test at a time, on a free card, e.g.
+
+```sh
+cargo test --release -p engine --test load -- --ignored --nocapture
+```
+
+Some parity tests compare against llama.cpp and skip unless a CPU build of it is found
+(`AMD_ENGINE_LLAMA_REF`, see `crates/gguf/src/locate.rs`).
 
 ## Where things are
 
@@ -133,6 +201,7 @@ server on.
 | `crates/server` | the OpenAI-compatible server |
 | `crates/gguf`, `model`, `tokenizer`, `template`, `quant` | file format, configuration, tokenizer, chat template, block formats |
 | `crates/reference` | CPU reference the kernels are checked against |
+| `bench/` | the benchmark protocol and its prompt files |
 | `TODO.md`, `TODO-history.md` | the plan, every measurement, and what was tried and dropped |
 | `research/` | specifications, prior art and audits |
 
@@ -148,9 +217,9 @@ of it. Work step by step and stop at the first step that fails; explain what fai
 working around it.
 
 Rules:
-- This engine only supports RDNA3 Radeon cards (RX 7000 series) with Mesa RADV on Linux, and was
-  only ever tested on the RX 7900 XTX. If this machine has no such card, stop and say so; if it has
-  one with less than 24 GB, tell me before loading the model.
+- This engine needs an RDNA3 Radeon card with 24 GB (the RX 7900 XTX is the only one it has run
+  on) with Mesa RADV on Linux. If this machine has no such card, stop and say so: a card with less
+  VRAM cannot load the model.
 - Never run sudo yourself. When a step needs root, show me the exact command and wait.
 - Do not start any GPU workload while another program holds more than about 2.4 GiB of VRAM. Check
   /sys/class/drm/card*/device/mem_info_vram_used first and tell me what to close.
@@ -167,8 +236,10 @@ Steps:
    install it on this distribution.
 2. Clone the repository and build: `cargo build --release -p server -p cli`.
 3. Find the two model shards (Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf and
-   -00002-of-00002.gguf). If they are not on disk, ask me where to get them or where I put them;
-   do not download 32 GB without asking. Set AMD_ENGINE_MODEL to the first shard.
+   -00002-of-00002.gguf; README section "Get the model"). If they are not on disk, ask me where I
+   put them or whether to download them; do not download 32 GB without asking. Check their SHA-256
+   against the README. Set AMD_ENGINE_MODEL to the first shard unless it is in one of the places
+   the engine looks in.
 4. Run `target/release/amd-engine info` (no GPU) and show me the output.
 5. The scripts in tools/ assume the card is card1. If it is a different cardN here, tell me, and
    use the right path in every command you run.
@@ -185,5 +256,6 @@ Steps:
 
 ## Licence
 
-MIT (declared in `Cargo.toml`). The design draws on llama.cpp and Strata (both MIT) and hipfire
-(Apache-2.0).
+MIT, see `LICENSE`. Parts are ported from llama.cpp (MIT), and four of the benchmark prompts contain its
+source text; `THIRD-PARTY-NOTICES.md` lists them with its licence. The design also draws on Strata (MIT)
+and hipfire (Apache-2.0), ideas only.

@@ -4,11 +4,10 @@
 //! The per-token math does not depend on the chunking (same dot products in the same order), so the results
 //! must be bit-identical.
 use reference::{Logits, Opts, Reference, State, Trace, dump};
-use std::path::Path;
 
 #[test]
 fn batch_equals_incremental_and_chunked() {
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     if !mp.exists() {
         return eprintln!("model absent, skipped");
     }

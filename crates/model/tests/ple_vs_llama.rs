@@ -1,13 +1,11 @@
 //! The gathered PLE embedding (`ple_embd` in llama.cpp) for a 13-token prompt must match llama-debug's dump
 //! (printed corner values to 4 decimals and the full-tensor sum). Skipped if the reference is absent.
-use std::path::Path;
 use std::process::Command;
 
 #[test]
 fn ple_embd_matches_llama_debug() {
-    let h = Path::new(env!("HOME"));
-    let bin = h.join("llama.cpp-qwen4/build-ref/bin/llama-debug");
-    let mp = h.join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let bin = gguf::locate::reference_build().join("bin/llama-debug");
+    let mp = gguf::locate::model_path();
     if !bin.exists() || !mp.exists() {
         return eprintln!("reference absent, skipped");
     }

@@ -1,8 +1,7 @@
 //! Bit-exact comparison with ggml's own dequantisers (`ggml_get_type_traits(t)->to_float`) from the
-//! CPU-only reference build `~/llama.cpp-qwen4/build-ref`. Skipped if the library or the model is absent.
+//! CPU-only reference build (`gguf::locate::reference_build`). Skipped if the library or the model is absent.
 use gguf::{GgmlType, Model};
 use std::ffi::{c_char, c_void};
-use std::path::Path;
 
 #[repr(C)]
 struct TypeTraits {
@@ -17,9 +16,8 @@ struct TypeTraits {
 
 #[test]
 fn every_tensor_type_bit_exact() {
-    let home = env!("HOME");
-    let lib_path = Path::new(home).join("llama.cpp-qwen4/build-ref/bin/libggml-base.so");
-    let model_path = Path::new(home).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let lib_path = gguf::locate::reference_build().join("bin/libggml-base.so");
+    let model_path = gguf::locate::model_path();
     if !lib_path.exists() || !model_path.exists() {
         return eprintln!("reference library or model absent, skipped");
     }

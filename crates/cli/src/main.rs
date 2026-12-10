@@ -1,23 +1,68 @@
-//! amd-engine developer CLI.
-//!   amd-engine info                      model config summary
-//!   amd-engine tokenize [--special] TEXT token ids of TEXT (or stdin if TEXT is "-")
-//!   amd-engine render < request.json     OpenAI chat request → rendered prompt + token ids
+//! amd-engine developer CLI: what the model file says, without the GPU (`USAGE`).
 use std::io::Read;
 
-const DEFAULT_MODEL: &str = "Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+const USAGE: &str = "\
+amd-engine: look at the model file (no GPU involved)
+
+  amd-engine [--model FILE] info                      the model's configuration
+  amd-engine [--model FILE] tokenize [--special] TEXT token ids of TEXT (TEXT - reads stdin)
+  amd-engine [--model FILE] render < request.json     an OpenAI chat request as the rendered prompt
+                                                      and its token ids
+  amd-engine --help | --version
+
+--model FILE  first shard of the model. Default: AMD_ENGINE_MODEL, else that file in ./models/,
+              ~/.local/share/amd-engine/ or ~/Downloads/
+";
+
+fn fail(msg: &str) -> ! {
+    eprintln!("amd-engine: {msg}");
+    std::process::exit(2)
+}
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let model_path = std::env::var("AMD_ENGINE_MODEL")
-        .unwrap_or_else(|_| format!("{}/{DEFAULT_MODEL}", std::env::var("HOME").unwrap()));
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut model_arg = None;
+    if args.first().is_some_and(|a| a == "--model") {
+        if args.len() < 2 {
+            fail("--model needs a value");
+        }
+        model_arg = Some(std::path::PathBuf::from(args.remove(1)));
+        args.remove(0);
+    }
+    match args.first().map(String::as_str) {
+        Some("info" | "tokenize" | "render") => {}
+        Some("--help" | "-h") => return print!("{USAGE}"),
+        Some("--version") => return println!("amd-engine {}", env!("CARGO_PKG_VERSION")),
+        Some(other) => fail(&format!("unknown command {other:?}; --help lists them")),
+        None => {
+            eprint!("{USAGE}");
+            std::process::exit(2)
+        }
+    }
+    let model_path = model_arg.unwrap_or_else(|| {
+        model::gguf::locate::find_model().unwrap_or_else(|e| {
+            eprintln!("amd-engine: {e}");
+            std::process::exit(1)
+        })
+    });
     let w = model::Weights::open(&model_path).unwrap_or_else(|e| {
-        eprintln!("cannot open model {model_path}: {e}");
+        eprintln!("cannot open model {}: {e}", model_path.display());
         std::process::exit(1)
     });
+    let model_path = model_path.display();
     match args.first().map(String::as_str) {
         Some("info") => {
             let c = &w.cfg;
             println!("model    {model_path}");
+            let census: Vec<String> = model::verify::census(&w.model)
+                .iter()
+                .map(|(ty, n)| format!("{n} {ty:?}"))
+                .collect();
+            println!("tensors  {}", census.join(", "));
+            println!(
+                "mtp      {}",
+                model::verify::mtp_revision(&w.model, c.n_layer).name()
+            );
             println!(
                 "layers   {} trunk ({} GDN, {} attention) + MTP",
                 c.n_layer,
@@ -84,8 +129,6 @@ fn main() {
             let ids = tok.encode(&prompt, true);
             println!("{prompt}\n---\n{} tokens: {ids:?}", ids.len());
         }
-        _ => {
-            eprintln!("usage: amd-engine info | tokenize [--special] TEXT | render < request.json")
-        }
+        _ => unreachable!("commands are checked above"),
     }
 }

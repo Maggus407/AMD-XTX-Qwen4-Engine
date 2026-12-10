@@ -22,10 +22,6 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../refs/vision")
 }
 
-fn home(file: &str) -> String {
-    format!("{}/Downloads/{file}", std::env::var("HOME").unwrap())
-}
-
 /// The oracle's sequence: layout, llama.cpp's image rows, its logits behind the last cell.
 struct Case {
     name: &'static str,
@@ -108,8 +104,8 @@ fn vision_decoder<'g>(
 #[ignore = "GPU"]
 fn image_prompt() {
     let (Ok(w), Ok(mm)) = (
-        model::Weights::open(home("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")),
-        gguf::Model::open(home("Qwen4-35B-A3B-mmproj-BF16.gguf")),
+        model::Weights::open(gguf::locate::model_path()),
+        gguf::Model::open(gguf::locate::mmproj_path()),
     ) else {
         return eprintln!("model or mmproj absent, skipped");
     };
@@ -316,7 +312,7 @@ fn text_same_bits() {
     let Ok(b) = std::fs::read(text_file()) else {
         return eprintln!("no text logits from image_prompt, skipped");
     };
-    let w = model::Weights::open(home("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")).unwrap();
+    let w = model::Weights::open(gguf::locate::model_path()).unwrap();
     let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let (nt, ng) = (u(0) as usize, u(4) as usize);
     let ids: Vec<u32> = (0..nt + ng).map(|i| u(8 + 4 * i)).collect();
@@ -435,8 +431,8 @@ fn clip(cfg: &vision::Config, name: &str, vocab: usize, upstream: bool) -> Optio
 #[ignore = "GPU"]
 fn video_prompt() {
     let (Ok(w), Ok(mm)) = (
-        model::Weights::open(home("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")),
-        gguf::Model::open(home("Qwen4-35B-A3B-mmproj-BF16.gguf")),
+        model::Weights::open(gguf::locate::model_path()),
+        gguf::Model::open(gguf::locate::mmproj_path()),
     ) else {
         return eprintln!("model or mmproj absent, skipped");
     };

@@ -31,7 +31,7 @@ struct Ctx {
 }
 
 fn setup(n: usize) -> Ctx {
-    let prompt = Path::new(env!("HOME")).join("Tiel/prompts/long.txt");
+    let prompt = gguf::locate::prompt_path("long");
     setup_from(n, &benchrun::default_model(), &prompt)
 }
 
@@ -373,7 +373,7 @@ fn prefill_profile() {
     assert!(last < ctx / cn && last * cn + cn.next_multiple_of(64) <= ctx);
     let n = (last + 1) * cn;
     let prompt = std::env::var_os("PF_PROMPT").map_or_else(
-        || Path::new(env!("HOME")).join("Tiel/prompts/long.txt"),
+        || gguf::locate::prompt_path("long"),
         |path| benchrun::repo().join(path),
     );
     let model = std::env::var_os("AMD_ENGINE_MODEL")

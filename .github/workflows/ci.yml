@@ -1,0 +1,59 @@
+# What can be checked without the card and without the model: the kernels compile, the workspace
+# builds without warnings, and the tests that need neither pass (the others are #[ignore]d or skip).
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test:
+    name: build, clippy, host tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # The distribution's glslang 15.1 does not know GL_EXT_integer_dot_product (one kernel uses it):
+      # the release the kernels are developed with, from Khronos.
+      - name: glslang 16.6.0
+        run: |
+          mkdir -p "$HOME/glslang"
+          curl -sSfL https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-linux-x86_64-release.tar.gz \
+            | tar -xz -C "$HOME/glslang"
+          dirname "$(find "$HOME/glslang" -name glslangValidator -path '*bin*' | head -1)" >> "$GITHUB_PATH"
+      - run: glslangValidator --version | head -1
+      - name: toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: tests
+        run: cargo test --workspace --release --locked
+
+  style:
+    name: format, file length
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: file length
+        run: tools/lint-lines.sh
+      - name: format
+        run: cargo fmt --all --check

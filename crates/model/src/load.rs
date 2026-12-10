@@ -120,6 +120,7 @@ impl Weights {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Weights> {
         let model = Model::open(path)?;
         let cfg = Config::from_gguf(&model)?;
+        crate::verify::check(&model)?;
         let layers = (0..cfg.n_layer)
             .map(|il| layer(&model, &cfg, il))
             .collect::<Result<Vec<_>>>()?;

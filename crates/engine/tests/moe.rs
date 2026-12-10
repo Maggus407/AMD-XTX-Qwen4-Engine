@@ -7,7 +7,6 @@ use engine::moe::{MoeKernels, MoeScratch, MoeW};
 use engine::weights::load;
 use gpu::{Gpu, Heap, Staging};
 use reference::{Logits, MtpState, Opts, Reference, State, Trace};
-use std::path::Path;
 
 /// rel-L2 tolerance per tensor (f32 GPU math vs the f64-accumulating oracle).
 const TOL: f64 = 2e-6;
@@ -34,7 +33,7 @@ fn bytes(v: &[f32]) -> Vec<u8> {
 #[test]
 #[ignore = "needs the GPU"]
 fn moe_vs_reference() {
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let ids = tok.encode(
@@ -192,7 +191,7 @@ fn moe_vs_reference() {
 #[ignore = "needs the GPU"]
 fn moe_micro() {
     use engine::matvec::Batch;
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let m = gguf::Model::open(&mp).unwrap();
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &m, 1 << 30).unwrap();
@@ -325,7 +324,7 @@ fn moe_micro() {
 #[ignore = "needs the GPU"]
 fn moe_cols() {
     const C: u64 = 4;
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let m = gguf::Model::open(&mp).unwrap();
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &m, 1 << 30).unwrap();

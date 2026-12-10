@@ -63,12 +63,7 @@ fn read_conversation(root: &Path) -> Vec<(String, bool, Value)> {
 fn main() {
     let root_arg = std::env::args().nth(1).expect("workload directory");
     let root = Path::new(&root_arg);
-    let model = std::env::var("AMD_ENGINE_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-            std::env::var("HOME").unwrap()
-        )
-    });
+    let model = gguf::locate::model_path();
     let weights = model::Weights::open(&model).unwrap();
     let app = || {
         let (tx, _rx) = mpsc::channel();

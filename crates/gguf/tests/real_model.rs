@@ -4,7 +4,7 @@ use gguf::{GgmlType, Model, Value};
 use std::path::{Path, PathBuf};
 
 fn model_path() -> Option<PathBuf> {
-    let p = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let p = gguf::locate::model_path();
     p.exists().then_some(p)
 }
 

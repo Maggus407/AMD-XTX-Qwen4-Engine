@@ -1,8 +1,8 @@
-//! Endpoint benchmark runner (TODO B1; replaces `~/Tiel/bench_request.py` + its shell loop): the request
+//! Endpoint benchmark runner (TODO B1): the request
 //! shape of `bench/PROTOCOL.md` against any OpenAI endpoint (the engine, llama-swap, llama-server),
 //! results as JSONL with the environment block of [`benchrun`].
 //!
-//!   cargo run -p benchrun --release --bin bench-endpoint -- [--url http://127.0.0.1:8080]
+//!   cargo run -p benchrun --release --bin bench-endpoint -- [--url http://127.0.0.1:8090]
 //!       [--model amd-engine] [--prompts copy,long,reason] [--seeds 5] [--n 512] [--temp 1.0]
 //!       [--no-warmup] [--label TEXT] [--out bench/results/endpoint-STAMP.jsonl]
 //!       [--expect-prompt-tokens 1307,19505,407] [--warm]
@@ -24,6 +24,21 @@ use acc::Acc;
 use benchrun::{Jsonl, default_model, gpu_now, repo, stamp};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+
+const USAGE: &str = "\
+bench-endpoint: the benchmark requests of bench/PROTOCOL.md against an OpenAI endpoint
+
+  bench-endpoint [--url http://127.0.0.1:8090] [--model amd-engine] [--prompts copy,long,reason]
+      [--seeds 5] [--n 512] [--temp 1.0] [--no-warmup] [--warm] [--label TEXT]
+      [--out bench/results/endpoint-STAMP.jsonl] [--expect-prompt-tokens 1307,19505,407]
+      [--two-turn [--n1 8192] [--tool-result FILE] [--followup TEXT]]
+
+--url      the server (amd-engine-server listens on port 8090 by default)
+--model    the model name sent in each request
+--prompts  names of files in bench/workloads/ (NAME.json or NAME.txt), or paths with a /;
+           AMD_ENGINE_WORKLOADS names another directory to look in first
+--no-warmup  skip the warm-up request (novel.txt, 64 tokens) before the measured ones
+";
 
 fn die(msg: String) -> ! {
     eprintln!("bench-endpoint: {msg}");
@@ -74,16 +89,9 @@ pub struct Workload {
 }
 
 fn workload(name: &str) -> Workload {
-    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
-    let own = repo().join("bench/workloads");
-    for path in [
-        own.join(format!("{name}.json")),
-        own.join(format!("{name}.txt")),
-        home.join(format!("Tiel/prompts/{name}.txt")),
-    ] {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
+    if let Some(path) = gguf::locate::workload(name) {
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| die(format!("{}: {e}", path.display())));
         let body = if path.extension().is_some_and(|e| e == "json") {
             let v: Value = serde_json::from_str(&text)
                 .unwrap_or_else(|e| die(format!("{}: {e}", path.display())));
@@ -100,14 +108,21 @@ fn workload(name: &str) -> Workload {
             body,
         };
     }
+    let dirs: Vec<String> = gguf::locate::workload_dirs()
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect();
     die(format!(
-        "workload {name:?}: none of {0}/{name}.json, {0}/{name}.txt, ~/Tiel/prompts/{name}.txt",
-        own.display()
+        "workload {name:?}: no {name}.json or {name}.txt in {} (AMD_ENGINE_WORKLOADS adds a directory)",
+        dirs.join(", ")
     ))
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.iter().any(|x| x == "--help" || x == "-h") {
+        return print!("{USAGE}");
+    }
     const VALUES: [&str; 12] = [
         "--url",
         "--model",
@@ -143,7 +158,7 @@ fn main() {
             .position(|x| x == k)
             .map_or(d.to_string(), |i| a[i + 1].clone())
     };
-    let url = arg("--url", "http://127.0.0.1:8080");
+    let url = arg("--url", "http://127.0.0.1:8090");
     let url = url.trim_end_matches('/').to_string();
     let model = arg("--model", "amd-engine");
     let prompts: Vec<String> = arg("--prompts", "copy,long,reason")
@@ -203,7 +218,8 @@ fn main() {
             .to_string_lossy(),
     );
     let works: Vec<Workload> = prompts.iter().map(|p| workload(p)).collect();
-    let warm = workload("novel");
+    // the warm-up prompt is read only if a warm-up is sent: `--no-warmup` runs without the file
+    let warm = warmup.then(|| workload("novel"));
 
     let body = |w: &Workload, n: u32, seed: u32, cache: bool| {
         let mut b = match &w.body {
@@ -245,7 +261,7 @@ fn main() {
     };
 
     let gpu_before = benchrun::gpu_now();
-    let warmup_result = warmup.then(|| post(&body(&warm, 64, 1, false)));
+    let warmup_result = warm.as_ref().map(|w| post(&body(w, 64, 1, false)));
     // after the warm-up: the engine loads its model on the first request, so its config is now known
     let run = json!({
         "runner": "bench-endpoint",
@@ -274,7 +290,7 @@ fn main() {
         // the block's own `gpu` is read after the warm-up, i.e. with the engine loaded
         "gpu_before_warmup": gpu_before,
     });
-    let model_path = std::env::var_os("AMD_ENGINE_MODEL").map_or_else(default_model, Into::into);
+    let model_path = default_model();
     let mut j =
         Jsonl::create(&out, &model_path, run).unwrap_or_else(|e| die(format!("{out}: {e}")));
     match warmup_result {

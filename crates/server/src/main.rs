@@ -1,9 +1,7 @@
 //! amd-engine-server: the engine behind an OpenAI-compatible endpoint.
 //!
-//!   amd-engine-server [--host 127.0.0.1] [--port 8090] [--ctx 131072 (65536 | 262144)] [--kv q8|f16] [--spec 2]
-//!       [--margins 0.5,1[,m3] | --no-margins] [--shortlist 40960] [--idle-unload SECONDS]
-//!       [--round-log FILE] [--suffix auto|K | --no-suffix] [--prefill f16|dense|split]
-//!       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
+//! `amd-engine-server --help` prints the options (`args::USAGE`); an argument the server does not know
+//! is refused.
 //!
 //! `--margins` takes three numbers with `--spec 3` (TODO S2). `--suffix K` (TODO C3): a round whose last
 //! K ≥ 3 tokens occurred earlier in the sequence verifies the tokens that followed instead of MTP drafts;
@@ -26,17 +24,17 @@
 //! heap, after the model is loaded, has more than MIB free (at least 256); the rest is copied from host
 //! memory for every image that is encoded. A value above the free heap keeps all of them in host memory.
 //!
-//! The model (`AMD_ENGINE_MODEL`, default the GGUF in `~/Downloads`) is opened at start for the
+//! The model (`--model`, `AMD_ENGINE_MODEL`, or the places `gguf::locate` looks in) is opened at start for the
 //! tokenizer and the chat template; it is loaded into VRAM by the first chat request, and only if the
 //! card has room (the same budget check as every engine run). Nothing touches the GPU before that.
+
+mod args;
 
 use server::api::{App, router};
 use server::engine_worker::{self, Options};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
-
-const DEFAULT_MODEL: &str = "Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
 
 fn die(msg: String) -> ! {
     eprintln!("amd-engine-server: {msg}");
@@ -45,6 +43,16 @@ fn die(msg: String) -> ! {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    match args::check(&a).unwrap_or_else(|e| die(e)) {
+        args::Early::Help => return print!("{}", args::USAGE),
+        args::Early::Version => return println!("amd-engine-server {}", env!("CARGO_PKG_VERSION")),
+        args::Early::ListDevices => {
+            let all = gpu::devices().unwrap_or_else(|e| die(e.to_string()));
+            return all.iter().for_each(|d| println!("{d}"));
+        }
+        args::Early::Serve => {}
+    }
+    args::check_prefill_chunk().unwrap_or_else(|e| die(e));
     let arg = |k: &str| {
         a.iter().position(|x| x == k).map(|i| {
             a.get(i + 1)
@@ -54,12 +62,18 @@ fn main() {
     };
     let parsed = |k: &str, d: &str| arg(k).unwrap_or_else(|| d.to_string());
     let mut opt = Options::serving();
+    if let Some(d) = arg("--device") {
+        gpu::select_device(&d);
+    }
     opt.ctx = match parsed("--ctx", "131072").as_str() {
+        // smaller than every measured configuration: for a desktop that needs the VRAM
+        "16384" => 16384,
+        "32768" => 32768,
         "65536" => 65536,
         "131072" => 131072,
         // tiered K/V cache (TODO T2): the K/V history in host memory, a ring of it on the card
         "262144" => 262144,
-        o => die(format!("--ctx {o}: 65536, 131072 or 262144")),
+        o => die(format!("--ctx {o}: 16384, 32768, 65536, 131072 or 262144")),
     };
     opt.kv_q8 = match parsed("--kv", if opt.ctx > 65536 { "q8" } else { "f16" }).as_str() {
         "q8" => true,
@@ -160,11 +174,22 @@ fn main() {
         parsed("--port", "8090")
     );
 
-    let path = std::env::var("AMD_ENGINE_MODEL")
-        .unwrap_or_else(|_| format!("{}/{DEFAULT_MODEL}", std::env::var("HOME").unwrap()));
-    let w = Arc::new(
-        model::Weights::open(&path).unwrap_or_else(|e| die(format!("cannot open {path}: {e}"))),
+    let path = arg("--model").map_or_else(
+        || model::gguf::locate::find_model().unwrap_or_else(|e| die(e)),
+        std::path::PathBuf::from,
     );
+    let w = Arc::new(
+        model::Weights::open(&path)
+            .unwrap_or_else(|e| die(format!("cannot open {}: {e}", path.display()))),
+    );
+    let mtp = model::verify::mtp_revision(&w.model, w.cfg.n_layer);
+    if mtp != model::verify::MtpRevision::Update20261207 {
+        eprintln!(
+            "amd-engine-server: the MTP block of {} is the {}; the measured speeds need the update of 2026-12-07 (fewer drafts are accepted otherwise)",
+            path.display(),
+            mtp.name()
+        );
+    }
     if suffix_arg.as_deref() == Some("auto") {
         let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap_or_else(|e| die(e));
         let id = |s: &str| {
@@ -196,6 +221,7 @@ fn main() {
     app.config = serde_json::json!({
         "mmproj": opt.vision.as_ref().map(|v| v.mmproj.display().to_string()),
         "image_tokens": opt.vision.as_ref().map(|_| [image_min, image_max, image_cap]),
+        "mtp_block": mtp.name(),
         "kv": if opt.kv_q8 { "q8_0" } else { "f16" },
         "spec_depth": opt.depth.drafts(),
         "margins": opt.depth.margins(),

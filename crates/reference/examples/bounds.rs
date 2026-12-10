@@ -27,12 +27,7 @@ const SPLITS: [usize; 4] = [256, 512, 1024, 1536];
 const SLACK: f64 = 1e-5;
 
 fn weights() -> model::Weights {
-    let mp = std::env::var("AMD_ENGINE_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-            env!("HOME")
-        )
-    });
+    let mp = gguf::locate::model_path();
     model::Weights::open(&mp).unwrap()
 }
 

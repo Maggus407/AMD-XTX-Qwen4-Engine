@@ -7,7 +7,6 @@ use gguf::Model;
 use gpu::{Gpu, Heap, Staging};
 use rayon::prelude::*;
 use reference::ops::f32_to_f16;
-use std::path::Path;
 
 fn as_bytes<T>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, size_of_val(v)) }
@@ -91,10 +90,7 @@ fn parts(v: f32, split: bool) -> (u16, u16) {
 #[test]
 #[ignore = "needs the GPU"]
 fn gemm_vs_reference() {
-    let m = Model::open(
-        Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
-    )
-    .unwrap();
+    let m = Model::open(gguf::locate::model_path()).unwrap();
     // first tensor of every (type, K) pair among the matrices of shard 1 (the LM head and the token
     // embedding never go through the prefill GEMM)
     let mut cases: Vec<&gguf::TensorInfo> = Vec::new();

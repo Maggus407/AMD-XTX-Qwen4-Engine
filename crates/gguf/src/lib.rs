@@ -17,6 +17,8 @@ pub use types::GgmlType;
 mod model;
 pub use model::*;
 
+pub mod locate;
+
 /// Parallel streams [`Model::read_at`] offers per shard. Measured 2026-12-08 on the model's drive
 /// (cold page cache): one buffered stream reads 4.0 GB/s, four read 6.7 GB/s, which is the drive.
 pub const READ_LANES: usize = 4;

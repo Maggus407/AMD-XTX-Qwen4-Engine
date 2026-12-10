@@ -31,7 +31,6 @@ use engine::sample::SampleParams;
 use engine::weights::load;
 use gguf::GgmlType;
 use gpu::Gpu;
-use std::path::Path;
 
 const CTX: u32 = 65536;
 /// Rounds of the A/B (`AB_ROUNDS` overrides).
@@ -55,11 +54,10 @@ fn median(mut v: Vec<f64>) -> f64 {
 #[test]
 #[ignore = "needs the GPU"]
 fn window_ab() {
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text =
-        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let text = gguf::locate::prompt("long");
     let ids: Vec<u32> = tok.encode(&text, true).into_iter().take(12000).collect();
     assert_eq!(ids.len(), 12000, "prompt too short");
     let g = Gpu::new().unwrap();

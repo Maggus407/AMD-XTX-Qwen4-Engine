@@ -13,8 +13,8 @@ compare 1:1 with the baseline.
 | GPU clocks | `power_dpm_force_performance_level = high` (set by `amdgpu-perf-high.service`, which `llm up` starts and `llm down` stops) |
 | CPU | `energy_performance_preference = balance_performance` |
 | Request | `POST /v1/chat/completions`, one user message = the prompt file, `max_tokens 512`, `temperature 1.0`, `top_p 0.95`, `top_k 20`, `seed = rep number (1, 2, …)`, `cache_prompt false`. No `reasoning_effort` sent → template default `high` (thinking on) |
-| Warm-up | one request with `prompts/novel.txt`, 64 tokens, discarded |
-| Prompts | `~/Tiel/prompts/`: `copy.txt` (1,307 tokens), `long.txt` (19,505 tokens, "20K"), `reason.txt` (407 tokens), `long80k.txt` (65,291 tokens; the "80K depth" check) |
+| Warm-up | one request with `novel.txt`, 64 tokens, discarded |
+| Prompts | in `bench/workloads/` (the baseline read the same files from its own directory): `copy.txt` (1,307 tokens), `long.txt` (19,505 tokens, "20K"), `reason.txt` (407 tokens), `long80k.txt` (65,291 tokens; the "80K depth" check) |
 | Metrics | server `timings.predicted_per_second` (decode tok/s), `timings.prompt_per_second` (prefill tok/s), `draft_n`, `draft_n_accepted` |
 | Result | decode 136 / 143 / 147 tok/s (copy / long / reason), 131 at 80K depth; prefill ~2,200 tok/s |
 
@@ -26,7 +26,7 @@ compare 1:1 with the baseline.
    small-kernel decode is up to 40 % slower.
 3. Same context (131072), same KV precision class (q8_0 or a format that passes the KL gate), MTP depth as tuned.
 4. Same request shape as above, sent through the engine's OpenAI endpoint with `bench-endpoint` (since 2026-12-07,
-   TODO B1: `cargo run -p benchrun --release --bin bench-endpoint -- --model amd-engine`; warm-up, prompts copy / long /
+   TODO B1: `cargo run -p benchrun --release --bin bench-endpoint -- --url URL --model amd-engine`; warm-up, prompts copy / long /
    reason, seeds 1–5, JSONL with the environment block; `--model qwen4-35b` for the baseline route; more workloads
    with `--prompts`: populated depth up to `long128k` and replayed Qwen Code requests, see `bench/workloads/README.md`,
    TODO B3). Before that:

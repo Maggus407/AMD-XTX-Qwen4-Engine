@@ -11,12 +11,7 @@ fn main() {
         act: if emul { Act::LlamaCpu } else { Act::F32 },
         kv_f16: emul,
     };
-    let mp = std::env::var("AMD_ENGINE_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-            env!("HOME")
-        )
-    });
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let (v, e, n) = (w.cfg.vocab, 8192, ids.len());
     let r = Reference::new(&w, opts);

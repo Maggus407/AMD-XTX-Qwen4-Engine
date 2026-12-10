@@ -185,7 +185,7 @@ fn replay(s: &Stream) -> Vec<(Kind, usize, usize)> {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let dirs: Vec<PathBuf> = if a.is_empty() {
-        vec![PathBuf::from(env!("HOME")).join(".qwen/projects")]
+        vec![PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".qwen/projects")]
     } else {
         a.iter().map(PathBuf::from).collect()
     };

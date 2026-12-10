@@ -11,12 +11,7 @@ fn root() -> PathBuf {
 }
 
 fn weights() -> Option<model::Weights> {
-    let p = std::env::var("AMD_ENGINE_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-            std::env::var("HOME").unwrap()
-        )
-    });
+    let p = gguf::locate::model_path();
     model::Weights::open(p).ok()
 }
 

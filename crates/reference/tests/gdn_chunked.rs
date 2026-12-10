@@ -140,7 +140,7 @@ fn rel(a: &[f64], b: &[f64]) -> f64 {
 #[test]
 #[ignore = "a probe: a minute of CPU, prints only"]
 fn chunked_against_sequential() {
-    let Ok(w) = model::Weights::open(Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")) else {
+    let Ok(w) = model::Weights::open(gguf::locate::model_path()) else {
         return;
     };
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
@@ -218,7 +218,7 @@ fn chunked_against_sequential() {
 #[test]
 #[ignore = "a probe, prints only"]
 fn decay_per_chunk() {
-    let Ok(w) = model::Weights::open(Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")) else {
+    let Ok(w) = model::Weights::open(gguf::locate::model_path()) else {
         return;
     };
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();

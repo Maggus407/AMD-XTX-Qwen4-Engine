@@ -4,7 +4,6 @@
 use engine::matvec::{MatVec, reference};
 use gguf::Model;
 use gpu::{Gpu, Heap, Staging};
-use std::path::Path;
 
 /// Max allowed |gpu − ref| / Σ|w·x| per row.
 const TOL: f64 = 2e-6;
@@ -16,10 +15,7 @@ fn as_bytes<T>(v: &[T]) -> &[u8] {
 #[test]
 #[ignore = "needs the GPU"]
 fn matvec_all_types() {
-    let m = Model::open(
-        Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
-    )
-    .unwrap();
+    let m = Model::open(gguf::locate::model_path()).unwrap();
     // first tensor of every (type, K) pair among the matrices of shard 1
     let mut cases: Vec<&gguf::TensorInfo> = Vec::new();
     for t in m.tensors() {
@@ -163,8 +159,7 @@ fn matvec_all_types() {
 fn mv_sweep() {
     use engine::weights::load;
     use gpu::Heap;
-    let mp = std::path::Path::new(env!("HOME"))
-        .join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let m = gguf::Model::open(&mp).unwrap();
     let g = gpu::Gpu::new().unwrap();
     let (dw, _) = load(&g, &m, 1 << 30).unwrap();
@@ -225,8 +220,7 @@ fn mv_cols() {
     use engine::matvec::Batch;
     use engine::weights::load;
     use gpu::Heap;
-    let mp = std::path::Path::new(env!("HOME"))
-        .join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let m = gguf::Model::open(&mp).unwrap();
     let g = gpu::Gpu::new().unwrap();
     let (dw, _) = load(&g, &m, 1 << 30).unwrap();
@@ -582,10 +576,10 @@ fn mv_one(
 /// without the GPU; the kernel itself is checked by `matvec_all_types` and `mv_cols`.
 #[test]
 fn mvd_q5_k_host() {
-    let m = Model::open(
-        Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
-    )
-    .unwrap();
+    if gguf::locate::model().is_none() {
+        return eprintln!("model absent, skipped");
+    }
+    let m = Model::open(gguf::locate::model_path()).unwrap();
     let t = (m.tensors().iter())
         .find(|t| t.name == "blk.0.attn_qkv_gate.weight")
         .unwrap();
@@ -676,10 +670,7 @@ fn mvd_q5_k_host() {
 fn mvd_q8_0_layers() {
     use engine::matvec::{Batch, dense_rows_kernel};
     use gguf::GgmlType;
-    let m = Model::open(
-        Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
-    )
-    .unwrap();
+    let m = Model::open(gguf::locate::model_path()).unwrap();
     let d = dense_rows_kernel(GgmlType::Q8_0, 4096, 2048).expect("MVD turns mvd_q8_0 off");
     let g = Gpu::new().unwrap();
     let (dw, _) = engine::weights::load(&g, &m, 1 << 30).unwrap();
@@ -773,10 +764,10 @@ fn mvd_q8_0_layers() {
 /// `matvec_all_types`, `mv_cols` and `mvd_q8_0_layers`.
 #[test]
 fn mvd_q8_0_host() {
-    let m = Model::open(
-        Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
-    )
-    .unwrap();
+    if gguf::locate::model().is_none() {
+        return eprintln!("model absent, skipped");
+    }
+    let m = Model::open(gguf::locate::model_path()).unwrap();
     let t = m.tensor("blk.0.ssm_out.weight").unwrap();
     assert_eq!(
         (t.ty, t.dims[0], t.ty.row_bytes(4096)),
@@ -962,8 +953,7 @@ fn mv_virtual_lanes() {
     use engine::matvec::{Batch, Rule, Shapes};
     use engine::weights::load;
     use gguf::GgmlType;
-    let mp = std::path::Path::new(env!("HOME"))
-        .join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let m = gguf::Model::open(&mp).unwrap();
     let g = gpu::Gpu::new().unwrap();
     let (dw, _) = load(&g, &m, 1 << 30).unwrap();
@@ -1157,8 +1147,7 @@ fn mvr_forms_same_bits() {
     use engine::matvec::{Batch, Shapes};
     use engine::weights::load;
     use gguf::GgmlType;
-    let mp = std::path::Path::new(env!("HOME"))
-        .join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let m = gguf::Model::open(&mp).unwrap();
     let g = gpu::Gpu::new().unwrap();
     let (dw, _) = load(&g, &m, 1 << 30).unwrap();

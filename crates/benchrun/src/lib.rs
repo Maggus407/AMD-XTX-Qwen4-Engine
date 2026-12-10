@@ -18,10 +18,10 @@ pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The model's first shard (as every runner and the server default to it).
+/// The model's first shard as every runner and the server find it ([`gguf::locate`]); without one,
+/// the first place it is looked for.
 pub fn default_model() -> PathBuf {
-    Path::new(&std::env::var("HOME").unwrap_or_default())
-        .join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+    gguf::locate::model().unwrap_or_else(|| gguf::locate::model_candidates().swap_remove(0))
 }
 
 /// `date +%Y%m%d-%H%M%S`, for result file names.

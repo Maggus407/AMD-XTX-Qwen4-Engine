@@ -12,7 +12,6 @@ use engine::gemm::{Gemm, pad, x_bytes};
 use gguf::Model;
 use gpu::{Args, Gpu, Heap, Staging, kernels};
 use rayon::prelude::*;
-use std::path::Path;
 
 const EXPERTS: u32 = 256;
 const FF: u32 = 512;
@@ -81,7 +80,7 @@ fn gu_vs_three() {
         .collect();
     assert!(runs.iter().all(|r| r % 16 == 0 && (16..=128).contains(r)), "EXP_RUN {runs:?}");
     let (layer, reps) = (env_u32("EXP_LAYER", 20), env_u32("EXP_REPS", 20).max(1));
-    let m = Model::open(Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")).unwrap();
+    let m = Model::open(gguf::locate::model_path()).unwrap();
     let g = Gpu::new().unwrap();
     let gm = Gemm::new(&g, false).unwrap();
     let mut st = Staging::new(&g, 64 << 20).unwrap();

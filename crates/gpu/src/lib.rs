@@ -24,6 +24,7 @@ pub mod kernels {
 mod memory;
 mod pick;
 pub use memory::*;
+pub use pick::{DeviceInfo, devices, select_device};
 mod exec;
 mod staging;
 pub use staging::*;
@@ -42,8 +43,10 @@ pub enum Error {
     },
     /// The Vulkan loader could not be opened.
     Loader(String),
-    /// No RDNA3 card (RADV Navi31, Navi32 or Navi33) among the physical devices.
-    NoDevice,
+    /// No device to open: none of the RDNA3 chips, or none the selector names.
+    NoDevice(String),
+    /// The device lacks an extension the engine needs.
+    Missing(String),
     /// The device has no compute-only queue family.
     NoComputeQueue,
     /// No memory type with the wanted properties.
@@ -63,10 +66,7 @@ impl fmt::Display for Error {
         match self {
             Error::Vk { call, result } => write!(f, "{call} failed: {result:?}"),
             Error::Loader(e) => write!(f, "cannot load the Vulkan loader: {e}"),
-            Error::NoDevice => write!(
-                f,
-                "no RDNA3 Radeon card found (RADV NAVI31, NAVI32 or NAVI33)"
-            ),
+            Error::NoDevice(why) | Error::Missing(why) => write!(f, "{why}"),
             Error::NoComputeQueue => write!(f, "no compute-only queue family"),
             Error::NoMemoryType(h) => write!(f, "no memory type for heap {h:?}"),
             Error::OutOfBudget { heap, need, free } => write!(
@@ -220,7 +220,7 @@ impl Gpu {
                     None,
                 )
                 .ctx("vkCreateInstance")?;
-            let pdev = pick::rdna3(&instance)?;
+            let pdev = pick::choose(&instance)?;
             let props = instance.get_physical_device_properties(pdev);
             let name = CStr::from_ptr(props.device_name.as_ptr())
                 .to_string_lossy()
@@ -251,14 +251,13 @@ impl Gpu {
                     pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function
                 ))
             });
-            let mut exts = vec![c"VK_EXT_memory_budget".as_ptr()];
+            if let Some((e, purpose)) = pick::REQUIRED.iter().find(|(e, _)| !has(e)) {
+                return Err(pick::missing(e, purpose, &name));
+            }
+            let mut exts: Vec<_> = pick::REQUIRED.iter().map(|(e, _)| e.as_ptr()).collect();
             let priority = has(c"VK_EXT_memory_priority");
             if priority {
                 exts.push(c"VK_EXT_memory_priority".as_ptr());
-            }
-            let coop = has(c"VK_KHR_cooperative_matrix");
-            if coop {
-                exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
             }
 
             let prio = [1.0f32];
@@ -304,9 +303,7 @@ impl Gpu {
             if priority {
                 dci = dci.push_next(&mut fprio);
             }
-            if coop {
-                dci = dci.push_next(&mut fcm);
-            }
+            dci = dci.push_next(&mut fcm);
             let device = instance
                 .create_device(pdev, &dci, None)
                 .ctx("vkCreateDevice")?;

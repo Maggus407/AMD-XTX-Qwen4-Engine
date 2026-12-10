@@ -4,16 +4,16 @@
 use engine::weights::{load, plan, verify};
 use gguf::Model;
 use gpu::{ARENA_MAX, Gpu, Heap, gib};
-use std::path::Path;
 
 fn model() -> Model {
-    let default =
-        Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
-    Model::open(std::env::var_os("AMD_ENGINE_MODEL").map_or(default, Into::into)).unwrap()
+    Model::open(gguf::locate::model_path()).unwrap()
 }
 
 #[test]
 fn placement_plan() {
+    if gguf::locate::model().is_none() {
+        return eprintln!("model absent, skipped");
+    }
     let m = model();
     let p = plan(&m);
     // 911 shard-1 tensors, all placed; the shard-2 PLE table is not

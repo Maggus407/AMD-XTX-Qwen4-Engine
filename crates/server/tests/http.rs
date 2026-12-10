@@ -17,8 +17,7 @@ use tower::ServiceExt;
 fn weights() -> Option<&'static model::Weights> {
     static W: OnceLock<Option<model::Weights>> = OnceLock::new();
     W.get_or_init(|| {
-        let p =
-            Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+        let p = model::gguf::locate::model_path();
         p.exists().then(|| model::Weights::open(&p).unwrap())
     })
     .as_ref()
@@ -64,7 +63,7 @@ fn rig_wait(ctx: usize, reply: &str, wait: Duration) -> Option<Rig> {
 
 /// A rig that takes images of `tokens` (min, max) embeddings; `None` if the mmproj file is absent.
 fn rig_vision(ctx: usize, reply: &str, tokens: (u32, u32)) -> Option<Rig> {
-    let p = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf");
+    let p = model::gguf::locate::mmproj_path();
     let m = model::gguf::Model::open(p).ok()?;
     let v = server::api::VisionApi {
         cfg: vision::Config::from_gguf(&m).unwrap(),

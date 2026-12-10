@@ -17,6 +17,7 @@ pub mod ple;
 mod config;
 pub use config::*;
 mod load;
+pub mod verify;
 
 #[derive(Debug)]
 pub struct Error(pub String);

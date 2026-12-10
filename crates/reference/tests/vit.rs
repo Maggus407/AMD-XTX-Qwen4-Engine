@@ -11,12 +11,7 @@ fn root() -> PathBuf {
 }
 
 fn mmproj() -> Option<gguf::Model> {
-    let p = std::env::var("AMD_MMPROJ").unwrap_or_else(|_| {
-        format!(
-            "{}/Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf",
-            std::env::var("HOME").unwrap()
-        )
-    });
+    let p = gguf::locate::mmproj_path();
     gguf::Model::open(p).ok()
 }
 

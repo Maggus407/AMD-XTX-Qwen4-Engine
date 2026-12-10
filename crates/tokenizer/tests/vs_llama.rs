@@ -3,9 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn paths() -> Option<(PathBuf, PathBuf)> {
-    let h = Path::new(env!("HOME"));
-    let bin = h.join("llama.cpp-qwen4/build-ref/bin/llama-tokenize");
-    let model = h.join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let bin = gguf::locate::reference_build().join("bin/llama-tokenize");
+    let model = gguf::locate::model_path();
     (bin.exists() && model.exists()).then_some((bin, model))
 }
 
@@ -71,11 +70,7 @@ fn corpus() -> Vec<String> {
     v.push("ababa".repeat(3277));
     // the real bench prompts
     for p in ["copy", "reason", "long", "novel", "doc"] {
-        if let Ok(s) =
-            std::fs::read_to_string(Path::new(env!("HOME")).join(format!("Tiel/prompts/{p}.txt")))
-        {
-            v.push(s);
-        }
+        v.push(gguf::locate::prompt(p));
     }
     // deterministic fuzz: mixtures of characters from many classes
     let pool: Vec<char> = "aZ09 \t\n\r'_-.,;:!?\"()[]{}<>/\\|@#$%^&*~`éüßñ中文한글あア😀👍\u{301}\u{308}\u{200D}\u{A0}\u{3000}٣½²Ⅻ\u{378}\u{E000}"

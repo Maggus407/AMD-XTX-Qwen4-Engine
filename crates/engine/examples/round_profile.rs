@@ -3,7 +3,7 @@
 //!   cargo run -p engine --release --example round_profile -- [--depths 1000,20000,64000] [--rounds 48]
 //!       [--reps 24] [--prompt long80k] [--ctx 131072] [--out bench/results/B8-<stamp>/profile.jsonl]
 //!
-//! `--prompt` names a file of `~/Tiel/prompts/` or `bench/workloads/`; `--ctx 262144` profiles the
+//! `--prompt` names a file of `bench/workloads/`; `--ctx 262144` profiles the
 //! tiered cache (TODO T3).
 //!
 //! Serving setup: 131072 context, Q8_0 K/V, draft shortlist 40,960 + ring 8,192. For each depth the
@@ -30,7 +30,6 @@ use engine::sample::SampleParams;
 use engine::weights::load;
 use gpu::Gpu;
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::time::Instant;
 
 const SHORTLIST: usize = 40960;
@@ -101,13 +100,10 @@ fn main() {
         "--out",
         &format!("bench/results/B8-{}/profile.jsonl", benchrun::stamp()),
     );
-    let home = PathBuf::from(env!("HOME"));
     let model_path = benchrun::default_model();
     let w = model::Weights::open(&model_path).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text = std::fs::read_to_string(home.join(format!("Tiel/prompts/{prompt}.txt")))
-        .or_else(|_| std::fs::read_to_string(format!("bench/workloads/{prompt}.txt")))
-        .unwrap();
+    let text = gguf::locate::prompt(&prompt);
     let ids = tok.encode(&text, true);
     let need = depths.iter().max().unwrap() + 2 * 4 * rounds + 3 * 4 * rounds + 8;
     assert!(

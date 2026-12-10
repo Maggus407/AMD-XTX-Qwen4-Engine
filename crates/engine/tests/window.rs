@@ -15,7 +15,6 @@ use engine::sample::{N_VOCAB, SampleParams};
 use engine::weights::load;
 use gpu::Gpu;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
 use std::time::Instant;
 
 const CTX: u32 = 65536;
@@ -34,11 +33,10 @@ fn window_vs_steps() {
     let n: usize = std::env::var("WIN_N")
         .ok()
         .map_or(2400, |v| v.parse().unwrap());
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text =
-        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let text = gguf::locate::prompt("long");
     let ids: Vec<u32> = tok.encode(&text, true).into_iter().take(n).collect();
     assert_eq!(ids.len(), n, "prompt too short");
     let g = Gpu::new().unwrap();
@@ -240,11 +238,10 @@ fn groups(each: &[(&'static str, f64)]) -> Vec<&'static str> {
 #[test]
 #[ignore = "needs the GPU"]
 fn window_profile() {
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text =
-        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let text = gguf::locate::prompt("long");
     let ids: Vec<u32> = tok.encode(&text, true).into_iter().take(1600).collect();
     assert_eq!(ids.len(), 1600, "prompt too short");
     let g = Gpu::new().unwrap();
@@ -390,11 +387,10 @@ fn window_profile() {
 fn quiet_vs_step() {
     const N: usize = 2300;
     const TAIL: usize = 32;
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text =
-        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let text = gguf::locate::prompt("long");
     let ids: Vec<u32> = tok.encode(&text, true).into_iter().take(N + TAIL).collect();
     assert_eq!(ids.len(), N + TAIL, "prompt too short");
     let g = Gpu::new().unwrap();
@@ -453,11 +449,10 @@ fn hc_plain_switch() {
     const N: usize = 96;
     /// rel-L2 of the logits, unfused against fused, after up to N tokens of state.
     const TOL: f64 = 1e-3;
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text =
-        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let text = gguf::locate::prompt("long");
     let ids: Vec<u32> = tok.encode(&text, true).into_iter().take(N).collect();
     assert_eq!(ids.len(), N, "prompt too short");
     let g = Gpu::new().unwrap();

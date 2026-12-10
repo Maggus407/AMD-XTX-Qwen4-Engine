@@ -85,8 +85,7 @@ fn layers<'a>(dw: &'a DeviceWeights, pat: &str) -> Vec<&'a DeviceTensor> {
 #[test]
 #[ignore = "needs the GPU"]
 fn mv_shapes() {
-    let mp = std::path::Path::new(env!("HOME"))
-        .join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let m = gguf::Model::open(&mp).unwrap();
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &m, 1 << 30).unwrap();

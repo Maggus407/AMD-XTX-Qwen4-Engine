@@ -19,12 +19,7 @@ fn main() {
         .position(|x| x == "--chunk")
         .map(|i| a[i + 1].parse().unwrap())
         .unwrap_or(toks.len());
-    let mp = std::env::var("AMD_ENGINE_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-            env!("HOME")
-        )
-    });
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let r = Reference::new(&w, opts);
     let mut st = State::new(&w);

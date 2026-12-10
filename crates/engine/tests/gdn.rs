@@ -8,7 +8,6 @@ use engine::matvec::MatVec;
 use engine::weights::load;
 use gpu::{Gpu, Heap, Staging};
 use reference::{Logits, Opts, Reference, State, Trace};
-use std::path::Path;
 
 /// rel-L2 tolerance per tensor (f32 GPU math vs the f32/f64 oracle).
 const TOL: f64 = 2e-6;
@@ -35,7 +34,7 @@ fn bytes(v: &[f32]) -> Vec<u8> {
 #[test]
 #[ignore = "needs the GPU"]
 fn gdn_vs_reference() {
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let ids = tok.encode(
@@ -185,11 +184,10 @@ fn gdn_vs_reference() {
 fn gdn_long() {
     let n: usize = std::env::var("GDN_LONG").map_or(3000, |s| s.parse().unwrap());
     let layers = [0usize, 4, 17, 18];
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text =
-        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let text = gguf::locate::prompt("long");
     let mut ids = tok.encode(&text, true);
     ids.truncate(n);
     let r = Reference::new(&w, Opts::default());

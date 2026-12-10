@@ -20,7 +20,6 @@ use gguf::Model;
 use gpu::{Args, Gpu, Heap, Staging, kernels};
 use rayon::prelude::*;
 use reference::ops::f32_to_f16;
-use std::path::Path;
 
 const EXPERTS: u32 = 256;
 
@@ -100,10 +99,7 @@ fn exp_chain() {
     let layer = env_u32("EXP_LAYER", 20);
     let reps = env_u32("EXP_REPS", 20).max(1);
     let chain = env_u32("EXP_CHAIN", 1).max(1);
-    let m = Model::open(
-        Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
-    )
-    .unwrap();
+    let m = Model::open(gguf::locate::model_path()).unwrap();
     let g = Gpu::new().unwrap();
     let gm = Gemm::new(&g, split).unwrap();
     let mut st = Staging::new(&g, 64 << 20).unwrap();

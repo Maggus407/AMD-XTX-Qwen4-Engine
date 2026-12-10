@@ -238,11 +238,10 @@ fn scenario(dec: &mut Decoder, w: &model::Weights, ids: &[u32]) -> Vec<(String, 
 #[test]
 #[ignore = "needs the GPU"]
 fn tier_equals_plain() {
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text =
-        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let text = gguf::locate::prompt("long");
     let ids: Vec<u32> = tok.encode(&text, true);
     assert!(ids.len() >= 14000, "prompt too short: {}", ids.len());
     let g = Gpu::new().unwrap();
@@ -307,11 +306,10 @@ fn tier_equals_plain() {
 #[ignore = "needs the GPU"]
 fn shallow_equals_ring() {
     const CTX: u32 = 262144;
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text =
-        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let text = gguf::locate::prompt("long");
     let ids: Vec<u32> = tok.encode(&text, true);
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
@@ -369,11 +367,10 @@ fn slots_equal_plain() {
     const HOT: u32 = 4096;
     let slots = engine::attn::kv_slots(CTX, HOT);
     assert_eq!(slots, 2048, "run with KV_SLOTS=2048");
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
-    let text =
-        std::fs::read_to_string(Path::new(env!("HOME")).join("Tiel/prompts/long.txt")).unwrap();
+    let text = gguf::locate::prompt("long");
     let ids: Vec<u32> = tok.encode(&text, true);
     assert!(ids.len() >= 16400, "prompt too short: {}", ids.len());
     // the second text: the first 3,000 tokens, then another part of the prompt
@@ -505,13 +502,11 @@ fn slots_equal_plain() {
 #[ignore = "needs the GPU"]
 fn handed_sessions() {
     const HOT: u32 = 4096;
-    let home = env!("HOME");
-    let mp = Path::new(home).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let tpl = template::ChatTemplate::from_gguf(&w.model).unwrap();
-    let file =
-        |f: &str| std::fs::read_to_string(Path::new(home).join("Tiel/prompts").join(f)).unwrap();
+    let file = |f: &str| gguf::locate::prompt(f);
     let one = |s: &str| tok.encode(s, true)[0];
     let eog = [one("<|im_end|>"), one("<|endoftext|>")];
     let chat = |user: &str| {
@@ -737,7 +732,7 @@ fn handed_sessions() {
 fn handed_depth() {
     const CTX: u32 = 262144;
     let depth: usize = std::env::var("T5_DEPTH").map_or(200_000, |v| v.parse().unwrap());
-    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let text = std::fs::read_to_string(

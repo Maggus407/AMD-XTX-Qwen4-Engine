@@ -51,11 +51,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, left: &mut u64) {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     assert!(a.len() >= 3, "usage: draft_vocab OUT.u32 DIR [DIR ...]");
-    let home = env!("HOME");
-    let w = model::Weights::open(format!(
-        "{home}/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
-    ))
-    .unwrap();
+    let w = model::Weights::open(gguf::locate::model_path()).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let nv = w.cfg.vocab;
     let mut files = Vec::new();

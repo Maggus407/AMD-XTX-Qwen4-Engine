@@ -17,12 +17,7 @@ fn main() {
     let n: usize = a[2].parse().unwrap();
     let from: usize = a.get(3).map_or(0, |s| s.parse().unwrap());
     assert!(from < n && n <= toks.len());
-    let mp = std::env::var("AMD_ENGINE_MODEL").unwrap_or_else(|_| {
-        format!(
-            "{}/Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-            env!("HOME")
-        )
-    });
+    let mp = gguf::locate::model_path();
     let w = model::Weights::open(&mp).unwrap();
     let vocab = w.cfg.vocab;
     let flag = |k: &str| a.iter().any(|x| x == k);

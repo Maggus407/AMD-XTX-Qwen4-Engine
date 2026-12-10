@@ -124,7 +124,10 @@ fn main() {
     };
 
     let g = Gpu::new().unwrap();
-    let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
+    // Reserve ≈ the server's dyn_reserve at ctx 262144: the plan then splits weights device/host like
+    // serving (host tensors appear) and the tiered KV cache (~1.15 GiB) fits the headroom. With 1 GiB the
+    // whole model stayed on the card and Decoder::with_kv died OutOfBudget (measured 2026-12-09).
+    let (dw, _) = load(&g, &w.model, 2550u64 << 20).unwrap();
     let mut dec = Decoder::with_kv(
         &g,
         &dw,

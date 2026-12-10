@@ -176,7 +176,14 @@ impl<'g> Decoder<'g> {
 
     /// (dispatches, barriers) of the recorded verify window of `cols` columns, if it was recorded.
     pub fn window_launches(&self, cols: usize) -> Option<(usize, usize)> {
-        let c = &self.cmd_win[cols - 1].as_ref()?.0;
-        Some((c.dispatches(), c.barriers()))
+        if let Some((c, _)) = self.cmd_win[cols - 1].as_ref() {
+            return Some((c.dispatches(), c.barriers()));
+        }
+        // With a MoE cache the window records as split chunks (window.rs): sum over them.
+        let (split, _) = self.cmd_win_split[cols - 1].as_ref()?;
+        Some((
+            split.chunks.iter().map(|c| c.dispatches()).sum(),
+            split.chunks.iter().map(|c| c.barriers()).sum(),
+        ))
     }
 }

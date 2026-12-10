@@ -12,13 +12,15 @@
 //! greedy decoding and for sampling with the same random stream (one draw per produced token: the draws
 //! of rejected columns are handed back).
 
-use crate::decode::{CKPT_SLOTS, Decoder, MAX_COLS, Parked, pf_max};
+use crate::decode::{CKPT_SLOTS, Decoder, MAX_COLS, Parked};
 use crate::sample::N_VOCAB;
 use crate::sample::{Mt19937, SampleParams};
 use gpu::Result;
 use rayon::prelude::*;
 use std::time::Instant;
 
+mod chunks;
+use chunks::{CHUNK_MIN, Chunks};
 mod generate;
 mod images;
 pub use images::ImageCells;

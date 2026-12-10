@@ -18,18 +18,26 @@ pub struct Prepared {
     pub call_seed: Option<String>,
     /// The request's images; their cells are in `ids`.
     pub images: Vec<ImageInput>,
+    /// The tokenizer's span cache as this request would leave it: commit it once the request is
+    /// accepted (dropped, the cache stays as it was).
+    pub spans: Option<prompt_tokens::Pending>,
 }
 
 /// Renders the chat template for `req` (`messages`, `tools`, `reasoning_effort`) and tokenizes it.
 pub fn prepare(app: &App, req: &Value) -> Result<Prepared, ApiError> {
-    prepare_with(app, req, |prompt| {
+    let mut spans = None;
+    let mut p = prepare_with(app, req, |prompt| {
         match (&app.prompt_tokens, req.get("cache_prompt")) {
             (Some(cache), None | Some(Value::Bool(true) | Value::Null)) => {
-                cache.encode(&app.tok, prompt)
+                let (ids, pending) = cache.encode(&app.tok, prompt);
+                spans = pending;
+                ids
             }
             _ => app.tok.encode(prompt, true),
         }
-    })
+    })?;
+    p.spans = spans;
+    Ok(p)
 }
 
 pub(super) fn render_prompt(app: &App, req: &Value) -> Result<String, ApiError> {
@@ -206,6 +214,7 @@ fn prepare_with(
         continues,
         tools: tools.as_ref().and_then(ToolTypes::from_tools),
         call_seed,
+        spans: None,
     })
 }
 

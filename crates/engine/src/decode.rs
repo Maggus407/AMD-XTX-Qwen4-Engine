@@ -198,6 +198,8 @@ pub struct Decoder<'g> {
     hosts: Vec<Buffer>,
     /// A second set of host blocks without a sequence (TODO T5, [`Decoder::park`]); mostly empty.
     host_spare: Vec<Buffer>,
+    /// Host memory that parking leaves free ([`Decoder::set_park_keep`]).
+    park_keep: u64,
     /// Tiered cache: what host memory and the rings hold, trunk caches and MTP cache.
     tier: [tier::Tier; 2],
     /// Slot cache (TODO T3, `attn/slots.rs`): slots per cache (0 = none), the slot block of every

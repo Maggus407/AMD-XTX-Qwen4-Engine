@@ -232,6 +232,18 @@ pub struct AttnCache {
     pub slot: u64,
 }
 
+/// Whether decode windows score with `attn_score_win` (one read of the pooled keys for all columns, the
+/// same bits as `attn_score`; TODO Q6 / N6), as (at every depth, beyond the shallow limit of a tiered
+/// cache only). The default above 131072 is the second: the scan is long enough to pay there (+1.1 %
+/// at 128K, +1.5 % at 250K through the endpoint) and not on a short sequence (−0.6 % at 1.3K).
+/// `ATTN_SCORE_WIN=1` = at every depth, `0` = never.
+pub fn score_win(ctx: u32) -> (bool, bool) {
+    match std::env::var("ATTN_SCORE_WIN") {
+        Ok(v) => (v != "0", false),
+        Err(_) => (false, ctx > 131072),
+    }
+}
+
 /// Smallest ring of a tiered cache: the kernels read a cell from host memory once it is `hot` − 2048
 /// positions behind, and a prefill chunk writes up to 1,087 cells ahead of the mirrored ones.
 pub const HOT_MIN: u32 = 4096;

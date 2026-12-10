@@ -97,6 +97,17 @@ fn now() -> u64 {
 }
 
 impl App {
+    /// Spans of rendered prompts that came from the tokenizer's span cache / were tokenized (for
+    /// tests; `None` without the cache).
+    #[doc(hidden)]
+    pub fn prompt_span_counts(&self) -> Option<(u64, u64)> {
+        let c = self.prompt_tokens.as_ref()?;
+        Some((
+            c.hits.load(Ordering::Relaxed),
+            c.misses.load(Ordering::Relaxed),
+        ))
+    }
+
     pub fn new(
         m: &model::gguf::Model,
         ctx: usize,

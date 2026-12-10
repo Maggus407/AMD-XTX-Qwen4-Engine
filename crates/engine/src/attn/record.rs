@@ -29,9 +29,12 @@ pub struct AttnKernels {
     /// query pointer per key block), the same bits (`--test attn_sparse attn_sparse_same_bits`), faster
     /// in a hot chain and slower in the window: not the default.
     pub xp_sparse: bool,
-    /// `ATTN_SCORE_WIN=1` (TODO Q6): decode windows score with `attn_score_win`, the same bits
-    /// (`--test attn attn_score_same_bits`). Off until it is gated and timed on the card.
+    /// Decode windows score with `attn_score_win` (TODO Q6), the same bits (`--test attn
+    /// attn_wide_same_bits`, `--test tier score_win_at_depth`): `win_score` at every depth
+    /// (`ATTN_SCORE_WIN=1`), `win_deep` on a tiered cache beyond its shallow limit — the default above
+    /// 131072 (TODO N6). A decoder sets both by [`crate::attn::score_win`].
     pub win_score: bool,
+    pub win_deep: bool,
     /// 0, or the ring size of the tiered caches served (TODO T2, [`AttnKernels::set_hot`]): `ring` then
     /// holds `[prep, sparse]` built with that `HOT`; `prep` / `sparse` stay the plain forms.
     pub hot: u32,
@@ -133,6 +136,7 @@ impl AttnKernels {
             xp,
             xp_sparse,
             win_score: false,
+            win_deep: false,
             hot: 0,
             ring: None,
             shallow: false,

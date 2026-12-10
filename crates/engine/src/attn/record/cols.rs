@@ -115,7 +115,7 @@ impl AttnKernels {
             blocks,
             scan,
             cols,
-            self.win_score,
+            self.win_score || (self.win_deep && self.hot != 0 && !self.shallow()),
         );
         r.barrier();
         self.record_topk_tier(r, step + STEP_POS, s.score, s.sel, s.nsel(), blocks, cols);

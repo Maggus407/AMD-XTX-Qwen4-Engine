@@ -153,6 +153,9 @@ fn rig_with(
                 image_n: req.images.len(),
                 image_encoded: req.images.len(),
                 image_s: 0.125,
+                parked: false,
+                unparked: true,
+                swap_s: 0.002,
             }));
         }
     });
@@ -1524,4 +1527,54 @@ async fn images() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(v["error"]["type"], "exceed_context_size_error");
+}
+
+/// A request that is rejected (too long for the context) must leave the tokenizer's span cache to
+/// the conversation before it: that conversation's next request still finds its spans.
+#[tokio::test]
+async fn rejected_request_keeps_the_span_cache() {
+    let Some(r) = rig(8192, "x") else {
+        return eprintln!("model absent, skipped");
+    };
+    let Some(before) = r.app.prompt_span_counts() else {
+        return eprintln!("no span cache for this tokenizer, skipped");
+    };
+    assert_eq!(before, (0, 0));
+    let turn = |i: usize| format!("Turn {i}: {}", "the quick brown fox jumps. ".repeat(20));
+    let convo: Vec<Value> = (0..12)
+        .map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": turn(i)}))
+        .chain([json!({"role": "user", "content": "go on"})])
+        .collect();
+    let (s, v) = chat(&r, json!({"messages": convo})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (h1, m1) = r.app.prompt_span_counts().unwrap();
+    assert!(h1 == 0 && m1 >= 12, "cold: {h1} hits, {m1} misses");
+    // another conversation, too long for the context: rejected before it reaches the engine
+    let big: Vec<Value> = (100..240)
+        .map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": turn(i)}))
+        .chain([json!({"role": "user", "content": "go on"})])
+        .collect();
+    let (s, v) = chat(&r, json!({"messages": big})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["type"], "exceed_context_size_error");
+    let (h2, m2) = r.app.prompt_span_counts().unwrap();
+    // the first conversation again: every span from the cache
+    let (s, v) = chat(&r, json!({"messages": convo})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (h3, m3) = r.app.prompt_span_counts().unwrap();
+    assert_eq!(m3, m2, "spans tokenized again after the rejected request");
+    assert!(h3 - h2 >= 12);
+    // and an accepted request does replace it
+    let other: Vec<Value> = (200..212)
+        .map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": turn(i)}))
+        .chain([json!({"role": "user", "content": "go on"})])
+        .collect();
+    let (s, _) = chat(&r, json!({"messages": other})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, m4) = r.app.prompt_span_counts().unwrap();
+    let (s, _) = chat(&r, json!({"messages": convo})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, m5) = r.app.prompt_span_counts().unwrap();
+    assert!(m5 - m4 >= 12, "the cache follows the last accepted request");
+    assert_eq!(r.script.lock().unwrap().prompts.len(), 4);
 }

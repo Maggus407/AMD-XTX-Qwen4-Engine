@@ -623,6 +623,35 @@ tok/s on the same card with 8,192-token chunks and the 128 × 256 GEMM (F8 / F16
 and the radiance port run the GDN recurrence in chunks on matrix instructions (F21) — the one prefill kernel
 here that the captures show to be arithmetic and nothing else.
 
+## B13. Sources of the research note of 2026-12-10 (TODO J) **[PAGE; read 2026-12-10, nothing run]**
+
+Read through a fetch tool, partly as summaries. Every number is the author's own.
+
+- **RDNA Boosts PR #444 → r465** (work log entry 261209.007, archived under `archive/worklog/`): five GDN
+  patches, each bit-identical with a switch. (1) the conv's inputs are kept alive until the q / k norms are
+  computed (an allocator fix); (2) conv and the BF16 gate / beta rows in one launch (Q8_0 keeps the old path);
+  (3) the output's gated norm inside the GDN launch, one launch less per layer; (4) the norm + gate kernel
+  takes z at the verify width, three launches less per layer and verify step; (5) `concat_non_cont` splits a
+  row over several blocks, 7.4 → 1.9 µs per GDN layer. Contributor: 125.2 → 128.5 t/s (+2.6 %) on a 7900 XTX,
+  Q4_K_M, `llama-bench`. **The maintainer did not reproduce that**: +1.3 % with MTP-3 on two R9700, plain
+  decode +0.5–0.7 %, inside the spread. Their baseline is llama.cpp's graph. Here: TODO K2 (conv + gated norm
+  are ≈ 2 % of a round; norm + `ssm_out` in one kernel was slower at 2–4 columns).
+- **RDNA Boosts PR #458** (merged 2026-12-09): `indexer-score.cu` lacked the `#pragma clang fp contract(off)`
+  that `rope.cu` had, so the indexer's rotation became FMAs: 1 ULP on ≈ 15 % of the rotated channels, top-k
+  flips in the 10 sparse layers. After the fix the pooled prefill path (`LLAMA_QSA_PREFILL_POOL=1`) equals
+  the chain (mean KLD 0.000310 → 0). The page does not say what the pool caches; a commit message says its
+  speed is nil (5,931.5 against 5,967.3 t/s at 63K) and it stays opt-in. Here: `attn_prep.comp` is contracted
+  too (TODO J3) and it does not matter, because one kernel serves every path.
+- **Sieve, arXiv:2612.11674** (2026-12-07, abstract only; no affiliation, GPU or model named): an append of
+  ≤ 2K tokens to a cached context of 64K–208K reads 5–31 % of it, an entry read is selected by ≈ 11 of the
+  append's queries; the FP8 cache is converted to BF16 either for the union of the selections or for the whole
+  context, chosen per request, inside a persistent attention kernel; bitwise equal to whole-context
+  conversion; 1.43× on append-only steps and 1.32× on average **against whole-context conversion + FlashMLA**.
+  Here the cells are decoded in place and only when selected (`attn_sparse`), so that baseline never existed;
+  the statistics agree with F9's (union 12–15 % of the reads, a block serves 7–9 of 64 queries). What is
+  left of the idea: one decode per round instead of one per query → TODO J1.
+- Not opened: the routing-prediction paper, the Intel offload paper, vLLM #58449 / #66792 (as before).
+
 ---
 
 ## B14. Strata-7900XTX: the pair attention and the GDN prep / scan kernels (TODO D1) **[CODE; read 2026-12-10, nothing run]**

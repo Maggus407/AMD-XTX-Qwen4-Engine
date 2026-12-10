@@ -241,6 +241,8 @@ fn serve(
         // A cold request takes over the decoder. Older parked conversations
         // still own their host buffers and can be resumed by later requests.
         let mut cold = Session::default();
+        let t_req = std::time::Instant::now();
+        let (mut cold_parked, mut cold_park_s) = (false, 0.0);
         let (session, ckpt_every, ckpt_gen, park) = if req.cache_prompt {
             (
                 &mut sess,
@@ -251,15 +253,16 @@ fn serve(
         } else {
             // This request resets the decoder: park the live sequence first so a later
             // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
-            sess.park_live(&mut dec, spec::Config::PARK);
+            let t = Instant::now();
+            cold_parked = sess.park_live(&mut dec, spec::Config::PARK);
+            cold_park_s = t.elapsed().as_secs_f64();
             sess.clear();
             (&mut cold, 0, 0, 0)
         };
-        let t_req = std::time::Instant::now();
         // images: embeddings from the tower (or its cache) before the prompt is fed
         let (rows, image_encoded, image_s) = match (&mut tower, req.images.is_empty()) {
             (_, true) => (Vec::new(), 0, 0.0),
-            (Some(t), false) => match t.rows(&g, &dec, session, &req.images) {
+            (Some(t), false) => match t.rows(&g, &mut dec, &req.images) {
                 Ok(r) => r,
                 Err(e) => {
                     let f = Failure::Internal(e.to_string());
@@ -335,6 +338,9 @@ fn serve(
                     image_n: req.images.len(),
                     image_encoded,
                     image_s,
+                    parked: s.parked || cold_parked,
+                    unparked: s.unparked,
+                    swap_s: s.swap_s + cold_park_s,
                 }));
                 load_s = 0.0;
             }

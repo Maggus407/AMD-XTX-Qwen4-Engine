@@ -95,6 +95,12 @@ pub struct GenStats {
     pub image_n: usize,
     pub image_encoded: usize,
     pub image_s: f64,
+    /// The decoder's sequence was moved to host memory for this request / a parked one was brought
+    /// back, and the seconds of both (part of `total_s`; of `prompt_s` unless the request reset the
+    /// decoder with `cache_prompt: false`).
+    pub parked: bool,
+    pub unparked: bool,
+    pub swap_s: f64,
 }
 
 #[derive(Debug, Clone)]

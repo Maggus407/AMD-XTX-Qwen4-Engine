@@ -4,7 +4,7 @@
 
 use crate::worker::{Failure, ImageInput};
 use engine::decode::Decoder;
-use engine::spec::{ImageCells, Session};
+use engine::spec::ImageCells;
 use engine::vit::{Home, Vit};
 use gpu::{Gpu, Heap};
 use std::sync::Arc;
@@ -78,12 +78,12 @@ impl Tower {
 
     /// The embedding rows of `images`, encoding what the cache does not hold. Returns the rows in order,
     /// how many were encoded and the seconds that took. Encoding overwrites the prefill scratch: a
-    /// sequence that still has state there (a prompt cancelled between two chunks) is given up first.
+    /// sequence that still has state there (a prompt cancelled between two chunks: the hidden row
+    /// its next chunk starts from) gets that state moved out first and goes on as before.
     pub fn rows(
         &mut self,
         g: &Gpu,
-        dec: &Decoder,
-        sess: &mut Session,
+        dec: &mut Decoder,
         images: &[ImageInput],
     ) -> gpu::Result<(Vec<Rows>, usize, f64)> {
         let t = Instant::now();
@@ -96,9 +96,7 @@ impl Tower {
                 self.cache.push(e);
                 continue;
             }
-            if dec.chunk_row_live() {
-                sess.clear();
-            }
+            dec.chunk_row_keep()?;
             let work = dec.prefill_scratch().expect("prefill scratch");
             let rows = Arc::new(self.vit.encode_in(g, &im.px, false, work)?.0);
             encoded += 1;

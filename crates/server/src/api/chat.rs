@@ -107,8 +107,13 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         continues,
         tools,
         call_seed,
+        spans,
         ..
     } = prep;
+    // the request is accepted: its spans are the tokenizer cache of the next one
+    if let Some(s) = spans {
+        s.commit();
+    }
     // a streaming answer shows a tool call while it is written (a long `write_file`)
     let mut text = TextStream::new(thinking, par.stops, tools).incremental(par.stream);
     if continues {

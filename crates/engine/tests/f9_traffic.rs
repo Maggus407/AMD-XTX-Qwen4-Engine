@@ -12,6 +12,10 @@
 //! `cargo test -p engine --release --test f9_traffic -- --ignored --nocapture`
 //!   F9_DEPTH=126000 F9_KIND=real|same|spread   one depth and one kind, one pass: the process then ends on
 //!                                              that chain (for a capture, TODO F28)
+//!   F9_KV=q8|f16|both (default q8)             the cache's format. `f16` holds the same values decoded
+//!                                              (d · q as f16, `KVQ8 = 0`): `q8 − f16` is what the cell
+//!                                              decode inside the kernel costs, less what the doubled
+//!                                              bytes cost (TODO J1)
 
 use engine::attn::{AttnKernels, N_CHUNKS, TOP_BLOCKS};
 use gpu::{Gpu, Heap, Staging};
@@ -23,6 +27,8 @@ const C: u64 = 64;
 const CELLS: u64 = 131072;
 /// Bytes of one plane: Q8_0, 272 B per (cell, kv head).
 const PLANE: u64 = CELLS * 544;
+/// Bytes of one F16 plane: 512 B per (cell, kv head).
+const PLANE16: u64 = CELLS * 1024;
 /// Dispatches per timing chain: one per trunk attention layer, each with its own selections.
 const REPS: usize = 10;
 
@@ -80,7 +86,33 @@ fn sparse_round_by_selection() {
     let dev = g.buffer(Heap::Device, 2 * PLANE).unwrap();
     st.upload(&g, &dev, 0, &cells).unwrap();
     st.flush(&g).unwrap();
+    let kv = std::env::var("F9_KV").unwrap_or_else(|_| "q8".into());
+    assert!(["q8", "f16", "both"].contains(&kv.as_str()), "F9_KV = {kv}");
+    // the same values as f16 [cell][kv head][256], K plane then V plane (TODO J1)
+    let dev16 = (kv != "q8").then(|| {
+        let mut v16 = Vec::with_capacity(2 * PLANE16 as usize);
+        for cell in cells.chunks_exact(272) {
+            for i in 0..256 {
+                let d = quant::f16_to_f32(u16::from_le_bytes([
+                    cell[2 * (i / 32)],
+                    cell[2 * (i / 32) + 1],
+                ]));
+                v16.extend(f32_to_f16(d * cell[16 + i] as i8 as f32).to_le_bytes());
+            }
+        }
+        let b = g.buffer(Heap::Device, 2 * PLANE16).unwrap();
+        st.upload(&g, &b, 0, &v16).unwrap();
+        st.flush(&g).unwrap();
+        b
+    });
     drop(cells);
+    let mut forms = Vec::new();
+    if kv != "f16" {
+        forms.push(("Q8_0", (dev.addr, dev.addr + PLANE, true)));
+    }
+    if let Some(b) = &dev16 {
+        forms.push(("F16", (b.addr, b.addr + PLANE16, false)));
+    }
     let put = |st: &mut Staging, at: u64, b: &[u8]| {
         for (i, piece) in b.chunks(1 << 21).enumerate() {
             st.upload(&g, &ar.buffer, at - base + ((i as u64) << 21), piece)
@@ -106,7 +138,7 @@ fn sparse_round_by_selection() {
         v[0]
     };
     println!(
-        "f9_traffic: attn_sparse (Q8_0), one round of {C} queries, ms per dispatch | per 1,024 tokens \
+        "f9_traffic: attn_sparse, one round of {C} queries, ms per dispatch | per 1,024 tokens \
          (16 rounds × 10 layers); union = distinct blocks of the round"
     );
     let only_depth: Option<u32> = std::env::var("F9_DEPTH").ok().map(|v| v.parse().unwrap());
@@ -117,7 +149,10 @@ fn sparse_round_by_selection() {
             .unwrap_or_else(|| panic!("F9_KIND = {v}"))
     });
     let passes = if only_kind.is_some() { 1 } else { 3 };
-    for depth in [32000u32, 64000, 126000] {
+    for (depth, &(form, planes)) in [32000u32, 64000, 126000]
+        .into_iter()
+        .flat_map(|d| forms.iter().map(move |f| (d, f)))
+    {
         if only_depth.is_some_and(|d| d != depth) {
             continue;
         }
@@ -174,7 +209,7 @@ fn sparse_round_by_selection() {
                         sels[rep],
                         sels[rep] + k as u64 * 4,
                         q,
-                        (dev.addr, dev.addr + PLANE, true),
+                        planes,
                         part,
                         C as u32,
                     );
@@ -190,7 +225,7 @@ fn sparse_round_by_selection() {
             }
             let best = (0..passes).map(|p| ms[p][kind]).fold(f64::MAX, f64::min);
             println!(
-                "depth {depth:>6} {name:<6} union {:>6.0}: {:.3} / {:.3} / {:.3} ms | {:.1} ms",
+                "depth {depth:>6} {form:<4} {name:<6} union {:>6.0}: {:.3} / {:.3} / {:.3} ms | {:.1} ms",
                 unions[kind],
                 ms[0][kind],
                 ms[1][kind],
@@ -211,5 +246,8 @@ fn sparse_round_by_selection() {
     st.destroy(&g);
     ak.destroy(&g);
     g.free(dev);
+    if let Some(b) = dev16 {
+        g.free(b);
+    }
     g.free(ar.buffer);
 }

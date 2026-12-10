@@ -353,7 +353,7 @@ fn prefill_profile() {
     let cn = env("PF_N", 512);
     let ctx = env("PF_CTX", CTX as usize);
     let mtp = env("PF_MTP", 1);
-    assert!(matches!(ctx, 65536 | 131072) && mtp <= 1);
+    assert!(matches!(ctx, 65536 | 131072 | 262144) && mtp <= 1);
     assert!((1..=engine::decode::pf_max() as usize).contains(&cn));
     let chunks = env("PF_CHUNKS", 6);
     assert!(chunks > 0);

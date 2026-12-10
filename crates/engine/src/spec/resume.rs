@@ -3,7 +3,8 @@
 use super::*;
 
 /// Brings the decoder to the longest prefix of `prompt` whose state is still at hand — the live
-/// sequence, one of its checkpoints, or a parked sequence (which is brought back) — and parks the live
+/// sequence, one of its checkpoints, or a parked sequence (which is brought back, or whose prefix
+/// is copied back when the request branches off it early) — and parks the live
 /// sequence first when this request leaves it early and `park` > 0. Returns the number of prompt
 /// tokens whose state is kept (0 = the decoder was reset); `sess` is cleared for the new sequence.
 pub(super) fn resume(
@@ -37,6 +38,18 @@ pub(super) fn resume(
         })
         .max()
         .filter(|&(r, _)| r >= r_live + SWAP_MIN);
+    // A request that leaves the parked sequence before the end of that sequence's own prompt is
+    // another branch of it (a sub-agent on the shared system prompt, an edited history): the
+    // prefix is copied back and the sequence stays parked, so its own continuation still finds
+    // all of it. A request that reaches the end of its prompt continues it: it comes back whole.
+    // Two handed-over sequences cannot both stay (the shelf holds one set of host blocks): the
+    // parked one then comes back whole as before.
+    let stays = best.is_some_and(|(r, used)| {
+        let s = sess.shelf.iter().find(|s| s.used == used).unwrap();
+        common(prompt, &s.seq) + 1 < s.np
+            && s.seq.len() >= r + SWAP_MIN
+            && !(s.p.handed() && sess.fed > 0 && dec.parks_handed(sess.fed as u32))
+    });
     // The live sequence goes to host memory when this request leaves it before the end of its own
     // prompt (not the usual case of a re-rendered answer) and that costs at least SWAP_MIN tokens of
     // state. Its end gets a checkpoint first: a parked sequence resumes at checkpoints only.
@@ -51,14 +64,12 @@ pub(super) fn resume(
             sess.spec.then(|| sess.seq[sess.fed]),
             r_live,
         )?;
-        let bytes = dec.park_size(fed) + u64::from(fed) * 4;
         let keep = best.map(|(_, used)| used);
-        if dec.checkpoint_at(fed) == Some(fed)
-            && sess.make_room(dec, park, bytes, keep, dec.parks_handed(fed))
-        {
-            // the sequence that comes back below: a handed-over one gives its host blocks at once
+        if dec.checkpoint_at(fed) == Some(fed) && sess.make_room(dec, park, fed, keep, stays) {
+            // the sequence that comes back whole below: a handed-over one gives its host blocks
+            // at once
             let next = (sess.shelf.iter_mut())
-                .find(|s| Some(s.used) == keep)
+                .find(|s| Some(s.used) == keep && !stays)
                 .map(|s| &mut s.p);
             match dec.park_for(fed, next) {
                 Ok(p) => {
@@ -66,6 +77,7 @@ pub(super) fn resume(
                     sess.shelf.push(Shelved {
                         seq: sess.seq[..sess.fed].to_vec(),
                         spec: sess.spec,
+                        np: sess.np,
                         p,
                         used: sess.clock,
                     });
@@ -80,8 +92,15 @@ pub(super) fn resume(
     let (same, r_live) = match best {
         Some((resume, used)) => {
             let i = sess.shelf.iter().position(|s| s.used == used).unwrap();
-            let s = sess.shelf.remove(i);
-            dec.unpark_prefix(s.p, resume as u32)?;
+            if stays {
+                // used just now: the last to go when room is needed
+                sess.clock += 1;
+                sess.shelf[i].used = sess.clock;
+                dec.unpark_copy(&sess.shelf[i].p, resume as u32)?;
+            } else {
+                let s = sess.shelf.remove(i);
+                dec.unpark_prefix(s.p, resume as u32)?;
+            }
             st.unparked = true;
             (resume, resume)
         }
@@ -97,7 +116,9 @@ pub(super) fn resume(
     } else {
         // later checkpoints are no prefixes of this prompt (none exist when resuming at the end)
         dec.checkpoint_trim(same as u32, false);
-        if st.parked && !st.unparked {
+        if st.unparked && stays {
+            // the copy left the decoder at the parked checkpoint
+        } else if st.parked && !st.unparked {
             // the live sequence was parked just now: the decoder still holds its cells, the
             // checkpoints went along with it
             dec.restore_from(&sess.shelf.last().unwrap().p, r_live as u32)?;

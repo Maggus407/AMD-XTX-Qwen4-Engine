@@ -71,6 +71,7 @@ impl<'g> Decoder<'g> {
             "ring of {hot} cells"
         );
         let mut attn = AttnKernels::new(gpu)?;
+        (attn.win_score, attn.win_deep) = crate::attn::score_win(ctx);
         let mpos = if vision {
             let mut b = gpu.buffer(Heap::Bar, u64::from(ctx) * 16)?;
             // SAFETY: nothing runs yet
@@ -325,6 +326,7 @@ impl<'g> Decoder<'g> {
             kv_hot: hot,
             hosts,
             host_spare: Vec::new(),
+            park_keep: HOST_KEEP,
             tier: Default::default(),
             kv_slots,
             slotbufs,

@@ -111,10 +111,21 @@ impl<'a> Plan<'a> {
     }
 
     /// A cancelled prompt: the session keeps the cells before `pos` and the token at `pos` (parking a
-    /// speculative sequence can need it for catch-up). Inside an image there is no such token: that
-    /// state is given up.
-    pub(super) fn keep(&self, sess: &mut Session, prompt: &[u32], pos: usize, spec: bool) {
-        if !self.is_image(pos) {
+    /// speculative sequence can need it for catch-up after a window). Inside an image no token
+    /// stands for the cell at `pos` — and none is needed: image cells come from prefill chunks, which
+    /// leave no catch-up behind (`ready`: with speculation the hidden row and the MTP cache are
+    /// level with `pos`, [`Decoder::prefill_ready`]). The cell's identity takes the token's place,
+    /// the retry goes on in the middle of the image, and the checkpoints before it stay usable.
+    /// Only a state that a chunk cannot continue is given up.
+    pub(super) fn keep(
+        &self,
+        sess: &mut Session,
+        prompt: &[u32],
+        pos: usize,
+        spec: bool,
+        ready: bool,
+    ) {
+        if !self.is_image(pos) || !spec || ready {
             sess.seq.extend_from_slice(&self.ident(prompt)[..=pos]);
             (sess.fed, sess.spec, sess.np) = (pos, spec, pos + 1);
         }
@@ -204,6 +215,42 @@ mod tests {
         assert_eq!((r.len(), r[0].0, r[0].1.len()), (1, 0, 5 * 2048));
         assert!(pa.is_image(14) && !pa.is_image(15) && !pa.is_image(2));
         assert!(Plan::new(&prompt, &[]).rows_in(0, 17).is_empty());
+    }
+
+    /// A prompt cancelled inside an image keeps its cells (the checkpoints before the image stay
+    /// usable and the retry goes on where the chunk ended).
+    #[test]
+    fn keep_inside_an_image() {
+        let g = Grid { nx: 4, ny: 3 };
+        let rows = vec![0f32; 12 * 2048];
+        let mut prompt = vec![1, 2, 3];
+        prompt.extend([IMAGE_PAD; 12]);
+        prompt.extend([4, 5]);
+        let im = [ImageCells {
+            at: 3,
+            grid: g,
+            id: 7,
+            rows: &rows,
+        }];
+        let plan = Plan::new(&prompt, &im);
+        let kept = |pos: usize, spec: bool, ready: bool| {
+            let mut sess = Session::default();
+            plan.keep(&mut sess, &prompt, pos, spec, ready);
+            (sess.fed, sess.np, sess.seq.len())
+        };
+        // text: as before, whatever the decoder's state
+        assert_eq!(kept(2, true, false), (2, 3, 3));
+        assert_eq!(kept(16, true, false), (16, 17, 17));
+        // inside the image, after a chunk
+        assert_eq!(kept(9, true, true), (9, 10, 10));
+        assert_eq!(kept(9, false, false), (9, 10, 10));
+        // a state no chunk continues: given up
+        assert_eq!(kept(9, true, false), (0, 0, 0));
+        // what is kept names the image, not the pad token
+        let mut sess = Session::default();
+        plan.keep(&mut sess, &prompt, 9, true, true);
+        assert_eq!(sess.seq[..], plan.ident(&prompt)[..10]);
+        assert!(sess.seq[9] >= IDENT);
     }
 
     /// A video: one grid per frame pair, text between them, `<|video_pad|>` in the cells.

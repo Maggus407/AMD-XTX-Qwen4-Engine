@@ -51,6 +51,16 @@ impl Parked {
     pub fn host_bytes(&self) -> u64 {
         self.host.iter().map(|b| b.size).sum()
     }
+    /// Whether the sequence still holds its host blocks (a handed-over one, outside the moment
+    /// in which the decoder took them for its return).
+    pub(crate) fn holds_host(&self) -> bool {
+        !self.host.is_empty()
+    }
+    /// Host bytes that [`Decoder::unpark_drop`] frees at once: the cell copies and pooled keys
+    /// (the checkpoint buffers go to the decoder's free list first).
+    pub(crate) fn kv_bytes(&self) -> u64 {
+        self.kv.iter().map(|b| b.size).sum()
+    }
     /// Host bytes held, without the host blocks of a handed-over sequence
     /// ([`Parked::host_bytes`]).
     pub fn bytes(&self) -> u64 {

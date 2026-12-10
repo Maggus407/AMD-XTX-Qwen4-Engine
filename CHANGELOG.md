@@ -9,6 +9,22 @@ what changes for someone who uses the engine.
   (`pf_pair_union`, `pf_attn_pair`): cold prefill about 7 % faster (4,874 → 5,199–5,244 prompt tok/s on a
   19.5K prompt, 4,676 → 5,024–5,031 on a 128K prompt). Queries, cells and weights enter these products as
   single f16. `PF_ATTN_PAIR=0` restores the previous kernel.
+- At `--ctx 262144`, decode past about 104K tokens of context reads the attention index once for all
+  columns of a verify window: about 2 % faster at 250K (272 → 277 tok/s), the same output. Shorter
+  sequences and smaller contexts are unchanged. `ATTN_SCORE_WIN=0` restores the previous kernel.
+
+- Sessions (an outside audit, five findings):
+  - a request that shares only the beginning of a parked conversation (a sub-agent on the same system
+    prompt, an edited history) no longer discards the rest of that conversation: going back to it
+    decodes nothing again (11.6K tokens: 17 ms instead of about 2.5 s);
+  - a request cancelled while an image is being decoded keeps what was decoded, and a new image in the
+    next request no longer drops the conversation the decoder holds;
+  - an image prompt that ends within a few dozen tokens of the context size no longer stops the engine
+    after a prefix hit;
+  - when host memory is too short to park a conversation, the conversations already parked stay;
+  - a request that is refused (too long, a bad parameter) no longer empties the tokenizer's cache of
+    the conversation before it.
+- `timings` reports `parked`, `unparked` and `swap_ms`.
 
 ## 0.1.0 (2026-12-10)
 

@@ -37,7 +37,13 @@ pub fn generate_in(
         std::thread::spawn(move || suffix::SuffixIndex::over(p))
     });
     let plan = images::Plan::new(prompt, cfg.images);
-    let start = resume(dec, sess, &mut st, plan.ident(prompt), spec, cfg.park)?;
+    let mut start = resume(dec, sess, &mut st, plan.ident(prompt), spec, cfg.park)?;
+    let ch = Chunks::new(np, dec.ctx as usize);
+    // image cells that no chunk reaches from this start: the prompt is decoded from its beginning
+    if start > 0 && cfg.prefill && (ch.end(start)..np - 1).any(|c| plan.is_image(c)) {
+        dec.reset()?;
+        (start, st.reused) = (0, 0);
+    }
     plan.place(dec, start, np, cfg.prefill);
     // whatever is in the context is likely to be produced again: make it draftable
     for &t in prompt {
@@ -49,11 +55,6 @@ pub fn generate_in(
     // the state committed and the MTP cache level with the sequence for the checkpoint below.
     let mut pos = start;
     let mut last_ck = start;
-    // The chunk at `pos`: everything up to the last prompt token, at most PF_MAX. About 74 ms of a chunk
-    // do not depend on its size (expert and dense weight decode, TODO 7.7), so few large chunks beat many
-    // small, and below CHUNK_MIN tokens the quiet windows are cheaper (≈ 2.3 ms per token).
-    const CHUNK_MIN: usize = 40;
-    let chunk_at = |pos: usize| (np - 1).saturating_sub(pos).min(pf_max() as usize);
     let gather = |pos: usize, n: usize| -> Vec<f32> {
         (pos..pos + n)
             .into_par_iter()
@@ -68,9 +69,8 @@ pub fn generate_in(
     };
     while pos < np - 1 {
         if gone() {
-            // Each completed iteration leaves the decoder at pos. Keep the next
-            // token too, as parking a speculative window can need it for catch-up.
-            plan.keep(sess, prompt, pos, spec);
+            // The decoder stands at pos; the next token is kept too (catch-up when parking).
+            plan.keep(sess, prompt, pos, spec, dec.prefill_ready(pos as u32));
             st.prompt_s = t0.elapsed().as_secs_f64();
             return Ok(Generated {
                 tokens: Vec::new(),
@@ -84,15 +84,15 @@ pub fn generate_in(
         // Prefill chunks first (TODO 7.1), of any size (7.7). A chunk with MTP cells needs the hidden
         // row of the position before it: after a window (a resumed sequence) one quiet step comes first.
         let left = np - 1 - pos;
-        let chunk = chunk_at(pos);
+        let chunk = ch.at(pos);
         let fits = cfg.prefill && dec.prefill_fits(pos as u32, chunk as u32);
-        let (rows, want_chunk) = plan.chunk(pos, chunk, fits, CHUNK_MIN);
+        let (rows, want_chunk) = plan.chunk(pos, chunk, fits, ch.min(pos, chunk));
         if want_chunk && (!spec || dec.prefill_ready(pos as u32)) {
             let ples = match ahead.take() {
                 Some((p, n, v)) if p == pos && n == chunk => v,
                 _ => gather(pos, chunk),
             };
-            let next = (pos + chunk, chunk_at(pos + chunk));
+            let next = (pos + chunk, ch.at(pos + chunk));
             let (r, v) = std::thread::scope(|s| {
                 let h = (next.1 >= CHUNK_MIN).then(|| s.spawn(|| gather(next.0, next.1)));
                 let r =

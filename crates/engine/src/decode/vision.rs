@@ -58,9 +58,24 @@ impl Decoder<'_> {
         self.pf.as_ref().map(|p| &p.buf)
     }
 
-    /// Whether the prefill scratch holds state the next call reads (see [`Decoder::prefill_scratch`]): the
-    /// sequence must then be given up (`Session::clear`) before the scratch is lent.
+    /// Whether the prefill scratch holds state the next call reads (see [`Decoder::prefill_scratch`]):
+    /// [`Decoder::chunk_row_keep`] moves it out before the scratch is lent.
     pub fn chunk_row_live(&self) -> bool {
         matches!(self.h_src, HSrc::Chunk { .. })
+    }
+
+    /// Moves the hidden row of the last prefill chunk out of the prefill scratch into the step's
+    /// final residual, where a plain step leaves it (as [`Decoder::checkpoint`] does): the scratch
+    /// then holds nothing of the sequence and can be lent, and the sequence goes on as before.
+    pub fn chunk_row_keep(&mut self) -> Result<()> {
+        if let HSrc::Chunk { next } = self.h_src {
+            let pf = self.pf.as_ref().unwrap();
+            let sc = &self.scratch.buffer;
+            let src = self.pf_last.1 + (self.pf_last.0 as u64 - 1) * 8192 * 4 - pf.buf.addr;
+            let dst = self.res_final - sc.addr;
+            self.gpu.once(|r| r.copy(&pf.buf, src, sc, dst, 8192 * 4))?;
+            self.h_src = HSrc::Plain { next };
+        }
+        Ok(())
     }
 }

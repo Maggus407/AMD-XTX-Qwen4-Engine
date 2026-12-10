@@ -9,7 +9,7 @@ It exists because a single-purpose engine can be much faster than a general one:
 | | llama.cpp (Vulkan, same machine) | This engine |
 | --- | --- | --- |
 | Decode | 136–147 tok/s | about 300 tok/s |
-| Prefill | about 2,200 tok/s | 3,600–3,850 tok/s |
+| Prefill | about 2,200 tok/s | about 5,000–5,250 tok/s |
 | Model load, warm / cold page cache | — | 1.5 s / 4.4 s |
 
 Development machine, 131072 context, Q8_0 K/V cache, MTP speculation depth 2, 5-seed medians.
@@ -21,8 +21,10 @@ Context sizes: 65536, 131072, or 262144 (the last keeps older K/V history in hos
 **The table above**
 
 - Decode: 305 / 297 / 300 tok/s on three prompts, warm.
-- Prefill: 3,600–3,850 tok/s on prompts of 1.3K to 128K tokens; 4,100–4,350 on prompts up to 20K
-  with `PF_MAX_TOK=2048`. With `--prefill split`, the more exact form: 2,500–2,750.
+- Prefill, cold, with 2,048-token chunks (`PF_MAX_TOK=2048`, as the Qwen Code route runs it): 5,240 tok/s
+  on a 1.3K prompt and 5,242 on 20K (medians of 20 seeds), 5,024–5,031 on 128K. The default 1,024-token
+  chunks are somewhat slower. With `--prefill split`, the more exact form, it was 2,500–2,750 (measured
+  before the latest prefill kernels).
 
 **Full context** (one prompt of that length, then 512 generated tokens; 2 seeds each)
 
@@ -34,13 +36,12 @@ Context sizes: 65536, 131072, or 262144 (the last keeps older K/V history in hos
 | 256K (249,978 tokens) | 262144 | 260 tok/s | 1,926 tok/s | 130 s | not measured |
 
 The prefill and time-to-first-token columns were measured with `--prefill split`. With the default
-since 2026-12-09 (`--prefill f16`), on a 131072 server (1,024-token chunks, cold, medians of 5 seeds):
+(`--prefill f16`) and the current kernels, on a 131072 server (2,048-token chunks, cold):
 
 | Prompt | Prefill | Time to first token |
 | --- | --- | --- |
-| 20K | 3,842 tok/s | 5.1 s |
-| 64K | 3,805 tok/s | 17 s |
-| 128K | 3,800 tok/s | 34 s |
+| 20K (19,505 tokens) | 5,199–5,244 tok/s | about 3.7 s |
+| 128K (127,998 tokens) | 5,024–5,031 tok/s | about 25 s |
 
 Decode speed depends on the text, because it sets how many speculated tokens are accepted: that is
 why the 64K prompt decodes faster than the short ones. A 262144 server is as fast as a 131072 one

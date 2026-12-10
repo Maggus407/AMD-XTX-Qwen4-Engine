@@ -97,9 +97,13 @@ target/release/amd-engine-server --port 8090 --ctx 131072
 curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "amd-engine",
   "messages": [{"role": "user", "content": "Write a haiku about VRAM."}],
-  "max_tokens": 200
+  "max_tokens": 2000
 }'
 ```
+
+The model reasons before it answers: the reasoning comes in `reasoning_content` and counts against
+`max_tokens`, so a small limit can end the reply before any `content` (`finish_reason: "length"`).
+`"chat_template_kwargs": {"enable_thinking": false}` in the request skips the reasoning.
 
 Endpoints: `/v1/chat/completions` (streaming and tool calls), `/v1/models`, `/tokenize`,
 `/apply-template`, `/metrics`. One request at a time. There is no authentication: keep it on

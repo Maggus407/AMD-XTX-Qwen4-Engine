@@ -3258,7 +3258,17 @@ more are accepted unverified.
   **Done 2026-12-10.** Published with `CHANGELOG.md` dating 0.1.0, `actions/cache` v4 → v5 as well (the
   same Node.js 20 warning); CI green on the published commit, then `publish.sh --tag v0.1.0 --push`.
   Issue #1 is answered by the owner, not from here (user, 2026-12-10).
-- [ ] U10 `card` Server start and one `bench-endpoint` run from a clean clone; one start with `--ctx 32768`.
+- [x] U10 `card` Server start and one `bench-endpoint` run from a clean clone; one start with `--ctx 32768`.
+  **Done 2026-12-10** (`bench/results/U10-20261210/`, beside the desktop at 1,907 MiB, clocks pinned): a
+  clone of the tag v0.1.0 from GitHub, `cargo build --release --locked -p server -p cli -p benchrun`,
+  `amd-engine info` finds the model. `--ctx 131072` and the README's benchmark line, rc 0, median decode
+  / prefill tok/s over 5 seeds: copy 298.1 / 4,303, long 314.8 / 4,477, reason 283.1 / 3,529; round
+  median 7.6–8.0 ms. `--ctx 32768` with the README's chat request: loads in 1.42 s, 200 tokens at 297
+  tok/s, no kernel message. Seen on the way: (1) 32768 holds 20,673 MiB against ≈ 21,560 at 131072
+  (weights are 19,555 of it, and 32768 takes the F16 K/V cache where 131072 takes Q8_0), so it leaves
+  ≈ 0.85 GiB more to the desktop, not much more; (2) the README's request with `max_tokens` 200 ends
+  inside the reasoning (`finish_reason: length`, `content` empty): an installer sees no haiku. Neither
+  changed here.
 
 ## X — Later, parked, out of scope
 

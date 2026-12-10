@@ -523,6 +523,106 @@ Related RDNA3 reference points for the predecessor shape (Qwen3.6-35B-A3B, same 
 
 Reading the table: the local Vulkan result with MTP (136–147) is already about what a 4090 gets from llama.cpp-class engines without MTP, and ~60–65 % of Strata-on-4090 with MTP (224). A 4090 has ~1008 GB/s vs the 7900 XTX's 960 GB/s (nominal GDDR6 figures from general knowledge, not re-verified here), so bandwidth does not explain that gap; launch count, router batching, and dense-path kernels do.
 
+
+## B12. The gfx1100 sources of the "Basalt-inspired" proposal (TODO N1) **[PAGE; read 2026-12-10, nothing run]**
+
+Four repositories the proposal of 2026-12-09 names. All four exist and all four are **MIT** (code may be reused
+with attribution; inside them: `radiance`'s chunked GDN kernels and NInfer's head top-k are Apache-2.0). Read
+through a fetch tool, partly as summaries, and only in part — what was not opened is listed per source. Every
+number is the author's own on the author's machine.
+
+### nicejunjie/Strata-rdna3 — Strata for one or two RX 7900 XTX (HIP)
+
+Read: README, `docs/RDNA3_SETTINGS.md`, `docs/AMD_HIP_PERFORMANCE.md`, `src/prefill/wmma_gemm.{h,cu}`,
+`src/kernels/pf_wmma_parity.cpp`. Not read: the decode kernels (persistent routed-expert kernel, fused GDN / QSA
+nodes, split-load GEMV), `src/prefill/gdn_chunk.cu`, `moe_fused_iq.cu`, `docs/DETAILS.md`, `rdna3/README.md`.
+
+- Qwen4-35B-A3B UD-Q4_K_M, "work in progress", 2026-12-08, one / two cards: prefill at 16K 6,994 / 12,426 tok/s;
+  decode English 239.5 / 293.7, Python 342.3 / 404.9 tok/s at 4K (DFlash 2 drafter, 8 tokens deep);
+  `--prefill 8192` on one card, INT8 K/V.
+- Prompt GEMM on WMMA (f16 / bf16 operands, f32 sums; dense weights, not decoded in the kernel):
+  `gemm_wmma_64x64_4w` (4 waves, 64 × 64 block, K step 16, W double-buffered in 4 KB of LDS, the next W tile
+  issued before the four products of the present one); `pfg::kernel` (128 × 256 or 128 × 128 block, BK 32, 8
+  waves, both operands double-buffered in LDS ≈ 61 / 40 KB, "grouped tile order (8 row tiles sweep all column
+  tiles: the weights stream from DRAM once per group)", the next stage "prefetched into named registers (arrays
+  there went to scratch)"); `kernel_bk64` (BK 64, one buffer, 2 barriers per tile). Measured on **gfx1151**, not
+  gfx1100: 30–33 TFLOPS against hipBLASLt's 25–27; BK 64 38.0 → 41.3.
+- `kernel_hcdown`: hyper-connection down (N 320) and inject (N 4) as one bf16 GEMM with an epilogue that splits
+  the columns, the activation read once: 3.60 / 3.77 ms against 6.78 + 1.81 (hipBLASLt, 16K tokens, card not
+  named). A "skinny" bf16 kernel does the GDN alpha + beta pair and the shared-expert gate in one read of X.
+- README, without sources or per-change numbers: "a persistent routed-expert kernel (gate/up, SwiGLU and down
+  in one launch)", "split-load Q8_0 GEMVs" (every weight load issued before the first dot product), "a register
+  top-k for QSA at 262K capacity, split across many CTAs past 96K", "top-k + expert plan in one launch", chunked
+  GDN "on FP16 matrix cores", verify window and drafter replayed as AQL packets instead of graph launches.
+- Negative: static 16K chunks, wider FP16 expert tuning and a 192-slot ring "gave no consistent end-to-end win"
+  (older branch); fewer hardware queues cost the two-card prompt path 27–31 %.
+
+### stew675/llama-cpp-rdna-boosts — patches on llama.cpp for RDNA (HIP)
+
+Read: README, `WORKLOG.md` (six entries of 2026-12-09), part of one archived day and of `patches/README.md`.
+Not read: the archive since 2026-09-11 and the 1.26 MB patch-notes history, where most of the GDN / QSA / MMQ
+numbers are. No GDN speed number and no description of the QSA top-k was found.
+
+- Exactness: clang contracting the indexer's rotation into FMAs moved 15 % of the rotated channels by 1 ULP and
+  flipped borderline top-k blocks (mean KLD +0.004 … +0.006 until fixed). And: "the shape is not
+  bit-reproducible run to run" — two identical processes differ in the last bit, eight runs of 512 tokens gave
+  four texts; unexplained there.
+- Mat-vec for the verify window ("MMQ"): WMMA iu8 for 2–8 columns; Q5_K with 4 values per lane −29 … −36 % µs
+  per call on gfx1100; a two-row band for IQ3 / IQ2 (IQ3_S, 4 columns: 42.1 → 31.8 µs); +2.5 % (depth 2) and
+  +6.5 % (depth 4) MTP decode.
+- qwen4exp hyper-connection: low-rank up + collapse fused, +13.0 % decode at depth 0 on a 7900 XTX (their
+  baseline is llama.cpp's graph); the hc tensors requantised to BF16, +25 % — a file change, not a kernel.
+- Dropped there: a 16-bit hc path that was fast only while it was wrong (+6.1 % → +4.4 % once correct, left off).
+
+### jesdga95/basalt 0.7.2 (tag `v0.7.2`, c696074) — NVIDIA Blackwell, not AMD
+
+Read: release notes 0.7.0–0.7.2, `src/kernels/cuda/head_topk.cu`, `expert_plan.cu`, `expert_tier.hpp`. Not found:
+the attention top-k the notes call the "cluster kernel". Measured on RTX 5090 / 5060 Ti.
+
+- Decode top-k on the cluster kernel at every context (it had fallen to a one-block kernel past ≈ 770K cells):
+  +16 % at 200K, +31 % at 500K, +30 % at 800K tok/s; prompt reads past 262K cells on a partitioned top-k,
+  +9 … 15 %, "Same outputs."
+- `moe_plan`: one block of 256 threads, a thread per expert, counts the (row, slot) pairs per expert, writes the
+  group list and each pair's place on the device, records the first groups of the next window for read-ahead.
+  `moe_sort`: a stable counting sort of a prompt chunk's pairs by expert in three launches. Experts not on the
+  card are computed by a CPU pool and promoted after repeated misses. 800K context: 237 → 329 tok/s.
+- Number formats: int8 tensor-core products (W8A8, an activation scale per 32) for the Q8_0 projections in the
+  prompt path; "exact masked" tensor-core tiles for Q8_0 / Q6_K / Q5_K / Q4_K products above 8 columns; prompt
+  chunks of 8,192 rows; verify windows of 5–8 rows.
+- Head top-k (output head, from NInfer): producers of 64 / 128 rows, a warp merge sort of 64-bit keys (score
+  bits, then inverted id: ties to the lower id), merged with fan-in 32.
+
+### KurrynDev13/Basalt-Ada — Basalt for NVIDIA Ada (RTX 4070 SUPER)
+
+Read: README, `docs/architecture/batching.md`, `docs/changelog/0.5.7.md`. A fork of Basalt, not of Strata. **No
+kernel-level MMQ benchmark was found**: its tables are end-to-end tok/s. (The "75.3 TOP/s
+against 84.8 TFLOP/s" that TODO N quotes for s8 products is hipEngine's, §B8 — a W7900, 4096³.) One formula: R rows that pick k of E experts each
+touch `E (1 − (1 − k / E)^R)` distinct experts a layer.
+
+### Against this engine's records
+
+| Their form | Here |
+| --- | --- |
+| Pair-major expert GEMM, weights decoded in the kernel | built (old 7.2–7.4); the pair tiles loaded ahead: F25 |
+| Top-k in slices + merge past ≈ 96K–262K | built (Q7), exact in 392 cases |
+| Routing, expert plan and sort on the device | built (old 5.3, `pf_moe_sort`); every expert is resident, no miss path |
+| One kernel for gate / up + SwiGLU + down | dropped (old 6.6: 647–673 µs against 577); megakernel not pursued (P) |
+| All weight loads before the first dot product (GEMV) | mixers built (K5); routed mat-vecs: no gain (K11) |
+| hc down + inject as one GEMM | the file's tensor is already fused (`hc_*_down_inject`); the WMMA form is F14 |
+| 128 × 256 blocks, BK 32, double-buffered LDS, grouped tile order | F15 (open) — the same shape Carnelian has |
+| Prompt chunks of 8,192 / 16,384 | F8, F16 (open); 2,048 served |
+| Chunked GDN on matrix instructions | F21 (open); `pf_gdn_delta` is 60 of 448 ms per chunk and 88 % arithmetic (F28) |
+| int8 matrix products for Q8_0 operands (W8A8, scale per 32) | N3 (open); decode: K9 dropped int8 activations |
+| "Skinny" one-wave GEMM for products of < 32 columns (GDN alpha + beta, shared gate), X read once | **in neither list** |
+| No FMA contraction where a selection depends on the last bit | the kernels use `precise` on such sums (L-section fixes); not audited as a rule |
+
+**What N1 changes:** nothing in these sources is a form this engine has neither built, dropped nor already
+planned, except the skinny GEMM — and that one's products are small here (`gemm_f16:router` 6.1 ms, `sh_down`
+2.4 ms of 448). The useful part is the weight they add to boxes that exist: Strata-rdna3 reaches 6,994 prompt
+tok/s on the same card with 8,192-token chunks and the 128 × 256 GEMM (F8 / F16, F15), and both Strata-rdna3
+and the radiance port run the GDN recurrence in chunks on matrix instructions (F21) — the one prefill kernel
+here that the captures show to be arithmetic and nothing else.
+
 ---
 
 # Synthesis — what the references imply for the engine

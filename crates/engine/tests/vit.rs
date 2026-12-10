@@ -113,6 +113,12 @@ fn tower_vs_reference() {
             );
             let d = diff(&got, &want);
             let cos = cosine(&got, &want);
+            // every bit of the embeddings as one number: an image must not change when the tower learns
+            // something else (TODO AV5 compared it before and after the frame-pair patch embedding)
+            let bits = got.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+                (h ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+            println!("{home:?} {name:>9} embeddings {bits:016x}");
             // wall time of whole encodes (host staging + GPU), then one profile
             let mut ms: Vec<f64> = (0..5)
                 .map(|_| {

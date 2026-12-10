@@ -56,6 +56,8 @@ struct Layout {
     wt: u64,
     work: u64,
     px: u64,
+    /// Bytes of one frame's pixels: a second frame of a pair is staged at `px + px_frame`.
+    px_frame: u64,
     add: u64,
     rope: u64,
     emb: u64,
@@ -89,7 +91,8 @@ impl Layout {
             off += bytes.next_multiple_of(gpu::ALIGN);
             at
         };
-        let px = take(np * 256 * 3 * 4);
+        let px_frame = np * 256 * 3 * 4;
+        let px = take(2 * px_frame);
         let add = take(np * W as u64 * 4);
         let rope = take(np * 72 * 4);
         let emb = take(nm * proj as u64 * 4);
@@ -102,6 +105,7 @@ impl Layout {
             wt: if wt == 0 { 0 } else { wt },
             work,
             px,
+            px_frame,
             add,
             rope,
             emb,
@@ -371,11 +375,22 @@ impl Vit {
         px: &Pixels,
         timed: bool,
     ) -> Result<(Vec<f32>, Option<Timings>)> {
+        self.encode_pair(gpu, px, None, timed)
+    }
+
+    /// [`Vit::encode_pair_in`] in the tower's own scratch.
+    pub fn encode_pair(
+        &mut self,
+        gpu: &Gpu,
+        px: &Pixels,
+        second: Option<&Pixels>,
+        timed: bool,
+    ) -> Result<(Vec<f32>, Option<Timings>)> {
         let work = self
             .work
             .take()
-            .expect("tower built without scratch: encode_in");
-        let r = self.encode_in(gpu, px, timed, &work);
+            .expect("tower built without scratch: encode_pair_in");
+        let r = self.encode_pair_in(gpu, px, second, timed, &work);
         self.work = Some(work);
         r
     }
@@ -385,6 +400,21 @@ impl Vit {
         &mut self,
         gpu: &Gpu,
         px: &Pixels,
+        timed: bool,
+        work: &Buffer,
+    ) -> Result<(Vec<f32>, Option<Timings>)> {
+        self.encode_pair_in(gpu, px, None, timed, work)
+    }
+
+    /// One frame pair of a video (TODO AV5, `research/01` §13.4): the first temporal slice of the patch
+    /// embedding on `px`, the second on `second`; the rest of the tower is that of a picture, and so are
+    /// the `[nx · ny][proj]` embeddings. Without a second frame this is [`Vit::encode_in`] — a still
+    /// image, or the odd last frame of a video.
+    pub fn encode_pair_in(
+        &mut self,
+        gpu: &Gpu,
+        px: &Pixels,
+        second: Option<&Pixels>,
         timed: bool,
         work: &Buffer,
     ) -> Result<(Vec<f32>, Option<Timings>)> {
@@ -404,10 +434,19 @@ impl Vit {
             "scratch too small"
         );
         let (n, pw) = self.stage(px);
+        if let Some(b) = second {
+            assert_eq!(
+                (b.w, b.h),
+                (px.w, px.h),
+                "the frames of a pair have one size"
+            );
+            let at = self.lay.px + self.lay.px_frame;
+            floats(&mut self.io, at, b.data.len()).copy_from_slice(&b.data);
+        }
         debug_assert!(x_bytes(n, FF) <= self.lay.qkv - self.lay.t);
         self.wa = work.addr;
         let mut r = gpu.record(timed)?;
-        self.record(&mut r, n, pw, work);
+        self.record(&mut r, n, pw, work, second.is_some());
         let cmds = r.finish()?;
         let t = gpu.run(&cmds)?;
         let len = (n / 4) as usize * self.cfg.proj;

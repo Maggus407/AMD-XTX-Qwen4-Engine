@@ -140,7 +140,8 @@ pub struct Config<'a> {
 
 impl Config<'_> {
     /// Defaults for serving: prompt checkpoints every 1,024 tokens, generation checkpoints every 256,
-    /// up to eight parked sequences within the 10 GiB shelf budget.
+    /// up to eight parked sequences within the 10 GiB shelf budget (and one of them handed over
+    /// with its host blocks, see [`Session`]).
     pub const CKPT_EVERY: usize = 1024;
     pub const CKPT_GEN: usize = 256;
     pub const PARK: usize = 8;

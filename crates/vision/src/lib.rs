@@ -10,6 +10,7 @@ pub use gguf;
 mod config;
 pub mod geom;
 pub mod prep;
+pub mod video;
 pub use config::*;
 
 #[derive(Debug)]
@@ -85,9 +86,15 @@ impl Layout {
     }
     /// The cells of one image (without `<|vision_start|>` / `<|vision_end|>`).
     pub fn image(&mut self, g: Grid) {
+        self.cells(g, IMAGE_PAD);
+    }
+    /// The cells of one grid of embeddings that store `tok`: an image, or one frame pair of a video
+    /// (placed exactly as an image; `tok` is [`IMAGE_PAD`] in llama.cpp's form, [`video::VIDEO_PAD`]
+    /// upstream, `research/01` §13.4).
+    pub fn cells(&mut self, g: Grid, tok: u32) {
         self.images.push((self.toks.len(), g));
         for i in 0..g.tokens() {
-            self.toks.push(IMAGE_PAD);
+            self.toks.push(tok);
             self.pos.push(g.pos(self.next, i));
         }
         self.next += g.advance();

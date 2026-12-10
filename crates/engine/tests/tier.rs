@@ -8,13 +8,17 @@
 //! columns of which a prefix is accepted and the rest are wrong tokens; a checkpoint; 3,000 more
 //! tokens; a restore of the checkpoint (the ring is refilled from host memory), whose next step must
 //! repeat the one taken before; park, another sequence of 5,000 tokens in the same decoder, unpark and
-//! restore. Scenario B (MTP cache): prefill of 5,120 tokens with MTP cells, then drafts of depth 2
+//! restore; then (TODO T5) park again, go on inside the parked sequence from its checkpoint
+//! ([`Decoder::restore_from`]), and bring it back once more. Both sequences are longer than the ring of
+//! 4,096 cells, which hands the host blocks over, and shorter than the one of 8,192, which copies the
+//! cells. Scenario B (MTP cache): prefill of 5,120 tokens with MTP cells, then drafts of depth 2
 //! between plain steps.
 //!
 //! `cargo test -p engine --release --test tier -- --ignored --nocapture`
 
 use engine::decode::{Decoder, pf_max};
-use engine::sample::SampleParams;
+use engine::sample::{N_VOCAB, SampleParams};
+use engine::spec::{Config, Depth, Generated, Session, generate_in};
 use engine::weights::load;
 use gpu::Gpu;
 use std::hash::{Hash, Hasher};
@@ -182,6 +186,37 @@ fn scenario(dec: &mut Decoder, w: &model::Weights, ids: &[u32]) -> Vec<(String, 
     dec.unpark(parked).unwrap();
     dec.restore(pos as u32).unwrap();
     step(dec, &mut rec, pos, "step after unpark");
+    // TODO T5: parked a second time (handed over: onto the spare host blocks), the decoder goes on
+    // inside the parked sequence from the checkpoint at `p1`, then the sequence comes back
+    let at_p1 = rec
+        .iter()
+        .find(|r| r.0 == format!("step at the checkpoint {p1}"));
+    let at_p1 = at_p1.unwrap().1;
+    pos += 1;
+    dec.checkpoint(pos as u32, None).unwrap();
+    let parked = dec.park(pos as u32).unwrap();
+    assert_eq!(
+        parked.handed(),
+        dec.kv_hot().is_some_and(|h| pos as u32 > h)
+    );
+    dec.restore_from(&parked, p1 as u32).unwrap();
+    step(
+        dec,
+        &mut rec,
+        p1,
+        "step at the checkpoint of the parked sequence",
+    );
+    assert_eq!(
+        rec.last().unwrap().1,
+        at_p1,
+        "the step inside the parked sequence differs from the step taken there before"
+    );
+    for q in p1 + 1..p1 + 9 {
+        step(dec, &mut rec, q, "step inside the parked sequence");
+    }
+    dec.unpark(parked).unwrap();
+    dec.restore(pos as u32).unwrap();
+    step(dec, &mut rec, pos, "step after the second unpark");
 
     // ---- B: MTP cache
     dec.reset().unwrap();
@@ -446,5 +481,350 @@ fn slots_equal_plain() {
         "slots: = plain, bit for bit on {} rows, with blocks losing their slots and a cut back below them",
         got.len()
     );
+    dw.free(&g);
+}
+
+/// TODO T5: sessions with sequences longer than the ring (4,096 cells at 65536, Q8_0), which are
+/// parked by handing the host blocks over. Every request must give exactly what a fresh run over its
+/// whole prompt gives (first logits bit for bit, tokens, drafts; prompts through quiet windows, as in
+/// `spec`'s `slots`), must park / unpark as the comment says, and the engine must never hold more
+/// than two sets of host blocks.
+///   A1  conversation A (≈ 4,600 tokens) → 48 tokens
+///   B1  conversation B (≈ 4,400 tokens, nothing shared) → A is handed over, B starts on new blocks
+///   A2  A1's sequence + more → B is handed over and takes A's place on the shelf, A's blocks come
+///       back without a third set (`Decoder::park_for`) and A resumes at its end
+///   S1  a short conversation → A is handed over (B, the older handed-over sequence, leaves the shelf
+///       and its blocks are the ones S runs on)
+///   A3  A2's sequence + more → A comes back at its end; the decoder's blocks become the spare ones
+///   E1  the first 3,000 tokens of A + another text → A is handed over onto the spare blocks and E
+///       starts at A's checkpoint before 3,000 (the prefix's cells are copied host → host)
+///   A4  A3's sequence + more → E is handed over, A comes back
+///
+/// `cargo test -p engine --release --test tier handed_sessions -- --ignored --nocapture`
+#[test]
+#[ignore = "needs the GPU"]
+fn handed_sessions() {
+    const HOT: u32 = 4096;
+    let home = env!("HOME");
+    let mp = Path::new(home).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let w = model::Weights::open(&mp).unwrap();
+    let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
+    let tpl = template::ChatTemplate::from_gguf(&w.model).unwrap();
+    let file =
+        |f: &str| std::fs::read_to_string(Path::new(home).join("Tiel/prompts").join(f)).unwrap();
+    let one = |s: &str| tok.encode(s, true)[0];
+    let eog = [one("<|im_end|>"), one("<|endoftext|>")];
+    let chat = |user: &str| {
+        let msgs = serde_json::json!([{"role": "user", "content": user}]);
+        tok.encode(
+            &tpl.render(&template::normalize_messages(&msgs), None, None, true)
+                .unwrap(),
+            true,
+        )
+    };
+    let more = |text: &str| {
+        tok.encode(
+            &format!(
+                "<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+            ),
+            true,
+        )
+    };
+    let long = file("long.txt");
+    let part = |from: usize, n: usize| -> String { long.chars().skip(from).take(n).collect() };
+    let pa = chat(&part(0, 17_000));
+    let pb = chat(&part(17_000, 18_500));
+    let ps = chat(&file("reason.txt"));
+    let tail = tok.encode(&part(35_500, 9_000), false);
+    assert!(
+        pa.len() > HOT as usize + 200 && pb.len() > HOT as usize + 200 && tail.len() > 1500,
+        "A {} / B {} / tail {} tokens",
+        pa.len(),
+        pb.len(),
+        tail.len()
+    );
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
+    let (eps, rope) = (w.cfg.rms_eps, w.cfg.rope_freq_base as f32);
+    let mut dec = Decoder::with_tier(&g, &dw, CTX, eps, rope, false, true, HOT).unwrap();
+    let set = engine::attn::AttnCache::host_bytes(CTX, true) * 11;
+    let go = |dec: &mut Decoder, sess: &mut Session, ids: &[u32], n: usize, on: bool| {
+        generate_in(
+            &w,
+            dec,
+            sess,
+            ids,
+            None,
+            Config {
+                n,
+                depth: Depth::fixed(1),
+                suffix: None,
+                images: &[],
+                params: SampleParams::greedy(),
+                eog: &eog,
+                tamper: None,
+                first_logits: true,
+                prompt_window: on,
+                prefill: false,
+                ckpt_every: if on { 512 } else { 0 },
+                ckpt_gen: if on { 32 } else { 0 },
+                park: if on { 2 } else { 0 },
+                on_tokens: None,
+                cancel: None,
+                round_log: false,
+            },
+        )
+        .unwrap()
+    };
+    let mut sess = Session::default();
+    // (name, prompt, result, parked / unparked, reused at least, reused at most)
+    type Row = (
+        &'static str,
+        Vec<u32>,
+        Generated,
+        (bool, bool),
+        usize,
+        usize,
+    );
+    let mut rows: Vec<Row> = Vec::new();
+    let mut run = |dec: &mut Decoder,
+                   sess: &mut Session,
+                   name: &'static str,
+                   ids: Vec<u32>,
+                   swap: (bool, bool),
+                   reused: (usize, usize)| {
+        let r = go(dec, sess, &ids, 48, true);
+        // host blocks: the decoder's, and one more set at most (parked or spare)
+        let sets = set + sess.parked_host_bytes() + dec.host_spare_bytes();
+        assert!(
+            sets <= 2 * set,
+            "{name}: {} sets of host blocks",
+            sets / set
+        );
+        println!(
+            "{name}: {} prompt tokens, reused {}, parked {} / unparked {} ({:.1} ms); host blocks parked \
+             {:.0} MiB, spare {:.0} MiB, other parked bytes {:.0} MiB",
+            ids.len(),
+            r.stats.reused,
+            r.stats.parked,
+            r.stats.unparked,
+            1e3 * r.stats.swap_s,
+            sess.parked_host_bytes() as f64 / (1 << 20) as f64,
+            dec.host_spare_bytes() as f64 / (1 << 20) as f64,
+            sess.parked_bytes() as f64 / (1 << 20) as f64
+        );
+        let seq: Vec<u32> = ids.iter().chain(&r.tokens).copied().collect();
+        rows.push((name, ids, r, swap, reused.0, reused.1));
+        seq
+    };
+    let then =
+        |seq: &[u32], text: &str| -> Vec<u32> { seq.iter().copied().chain(more(text)).collect() };
+    let a1 = run(
+        &mut dec,
+        &mut sess,
+        "A1",
+        pa.clone(),
+        (false, false),
+        (0, 0),
+    );
+    run(
+        &mut dec,
+        &mut sess,
+        "B1",
+        pb.clone(),
+        (true, false),
+        (0, 64),
+    );
+    let p = then(&a1, "Summarise that in one sentence.");
+    let a2 = run(
+        &mut dec,
+        &mut sess,
+        "A2",
+        p,
+        (true, true),
+        (a1.len() - 1, a1.len() - 1),
+    );
+    run(
+        &mut dec,
+        &mut sess,
+        "S1",
+        ps.clone(),
+        (true, false),
+        (0, 64),
+    );
+    let p = then(&a2, "Shorter.");
+    let live = ps.len() + 48 >= 1024;
+    let a3 = run(
+        &mut dec,
+        &mut sess,
+        "A3",
+        p,
+        (live, true),
+        (a2.len() - 1, a2.len() - 1),
+    );
+    let mut pe = pa[..3000].to_vec();
+    pe.push((pa[3000] + 1) % N_VOCAB);
+    pe.extend(&tail[..1500]);
+    pe.extend(more("Ignore the text above. Name three prime numbers."));
+    assert!(pe.len() > HOT as usize + 200);
+    run(&mut dec, &mut sess, "E1", pe, (true, false), (2048, 3000));
+    let p = then(&a3, "And in German.");
+    run(
+        &mut dec,
+        &mut sess,
+        "A4",
+        p,
+        (true, true),
+        (a3.len() - 1, a3.len() - 1),
+    );
+    sess.destroy(&mut dec);
+    let mut bad = 0;
+    for (name, ids, r, swap, lo, hi) in &rows {
+        let f = go(
+            &mut dec,
+            &mut Session::default(),
+            ids,
+            r.tokens.len(),
+            false,
+        );
+        let (lr, lf) = (
+            r.first_logits.as_ref().unwrap(),
+            f.first_logits.as_ref().unwrap(),
+        );
+        let dl = (lr.iter().zip(lf))
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let s = &r.stats;
+        let ok = dl == 0
+            && r.tokens == f.tokens
+            && r.drafts == f.drafts
+            && (s.parked, s.unparked) == *swap
+            && (*lo..=*hi).contains(&s.reused);
+        println!(
+            "  {name}: logits differing {dl}, tokens {}, drafts {}, parked / unparked {:?} (want {swap:?}), \
+             reused {} (want {lo} … {hi}) → {}",
+            if r.tokens == f.tokens {
+                "equal"
+            } else {
+                "DIFFER"
+            },
+            if r.drafts == f.drafts {
+                "equal"
+            } else {
+                "DIFFER"
+            },
+            (s.parked, s.unparked),
+            s.reused,
+            if ok { "ok" } else { "FAILED" }
+        );
+        bad += !ok as usize;
+    }
+    dec.destroy();
+    dw.free(&g);
+    assert_eq!(bad, 0, "{bad} requests differ from their fresh runs");
+}
+
+/// TODO T5 at depth: what parking costs when the sequence is far longer than the ring. 262144 with
+/// the default ring; long250k prefilled to `T5_DEPTH` tokens (default 200,000), a checkpoint and a
+/// step there; then twice: park (the first time onto new host blocks, the second onto the spare
+/// ones), another sequence of 2,000 tokens from an empty decoder (what a side query does), unpark,
+/// restore and the step again — the same logits bit for bit, after the ring was refilled from host
+/// memory. Prints the wall time of each part.
+///
+/// `PF_MAX_TOK=512 cargo test -p engine --release --test tier handed_depth -- --ignored --nocapture`
+#[test]
+#[ignore = "needs the GPU"]
+fn handed_depth() {
+    const CTX: u32 = 262144;
+    let depth: usize = std::env::var("T5_DEPTH").map_or(200_000, |v| v.parse().unwrap());
+    let mp = Path::new(env!("HOME")).join("Downloads/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    let w = model::Weights::open(&mp).unwrap();
+    let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/workloads/long250k.txt"),
+    )
+    .unwrap();
+    let ids: Vec<u32> = tok.encode(&text, true);
+    assert!(ids.len() > depth + 1, "prompt too short: {}", ids.len());
+    let other: Vec<u32> = ids[ids.len() - 2001..].to_vec();
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
+    let hot = engine::attn::kv_hot(CTX, true);
+    assert!((hot as usize) < depth, "ring of {hot} cells");
+    let (eps, rope) = (w.cfg.rms_eps, w.cfg.rope_freq_base as f32);
+    let mut dec = Decoder::with_tier(&g, &dw, CTX, eps, rope, false, true, hot).unwrap();
+    let greedy = SampleParams::greedy();
+    let feed = |dec: &mut Decoder, seq: &[u32], to: usize| {
+        let rows = model::ple::rows_for_sequence(&w.cfg, &seq[..to]);
+        let mut pos = 0;
+        while pos < to {
+            let n = (to - pos).min(pf_max() as usize);
+            let pl: Vec<f32> = rows[pos..pos + n]
+                .iter()
+                .flat_map(|r| model::ple::embedding(&w, r))
+                .collect();
+            dec.prefill(&seq[pos..pos + n], pos as u32, &pl, false)
+                .unwrap();
+            pos += n;
+        }
+    };
+    let step = |dec: &mut Decoder, seq: &[u32], p: usize| {
+        let prev = |k: usize| p.checked_sub(k).map(|i| seq[i]);
+        let pl = model::ple::embedding(&w, &model::ple::rows(&w.cfg, seq[p], [prev(1), prev(2)]));
+        dec.step(seq[p], p as u32, &pl, &greedy).unwrap();
+        hash(&dec.logits().unwrap())
+    };
+    let ms = |t: std::time::Instant| 1e3 * t.elapsed().as_secs_f64();
+    let host = || g.held(gpu::Heap::Host).bytes >> 20;
+    dec.reset().unwrap();
+    let t = std::time::Instant::now();
+    feed(&mut dec, &ids, depth);
+    println!(
+        "handed: ring of {hot} cells at {CTX}; prefill to {depth} in {:.1} s; host memory held {} MiB",
+        t.elapsed().as_secs_f64(),
+        host()
+    );
+    dec.checkpoint(depth as u32, None).unwrap();
+    let want = step(&mut dec, &ids, depth);
+    let t = std::time::Instant::now();
+    let again = {
+        dec.restore(depth as u32).unwrap();
+        step(&mut dec, &ids, depth)
+    };
+    println!("handed: restore + step in place {:.1} ms", ms(t));
+    assert_eq!(again, want);
+    for round in ["new host blocks", "the spare host blocks"] {
+        let t = std::time::Instant::now();
+        let parked = dec.park(depth as u32).unwrap();
+        let t_park = ms(t);
+        assert!(parked.handed());
+        let held = (parked.bytes() >> 20, parked.host_bytes() >> 20, host());
+        let t = std::time::Instant::now();
+        dec.reset().unwrap();
+        feed(&mut dec, &other, 2000);
+        step(&mut dec, &other, 2000);
+        let t_other = ms(t);
+        let t = std::time::Instant::now();
+        dec.unpark(parked).unwrap();
+        dec.restore(depth as u32).unwrap();
+        let t_unpark = ms(t);
+        let t = std::time::Instant::now();
+        let got = step(&mut dec, &ids, depth);
+        let t_step = ms(t);
+        println!(
+            "handed: park onto {round} {t_park:.1} ms (parked {} MiB + {} MiB of host blocks, host memory \
+             held {} MiB); the other sequence {t_other:.0} ms; unpark + restore {t_unpark:.1} ms; first step \
+             (ring refill) {t_step:.1} ms; spare {} MiB",
+            held.0,
+            held.1,
+            held.2,
+            dec.host_spare_bytes() >> 20
+        );
+        assert_eq!(got, want, "the step after the unpark differs");
+    }
+    let t = std::time::Instant::now();
+    let got = step(&mut dec, &ids, depth + 1);
+    println!("handed: a step after that {:.1} ms ({got:016x})", ms(t));
+    dec.destroy();
     dw.free(&g);
 }

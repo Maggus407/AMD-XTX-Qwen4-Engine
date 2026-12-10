@@ -22,12 +22,12 @@ plan, frozen here). Tags follow `TODO.md` conventions: `host` = no GPU needed ·
   size-sensitive prefill is — 41.8 s vs 12.7 s at 20K depth when the cache shrank to
   218 slots.
 - [ ] XT4 `card` **Depth-prefill mystery** (carried, parked): XT prefill drops
-  3,150 → 2,286 tok/s from short to 128K (−27 %) while XTX stays flat; residency and
+  3,255 → 2,368 tok/s from short to 128K (−27 %, post-merge) while XTX stays flat; residency and
   tiering ruled out. No prefill profiler exists (`bench.rs`: "no prefill path yet").
   Cheap zero-code first step: `PF_MAX_TOK=4096` probe at depth (F-section item).
-  Biggest remaining TTFT item: 52.6 s at 128K vs 0.63 s short.
+  Biggest remaining TTFT item: 54.1 s at 128K (ctx 262144) vs 0.62 s short.
   External claim to verify before investing: "Avalon" reports 6,258 tok/s prefill on the
-  same GPU (vs our 3,126–3,164 short / 2,286–2,435 at 128K; their cited 2,817 baseline
+  same GPU (vs our 3,110–3,255 short / 2,286–2,435 at 128K; their cited 2,817 baseline
   matches no current measurement). If real, prefill has ~2× kernel-level headroom and the
   P-section's 5–8 % ceiling for compiler/hipBLASLt work is too pessimistic; the
   chunk-size hypothesis tests with the PF_MAX_TOK probe above.
@@ -53,3 +53,15 @@ plan, frozen here). Tags follow `TODO.md` conventions: `host` = no GPU needed ·
 - 300 tok/s is unreachable on the 20 GB card (XT ceiling ~95 TFLOPS vs XTX 122.9;
   realistic all-resident ceiling ~230 tok/s). RGP tracing is banned on this machine (it
   locked the GPU; required a reboot).
+- Upstream sync: merged `26bdcce` (2026-12-10 — fused prefill kernels F13–F15, vision/video) as
+  `58897be`, after LF-normalising the scp'd decode sources (`168c1df`) and passing the new
+  `handed` flag to `Session::make_room` from `park_live()`. Post-merge bench: short +4.6 %
+  prefill / +4.7 % decode (3,254.6 / 181.2), long128k better across the board (2,367.8 /
+  199.2 / TTFT 54.1 s), long250k −2 % (noise). Results:
+  `bench/results/7900xt-58897be-20261209-215412-postmerge.*`.
+- Legacy GPU parity gates (`prefill_vs_steps`, `window_vs_steps`, spec `slots` / `two_turns`)
+  never fit the 20 GiB box — XTX-era harness constants: the 1 GiB load reserve leaves 156 MiB
+  free against 196 MiB needed, and single buffers of 3.99 / 5.74 GB exceed `ARENA_MAX` (2 GiB).
+  Dropped per owner; do not re-litigate. The new upstream kernel gates `hc_upmix` + `i8_gemm`
+  pass on XT. Fixtures provisioned: `~/Tiel/prompts/{long,reason,doc}.txt` copied from
+  `bench/workloads/long128k.txt`.

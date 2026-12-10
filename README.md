@@ -190,12 +190,15 @@ Branch `7900xt-moe-cache-streaming` adapts this engine for a 20 GiB Radeon RX 79
 What was added:
 
 - Dynamic MoE VRAM budgeting ([crates/gpu/src/lib.rs](crates/gpu/src/lib.rs), [crates/engine/src/weights.rs](crates/engine/src/weights.rs), [crates/server/src/engine_worker.rs](crates/server/src/engine_worker.rs)): matches `7900` devices, computes the VRAM reserve from KV cache, prefill scratch, a 900 MiB `MoeCache` target, and `DEVICE_KEEP`, keeps `blk.40` (MTP) and the broadest trunk layers in `Heap::Device`, and spills the sparsest MoE layers (`[15, 19, 20, 24]` at 64K/256K `--kv q8 --mmproj`, or `[15, 19, 20, 24, 27]` at 64K `--kv f16`) to `Heap::Host`.
-- Shared KV-slot and MoE pool ([crates/engine/src/attn/slots.rs](crates/engine/src/attn/slots.rs), [crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [crates/engine/src/decode/tier.rs](crates/engine/src/decode/tier.rs)): for `ctx > 131072`, keeps a 64K hot KV ring in VRAM (`924 MiB` at 256K `--kv q8`) and shares the `187 MiB` `attn_promote` cold-block slot planes with the tail of `MoeCache::pool`. Short prompts (`≤ 63,488` tokens) use all `580` `MoeCache` slots; longer prompts shrink `MoeCache` to `464` slots on demand and restore `580` slots when returning to a short context.
+- Shared KV-slot and MoE pool ([crates/engine/src/attn/slots.rs](crates/engine/src/attn/slots.rs), [crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [crates/engine/src/decode/tier.rs](crates/engine/src/decode/tier.rs)): for `ctx > 65536`, keeps a 64K hot KV ring in VRAM (`924 MiB` at 256K `--kv q8`) plus `4,096` cold-block slots whose `187 MiB` `attn_promote` planes are shared with the tail of `MoeCache::pool`. Short prompts (`≤ 63,488` tokens) use all `580` `MoeCache` slots; longer prompts shrink `MoeCache` to `464` slots on demand and restore `580` slots when returning to a short context.
 - Aged-LFU GPU MoE cache ([crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [kernels/inc/mvr_iq4_xs_walk.glsl](kernels/inc/mvr_iq4_xs_walk.glsl), [kernels/inc/mvr_q4_k_walk.glsl](kernels/inc/mvr_q4_k_walk.glsl)): caches hot experts of spilled layers in `Heap::Device` using `Heap::Bar` `u64[256]` pointer tables, CPU-cached `Heap::Host` `ids_bar` readbacks, reusable DMA commands, and per-layer hit/miss counters.
 - Ring-ahead double-buffered prefill streaming ([crates/engine/src/decode/prefill/run.rs](crates/engine/src/decode/prefill/run.rs), [crates/gpu/src/exec.rs](crates/gpu/src/exec.rs)): borrows `MoeCache::pool` as a 2-slot ring during prefill to overlap `dma_queue` host-to-device transfers with `compute_queue` via Vulkan timeline semaphores.
 - Host PLE optimization ([crates/gguf/src/model.rs](crates/gguf/src/model.rs), [crates/model/src/ple.rs](crates/model/src/ple.rs)): 4-thread parallel prefetch of the 11.5 GB n-gram table and zero-allocation `embedding_into` (`0.06–0.10 ms/round`).
 - Opt-in chunked WMMA GDN (`PF_GDN_WMMA=1`, [kernels/pf_gdn_prep.comp](kernels/pf_gdn_prep.comp), [kernels/pf_gdn_scan.comp](kernels/pf_gdn_scan.comp)): ported from `gdn-wmma.cu`; `pf_gdn_delta.comp` remains the default as it is faster and FP32-exact.
 
+- Park/resume fix ([crates/engine/src/spec/session.rs](crates/engine/src/spec/session.rs), [crates/server/src/engine_worker.rs](crates/server/src/engine_worker.rs)): `Session::park_live()` releases live-session GPU state before the session is cleared, so a warm→cold→warm conversation resumes at 95.4 % KV-cache hit instead of re-prefilling from scratch; checkpoint cadence tightened to every 1,024 tokens / 48 slots.
+- Upstream sync (merge of `26bdcce`, the 2026-12-10 upstream commit): fused prefill kernels (mixer up+mix, expert gate+up+SwiGLU) and dense GEMM forms land on this branch; short-prompt prefill +4.6 % and decode +4.7 % here, long128k better across the board. The new kernel parity gates (`hc_upmix`, `i8_gemm`) pass on the XT card.
+- Known behaviour: after a deep prefill the first ~100 decode rounds pay an expert-DMA cold-start storm (~1–1.5 ms/round) while the `MoeCache` LFU warms up (attributed in `bench/results/B8-20261209-212817/NOTES.md`); a pre-warm fix is parked in `7900xt_todo.md`.
 VRAM and host RAM layout at 256K (`--ctx 262144 --kv q8 --mmproj`):
 
 ```mermaid
@@ -232,14 +235,16 @@ Measured on the 7900 XT (65536 context, `UD-IQ4_XS`, `PF_MAX_TOK=2048 PF_F16=1 P
 
 With dynamic VRAM reserve, `--kv q8`, and sparse-layer spill order, 36/40 trunk layers plus `blk.40` stay resident, `trunk_wait` is 10.00–10.24 ms/round, `ple` on a warm page cache is 7 µs/round, and `--mmproj mmproj-BF16.gguf` runs vision on GPU with weights in `Heap::Host` using 396 MiB of prefill scratch.
 
-Speed with a full context (`bench/workloads/long128k.txt` and `long250k.txt`, 512 generated tokens, `temp=1.0, top_p=0.95, top_k=20, seed=1, cache_prompt=false`, `--kv q8 --spec 2`):
+Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 --mmproj`; `bench/workloads/long128k.txt` and `long250k.txt`, 512 generated tokens, `temp=1.0, top_p=0.95, top_k=20, seed=1, cache_prompt=false`; post-merge tip `58897be`, except the 131072 row measured pre-merge at `8adbda1` — hot-ring config unchanged):
 
 | Workload | Server context | MoeCache | Prefill | Decode | Time to first token |
 | --- | --- | --- | --- | --- | --- |
-| short (1,923 tokens, `--kv q8 --mmproj`, F25) | 262144 | 579 slots (4 layers) | 3,126.0 tok/s | 173.3 tok/s | 0.6 s |
-| long128k (127,998 tokens, `--kv q8`) | 131072 | 437 slots (5 layers, 93.3% hit) | 1,887.6 tok/s | 186.8 tok/s | 67.8 s |
-| long128k (127,998 tokens, `--kv q8 --mmproj`, F6+F25) | 262144 | 463 shared slots (4 layers) | 2,285.6 tok/s | 194.8 tok/s | 56.0 s |
-| long250k (249,978 tokens, `--kv q8 --mmproj`, F6+F25) | 262144 | 463 shared slots (4 layers) | 1,776.1 tok/s | 192.8 tok/s | 140.8 s |
+| short (1,923 tokens) | 262144 | 580 slots (4 layers) | 3,254.6 tok/s | 181.2 tok/s | 0.6 s |
+| long128k (127,998 tokens) | 131072 | hot ring 64K + 4,096 slots (4 layers) | 2,434.6 tok/s | 196.6 tok/s | 52.6 s |
+| long128k (127,998 tokens) | 262144 | 463 shared slots (4 layers) | 2,367.8 tok/s | 199.2 tok/s | 54.1 s |
+| long250k (249,978 tokens) | 262144 | 463 shared slots (4 layers) | 1,734.0 tok/s | 184.1 tok/s | 144.2 s |
+
+Single-run numbers; decode varies ±2–5 % run-to-run on this box.
 
 ## Credits and licence
 

@@ -32,12 +32,25 @@ fn pack_shapes() {
     let g = Gpu::new().unwrap();
     let gm = Gemm::new(&g, false).unwrap();
     let orders: Vec<_> = (0..4u32)
-        .map(|o| g.kernel("pack16_order", kernels::PACK16_ORDER, 32, &[o]).unwrap())
+        .map(|o| {
+            g.kernel("pack16_order", kernels::PACK16_ORDER, 32, &[o])
+                .unwrap()
+        })
         .collect();
     let mut st = Staging::new(&g, 64 << 20).unwrap();
     // (tokens, K): the first two and the last two carry the same bytes
-    let shapes = [(8192u32, 512u32), (1024, 4096), (1024, 2048), (16384, 512), (2048, 4096)];
-    let src_max = shapes.iter().map(|&(n, k)| n as u64 * k as u64 * 4).max().unwrap();
+    let shapes = [
+        (8192u32, 512u32),
+        (1024, 4096),
+        (1024, 2048),
+        (16384, 512),
+        (2048, 4096),
+    ];
+    let src_max = shapes
+        .iter()
+        .map(|&(n, k)| n as u64 * k as u64 * 4)
+        .max()
+        .unwrap();
     let dst_max = shapes.iter().map(|&(n, k)| x_bytes(n, k)).max().unwrap();
     let src = g.buffer(Heap::Device, REGIONS * src_max).unwrap();
     let dst = g.buffer(Heap::Device, REGIONS * dst_max).unwrap();
@@ -45,8 +58,11 @@ fn pack_shapes() {
     let mut s = 1u64;
     let vals: Vec<f32> = (0..src_max / 4)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * if s >> 36 & 15 == 0 { 1e-5 } else { 6.0 }
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0)
+                * if s >> 36 & 15 == 0 { 1e-5 } else { 6.0 }
         })
         .collect();
     for r in 0..REGIONS {
@@ -76,18 +92,44 @@ fn pack_shapes() {
         let bytes = x_bytes(n, k) as usize;
         // one token short of the pad: the zero rows are part of the check
         let nc = n - 1;
-        g.once(|r| gm.record_pack(r, src.addr, k, k, nc, want.addr, 0)).unwrap();
+        g.once(|r| gm.record_pack(r, src.addr, k, k, nc, want.addr, 0))
+            .unwrap();
         let mut a = vec![0u8; bytes];
         g.download(&want, 0, &mut a).unwrap();
-        assert!(a.iter().filter(|&&b| b != 0).count() > bytes / 2, "empty tiles");
+        assert!(
+            a.iter().filter(|&&b| b != 0).count() > bytes / 2,
+            "empty tiles"
+        );
         let rec = |kern: &gpu::Kernel, o: usize, r: &mut gpu::Recorder<'_>, reg: u64, n: u32| {
-            let args = Pack { x: src.addr + reg * src_max, dst: dst.addr + reg * dst_max, stride: k, n, n_pad, kg };
+            let args = Pack {
+                x: src.addr + reg * src_max,
+                dst: dst.addr + reg * dst_max,
+                stride: k,
+                n,
+                n_pad,
+                kg,
+            };
             let threads = n_pad as u64 * kg as u64 / if o == 3 { 4 } else { 1 };
             r.dispatch(kern, [threads.div_ceil(256) as u32, 1, 1], &args);
         };
-        let mut line = format!("{n:>7} {k:>5} {:>6.1} ", (n as u64 * k as u64 * 4) as f64 / 1e6);
-        let t = |f: &dyn Fn(&mut gpu::Recorder<'_>, u64)| format!(" {:>6.1} / {:>6.1}", time(f, 1), time(f, REGIONS));
-        line += &t(&|r, reg| gm.record_pack(r, src.addr + reg * src_max, k, k, n, dst.addr + reg * dst_max, 0));
+        let mut line = format!(
+            "{n:>7} {k:>5} {:>6.1} ",
+            (n as u64 * k as u64 * 4) as f64 / 1e6
+        );
+        let t = |f: &dyn Fn(&mut gpu::Recorder<'_>, u64)| {
+            format!(" {:>6.1} / {:>6.1}", time(f, 1), time(f, REGIONS))
+        };
+        line += &t(&|r, reg| {
+            gm.record_pack(
+                r,
+                src.addr + reg * src_max,
+                k,
+                k,
+                n,
+                dst.addr + reg * dst_max,
+                0,
+            )
+        });
         for (o, kern) in orders.iter().enumerate() {
             g.once(|r| {
                 r.fill(&dst, 0, bytes as u64, 0x3333_3333);

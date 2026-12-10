@@ -192,13 +192,22 @@ impl Prefill {
             (exp_ahead != 0 && std::env::var("PF_EXP_WAHEAD").is_ok_and(|v| v == "1")) as u32;
         // the mixer's up product and last part in one kernel (TODO F14: bit-identical, +2 … +3 % cold prefill
         // at 2,048-token chunks); `PF_HC_FUSE=0` = the two kernels, `WG.TN.TI.XI` = another shape
-        let upmix = match std::env::var("PF_HC_FUSE").as_deref().unwrap_or("256.1.1.1") {
+        let upmix = match std::env::var("PF_HC_FUSE")
+            .as_deref()
+            .unwrap_or("256.1.1.1")
+        {
             "0" => None,
             _ if gemm.split || std::env::var("PF_EXACT").is_ok_and(|v| v == "1") => None,
             v => {
-                let f: Vec<u32> = v.split('.').map(|x| x.parse().unwrap_or(u32::MAX)).collect();
+                let f: Vec<u32> = v
+                    .split('.')
+                    .map(|x| x.parse().unwrap_or(u32::MAX))
+                    .collect();
                 let (wg, tn) = (f[0], f.get(1).copied().unwrap_or(u32::MAX));
-                let (ti, xi) = (f.get(2).copied().unwrap_or(1), f.get(3).copied().unwrap_or(0));
+                let (ti, xi) = (
+                    f.get(2).copied().unwrap_or(1),
+                    f.get(3).copied().unwrap_or(0),
+                );
                 // 16 accumulators and 32 KB of shared memory at most; 4 element tiles spill
                 let ok = wg.is_multiple_of(32)
                     && wg <= 256
@@ -207,10 +216,19 @@ impl Prefill {
                     && xi <= 1
                     && ti * tn <= 4
                     && wg / 32 * ti * tn <= 8;
-                assert!(ok && f.len() <= 4, "PF_HC_FUSE = {v}, expected WG.TN[.TI.XI] (128.1.2.1, 64.2 …)");
+                assert!(
+                    ok && f.len() <= 4,
+                    "PF_HC_FUSE = {v}, expected WG.TN[.TI.XI] (128.1.2.1, 64.2 …)"
+                );
                 // timing experiments only (wrong results): `PF_HC_FUSE_ABL`, see the kernel
-                let abl = std::env::var("PF_HC_FUSE_ABL").map_or(0, |v| v.parse().expect("PF_HC_FUSE_ABL"));
-                let kern = gpu.kernel("pf_hc_upmix", kernels::PF_HC_UPMIX, 32, &[wg, tn, abl, ti, xi])?;
+                let abl = std::env::var("PF_HC_FUSE_ABL")
+                    .map_or(0, |v| v.parse().expect("PF_HC_FUSE_ABL"));
+                let kern = gpu.kernel(
+                    "pf_hc_upmix",
+                    kernels::PF_HC_UPMIX,
+                    32,
+                    &[wg, tn, abl, ti, xi],
+                )?;
                 Some((kern, [wg / 32, tn, ti, xi]))
             }
         };

@@ -254,13 +254,24 @@ fn pf_score_mm() {
                 rec.fill(&ar.buffer, score - base, C * MAXB as u64 * 4, 0xFFFF_FFFF);
                 rec.barrier();
                 AttnKernels::record_score_mm_k(
-                    &mut rec, &ks[i][split], kt, step, tiles[split], pooled, score, blocks, blocks, 64,
+                    &mut rec,
+                    &ks[i][split],
+                    kt,
+                    step,
+                    tiles[split],
+                    pooled,
+                    score,
+                    blocks,
+                    blocks,
+                    64,
                 );
                 rec.barrier_host();
                 g.run(&rec.finish().unwrap()).unwrap();
                 let got = f32s(&read(score, C as usize * blocks as usize));
                 assert!(
-                    got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    got.iter()
+                        .zip(&want)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
                     "KT {kt} split {split}: other bits than KT {SCORE_MM_KT}"
                 );
             }
@@ -283,7 +294,8 @@ fn pf_score_mm() {
                 }
                 min_of(&rec.finish().unwrap(), 9) / reps as f64
             };
-            let old = time(&|r| ak.record_score_grid(r, step, iq, pooled, score, blocks, nv, 64, false));
+            let old =
+                time(&|r| ak.record_score_grid(r, step, iq, pooled, score, blocks, nv, 64, false));
             let mut line = format!(
                 "pass {pass} nv {nv:>5}: attn_score {old:.0} ({:.1})",
                 old * 160.0 / 1e3
@@ -293,7 +305,16 @@ fn pf_score_mm() {
                 for (i, &kt) in kts.iter().enumerate() {
                     let us = time(&|r| {
                         AttnKernels::record_score_mm_k(
-                            r, &ks[i][split], kt, step, tiles[split], pooled, score, blocks, nv, 64,
+                            r,
+                            &ks[i][split],
+                            kt,
+                            step,
+                            tiles[split],
+                            pooled,
+                            score,
+                            blocks,
+                            nv,
+                            64,
                         )
                     });
                     line += &format!(" {kt}: {us:.0} ({:.1})", us * 160.0 / 1e3);

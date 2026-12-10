@@ -67,7 +67,9 @@ fn as_bytes<T>(v: &[T]) -> &[u8] {
 }
 
 fn env_u32(key: &str, default: u32) -> u32 {
-    std::env::var(key).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{key} = {v}")))
+    std::env::var(key).map_or(default, |v| {
+        v.parse().unwrap_or_else(|_| panic!("{key} = {v}"))
+    })
 }
 
 #[test]
@@ -78,27 +80,47 @@ fn gu_vs_three() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
-    assert!(runs.iter().all(|r| r % 16 == 0 && (16..=128).contains(r)), "EXP_RUN {runs:?}");
+    assert!(
+        runs.iter().all(|r| r % 16 == 0 && (16..=128).contains(r)),
+        "EXP_RUN {runs:?}"
+    );
     let (layer, reps) = (env_u32("EXP_LAYER", 20), env_u32("EXP_REPS", 20).max(1));
     let m = Model::open(gguf::locate::model_path()).unwrap();
     let g = Gpu::new().unwrap();
     let gm = Gemm::new(&g, false).unwrap();
     let mut st = Staging::new(&g, 64 << 20).unwrap();
     // the served kernels: single f16, pair tiles one k-step ahead
-    let exp = g.kernel("gemm_exp_iq4_xs", kernels::GEMM_EXP_IQ4_XS, 32, &[0, 1, 0]).unwrap();
-    let pack = g.kernel("swiglu_pack16", kernels::SWIGLU_PACK16, 32, &[]).unwrap();
-    let fused = g.kernel("gemm_expgu_iq4_xs", kernels::GEMM_EXPGU_IQ4_XS, 32, &[]).unwrap();
+    let exp = g
+        .kernel("gemm_exp_iq4_xs", kernels::GEMM_EXP_IQ4_XS, 32, &[0, 1, 0])
+        .unwrap();
+    let pack = g
+        .kernel("swiglu_pack16", kernels::SWIGLU_PACK16, 32, &[])
+        .unwrap();
+    let fused = g
+        .kernel("gemm_expgu_iq4_xs", kernels::GEMM_EXPGU_IQ4_XS, 32, &[])
+        .unwrap();
     let mut wbufs = Vec::new();
     let mut geom = (0u64, 0u64);
     for role in ["gate", "up"] {
         let name = format!("blk.{layer}.ffn_{role}_exps.weight");
-        let t = m.tensor(&name).unwrap_or_else(|| panic!("no tensor {name}"));
-        assert_eq!((t.dims[0] as u32, t.dims[1] as u32, t.dims[2] as u32), (K, FF, EXPERTS));
+        let t = m
+            .tensor(&name)
+            .unwrap_or_else(|| panic!("no tensor {name}"));
+        assert_eq!(
+            (t.dims[0] as u32, t.dims[1] as u32, t.dims[2] as u32),
+            (K, FF, EXPERTS)
+        );
         assert_eq!(t.ty, gguf::GgmlType::IQ4_XS, "{name}");
         let rb = t.ty.row_bytes(K as u64);
         geom = (rb, rb * FF as u64);
-        let b = g.buffer(Heap::Device, (geom.1 * EXPERTS as u64).next_multiple_of(256)).unwrap();
-        st.upload(&g, &b, 0, m.rows(t, 0, EXPERTS as u64 * FF as u64)).unwrap();
+        let b = g
+            .buffer(
+                Heap::Device,
+                (geom.1 * EXPERTS as u64).next_multiple_of(256),
+            )
+            .unwrap();
+        st.upload(&g, &b, 0, m.rows(t, 0, EXPERTS as u64 * FF as u64))
+            .unwrap();
         st.flush(&g).unwrap();
         wbufs.push(b);
     }
@@ -125,8 +147,11 @@ fn gu_vs_three() {
     let h_bytes = x_bytes(max_pairs, FF);
     let (h_ref, h_new) = (buf(h_bytes), buf(h_bytes));
     let items = buf(EXPERTS as u64 * 16);
-    g.once(|r| gm.record_pack_as(r, xbuf.addr, K, K, max_pairs, bbuf.addr, 0, false)).unwrap();
-    println!("layer {layer}, single f16, {reps} submissions; three = gate, up (pair tiles one step ahead), barrier, swiglu_pack16");
+    g.once(|r| gm.record_pack_as(r, xbuf.addr, K, K, max_pairs, bbuf.addr, 0, false))
+        .unwrap();
+    println!(
+        "layer {layer}, single f16, {reps} submissions; three = gate, up (pair tiles one step ahead), barrier, swiglu_pack16"
+    );
     for &run in &runs {
         let pairs = EXPERTS * run;
         assert_eq!(pad(pairs), pairs);
@@ -146,8 +171,16 @@ fn gu_vs_three() {
             b_lo: 0,
         };
         let three = |r: &mut gpu::Recorder<'_>| {
-            r.dispatch(&exp, [EXPERTS, FF / 64, 1], &exp_args(wbufs[0].addr, gbuf.addr));
-            r.dispatch(&exp, [EXPERTS, FF / 64, 1], &exp_args(wbufs[1].addr, ubuf.addr));
+            r.dispatch(
+                &exp,
+                [EXPERTS, FF / 64, 1],
+                &exp_args(wbufs[0].addr, gbuf.addr),
+            );
+            r.dispatch(
+                &exp,
+                [EXPERTS, FF / 64, 1],
+                &exp_args(wbufs[1].addr, ubuf.addr),
+            );
             r.barrier();
             r.dispatch(
                 &pack,
@@ -192,7 +225,11 @@ fn gu_vs_three() {
         .unwrap();
         let n = x_bytes(pairs, FF) as usize;
         let (mut want, mut got) = (vec![0u8; n], vec![0u8; n]);
-        for (i, (a, b)) in want.chunks_mut(32 << 20).zip(got.chunks_mut(32 << 20)).enumerate() {
+        for (i, (a, b)) in want
+            .chunks_mut(32 << 20)
+            .zip(got.chunks_mut(32 << 20))
+            .enumerate()
+        {
             g.download(&h_ref, (i as u64) << 25, a).unwrap();
             g.download(&h_new, (i as u64) << 25, b).unwrap();
         }
@@ -200,26 +237,37 @@ fn gu_vs_three() {
         // with the f16 conversion) and twice in swiglu_pack16: a value may be one f16 step away, no more.
         let (mut differ, mut far) = (0usize, 0usize);
         for (a, b) in want.chunks_exact(2).zip(got.chunks_exact(2)) {
-            let (a, b) = (u16::from_le_bytes([a[0], a[1]]), u16::from_le_bytes([b[0], b[1]]));
+            let (a, b) = (
+                u16::from_le_bytes([a[0], a[1]]),
+                u16::from_le_bytes([b[0], b[1]]),
+            );
             if a != b {
                 differ += 1;
                 far += (a.abs_diff(b) != 1) as usize;
             }
         }
-        let nonzero = want.chunks_exact(2).filter(|a| a[0] != 0 || a[1] != 0).count();
+        let nonzero = want
+            .chunks_exact(2)
+            .filter(|a| a[0] != 0 || a[1] != 0)
+            .count();
         println!(
             "run {run:>3}: {differ} of {} f16 values of h differ ({:.1e}), {far} by more than one step ({nonzero} not zero)",
             n / 2,
             differ as f64 / (n / 2) as f64
         );
         assert!(nonzero > n / 4, "the reference h is empty");
-        assert!(far == 0 && differ * 2000 < n / 2, "run {run}: the fused kernel differs");
+        assert!(
+            far == 0 && differ * 2000 < n / 2,
+            "run {run}: the fused kernel differs"
+        );
         let time = |f: &dyn Fn(&mut gpu::Recorder<'_>)| {
             let mut r = g.record(true).unwrap();
             f(&mut r);
             r.barrier();
             let c = r.finish().unwrap();
-            let mut us: Vec<f64> = (0..reps).map(|_| g.run(&c).unwrap().unwrap().total_us).collect();
+            let mut us: Vec<f64> = (0..reps)
+                .map(|_| g.run(&c).unwrap().unwrap().total_us)
+                .collect();
             us.sort_by(f64::total_cmp);
             (us[us.len() / 2], us[0])
         };
@@ -236,7 +284,10 @@ fn gu_vs_three() {
             f
         );
     }
-    for b in wbufs.into_iter().chain([xbuf, bbuf, gbuf, ubuf, h_ref, h_new, items]) {
+    for b in wbufs
+        .into_iter()
+        .chain([xbuf, bbuf, gbuf, ubuf, h_ref, h_new, items])
+    {
         g.free(b);
     }
     for k in [exp, pack, fused] {

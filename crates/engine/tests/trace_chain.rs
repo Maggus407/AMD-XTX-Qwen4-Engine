@@ -136,10 +136,7 @@ fn mvr_chain() {
         matches!(role.as_str(), "gate_up" | "down"),
         "MVR_ROLE = {role}"
     );
-    let m = Model::open(
-        gguf::locate::model_path(),
-    )
-    .unwrap();
+    let m = Model::open(gguf::locate::model_path()).unwrap();
     let g = Gpu::new().unwrap();
     let mut st = Staging::new(&g, 64 << 20).unwrap();
     let mut mv = MatVec::new(&g).unwrap();
@@ -306,14 +303,29 @@ fn gdn_chunk_chain() {
     let live = env_u32("GDN_LIVE", t as u32);
     let ns = t / 64;
     let g = Gpu::new().unwrap();
-    let seq = g.kernel("pf_gdn_delta", kernels::PF_GDN_DELTA, 32, &[]).unwrap();
+    let seq = g
+        .kernel("pf_gdn_delta", kernels::PF_GDN_DELTA, 32, &[])
+        .unwrap();
     let ck: Vec<gpu::Kernel> = (0..4)
-        .map(|st| g.kernel("xp_gdn_chunk", kernels::XP_GDN_CHUNK, 32, &[st]).unwrap())
+        .map(|st| {
+            g.kernel("xp_gdn_chunk", kernels::XP_GDN_CHUNK, 32, &[st])
+                .unwrap()
+        })
         .collect();
     let mut st = Staging::new(&g, 64 << 20).unwrap();
     let scr_bytes = ns * 2_883_584 + 1_048_576;
     // state (two copies), qkv, ba, dt_bias, a, o (two), scratch
-    let sizes = [32 * 128 * 128 * 4, 32 * 128 * 128 * 4, t * 8192 * 4, t * 64 * 4, 256, 256, t * 4096 * 4, t * 4096 * 4, scr_bytes];
+    let sizes = [
+        32 * 128 * 128 * 4,
+        32 * 128 * 128 * 4,
+        t * 8192 * 4,
+        t * 64 * 4,
+        256,
+        256,
+        t * 4096 * 4,
+        t * 4096 * 4,
+        scr_bytes,
+    ];
     let bufs: Vec<_> = sizes
         .iter()
         .map(|&n| g.buffer(Heap::Device, n.next_multiple_of(256)).unwrap())
@@ -328,7 +340,11 @@ fn gdn_chunk_chain() {
     let s0 = noise(32 * 128 * 128, 3, 0.1, 0.0);
     put(&mut st, &bufs[0], &s0);
     put(&mut st, &bufs[1], &s0);
-    put(&mut st, &bufs[2], &noise((t * 8192) as usize, 12, 0.18, 0.0));
+    put(
+        &mut st,
+        &bufs[2],
+        &noise((t * 8192) as usize, 12, 0.18, 0.0),
+    );
     put(&mut st, &bufs[3], &noise((t * 64) as usize, 13, 2.0, 0.0));
     put(&mut st, &bufs[4], &noise(64, 14, 0.5, 0.0));
     // `GDN_A`: mean of the per-head factor a of the log decay (−0.5: a state that decays by e^-30 or so
@@ -361,7 +377,15 @@ fn gdn_chunk_chain() {
         pad: 0,
     };
     let chunked = |r: &mut gpu::Recorder<'_>| {
-        for (stage, grid) in [[128, 1, 1], [16, ns as u32, 1], [32, ns as u32, 1], [2, 32, 1]].into_iter().enumerate() {
+        for (stage, grid) in [
+            [128, 1, 1],
+            [16, ns as u32, 1],
+            [32, ns as u32, 1],
+            [2, 32, 1],
+        ]
+        .into_iter()
+        .enumerate()
+        {
             r.dispatch(&ck[stage], grid, &cargs);
             r.barrier();
         }
@@ -377,7 +401,9 @@ fn gdn_chunk_chain() {
     let read = |b: &gpu::Buffer, n: u64| -> Vec<f32> {
         let mut raw = vec![0u8; (n * 4) as usize];
         g.download(b, 0, &mut raw).unwrap();
-        raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        raw.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     };
     let rel = |a: &[f32], b: &[f32]| {
         let (mut d, mut n) = (0f64, 0f64);
@@ -388,13 +414,27 @@ fn gdn_chunk_chain() {
         (d / n).sqrt()
     };
     let (os, oc) = (read(&bufs[6], t * 4096), read(&bufs[7], t * 4096));
-    let (ss, sc) = (read(&bufs[0], 32 * 128 * 128), read(&bufs[1], 32 * 128 * 128));
-    assert!(oc.iter().chain(&sc).all(|v| v.is_finite()), "the chunked form wrote something that is not a number");
+    let (ss, sc) = (
+        read(&bufs[0], 32 * 128 * 128),
+        read(&bufs[1], 32 * 128 * 128),
+    );
+    assert!(
+        oc.iter().chain(&sc).all(|v| v.is_finite()),
+        "the chunked form wrote something that is not a number"
+    );
     let lo = (live as usize) * 4096;
     let (eo, es) = (rel(&oc[..lo], &os[..lo]), rel(&sc, &ss));
     // per sub-chunk of 64 tokens: where an error would enter
     let per: Vec<String> = (0..ns.min(4) as usize)
-        .map(|c| format!("{:.1e}", rel(&oc[c * 64 * 4096..(c + 1) * 64 * 4096], &os[c * 64 * 4096..(c + 1) * 64 * 4096])))
+        .map(|c| {
+            format!(
+                "{:.1e}",
+                rel(
+                    &oc[c * 64 * 4096..(c + 1) * 64 * 4096],
+                    &os[c * 64 * 4096..(c + 1) * 64 * 4096]
+                )
+            )
+        })
         .collect();
     println!(
         "gdn_chunk: {t} tokens ({live} live), a = {a_mean}: chunked against sequential, relative L2: outputs {eo:.2e} (first chunks {}), final state {es:.2e}; padding outputs zero: {}",
@@ -419,7 +459,15 @@ fn gdn_chunk_chain() {
         sm * 30.0 / 1e3
     );
     // the stages of the chunked form, each alone
-    for (stage, grid) in [[128, 1, 1], [16, ns as u32, 1], [32, ns as u32, 1], [2, 32, 1]].into_iter().enumerate() {
+    for (stage, grid) in [
+        [128, 1, 1],
+        [16, ns as u32, 1],
+        [32, ns as u32, 1],
+        [2, 32, 1],
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (m, _) = time(&|r| {
             r.dispatch(&ck[stage], grid, &cargs);
             r.barrier();

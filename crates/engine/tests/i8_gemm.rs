@@ -59,7 +59,9 @@ fn upload(g: &Gpu, st: &mut Staging, b: &gpu::Buffer, data: &[u8]) {
 }
 
 fn median(g: &Gpu, c: &gpu::Commands<'_>) -> (f64, f64) {
-    let mut us: Vec<f64> = (0..20).map(|_| g.run(c).unwrap().unwrap().total_us).collect();
+    let mut us: Vec<f64> = (0..20)
+        .map(|_| g.run(c).unwrap().unwrap().total_us)
+        .collect();
     us.sort_by(f64::total_cmp);
     (us[10], us[0])
 }
@@ -69,11 +71,25 @@ fn median(g: &Gpu, c: &gpu::Commands<'_>) -> (f64, f64) {
 fn i8_against_f16() {
     let g = Gpu::new().unwrap();
     let mut st = Staging::new(&g, 64 << 20).unwrap();
-    let ki = g.kernel("xp_gemm_i8", kernels::XP_GEMM_I8, 32, &[256, 4, 4]).unwrap();
-    let kf = g.kernel("gemm_f16", kernels::GEMM_F16, 32, &[256, 4, 4, 0]).unwrap();
+    let ki = g
+        .kernel("xp_gemm_i8", kernels::XP_GEMM_I8, 32, &[256, 4, 4])
+        .unwrap();
+    let kf = g
+        .kernel("gemm_f16", kernels::GEMM_F16, 32, &[256, 4, 4, 0])
+        .unwrap();
     println!(
         "{:>5} {:>5} {:>5} {:>7} | {:>9} {:>9} {:>8} | {:>9} {:>9} {:>8} | {:>6}",
-        "rows", "K", "tokens", "G MAC", "f16 us", "min", "TMAC/s", "i8 us", "min", "TMAC/s", "i8/f16"
+        "rows",
+        "K",
+        "tokens",
+        "G MAC",
+        "f16 us",
+        "min",
+        "TMAC/s",
+        "i8 us",
+        "min",
+        "TMAC/s",
+        "i8/f16"
     );
     // rows × K of the prefill's dense products (qkvz 12288 × 2048, ssm_out 2048 × 4096, a mixer's up
     // 2048 × 256 … here by size class), tokens of one and two served chunks
@@ -98,10 +114,20 @@ fn i8_against_f16() {
                 .collect()
         };
         let (a16, b16) = (to16(&a8), to16(&b8));
-        let bufs: Vec<gpu::Buffer> = [a8.len(), b8.len(), a16.len(), b16.len(), n * m * 4, n * m * 4]
-            .iter()
-            .map(|&bytes| g.buffer(Heap::Device, (bytes as u64).next_multiple_of(256)).unwrap())
-            .collect();
+        let bufs: Vec<gpu::Buffer> = [
+            a8.len(),
+            b8.len(),
+            a16.len(),
+            b16.len(),
+            n * m * 4,
+            n * m * 4,
+        ]
+        .iter()
+        .map(|&bytes| {
+            g.buffer(Heap::Device, (bytes as u64).next_multiple_of(256))
+                .unwrap()
+        })
+        .collect();
         for (b, d) in bufs.iter().zip([&a8, &b8, &a16, &b16]) {
             upload(&g, &mut st, b, d);
         }
@@ -138,22 +164,31 @@ fn i8_against_f16() {
         for s in 0..64usize {
             let (row, tok) = ((s * 977 + 13) % m, (s * 613 + 5) % n);
             let mut cell = [0u8; 4];
-            g.download(&bufs[4], ((tok * m + row) * 4) as u64, &mut cell).unwrap();
+            g.download(&bufs[4], ((tok * m + row) * 4) as u64, &mut cell)
+                .unwrap();
             let got = i32::from_le_bytes(cell);
             let (mut want, mut wf, mut wa) = (0i64, 0f64, 0f64);
             for kk in 0..k {
                 let (x, y) = (a8[at(row, kk, k)] as i8, b8[at(tok, kk, k)] as i8);
                 want += x as i64 * y as i64;
-                let rd = |v: &[u8], i: usize| f16_to_f64(u16::from_le_bytes([v[2 * i], v[2 * i + 1]]));
+                let rd =
+                    |v: &[u8], i: usize| f16_to_f64(u16::from_le_bytes([v[2 * i], v[2 * i + 1]]));
                 let p = rd(&a16, at(row, kk, k)) * rd(&b16, at(tok, kk, k));
                 wf += p;
                 wa += p.abs();
             }
-            assert_eq!(got as i64, want, "{m} × {k} × {n}: s8 product at row {row} token {tok}");
-            g.download(&bufs[5], ((tok * m + row) * 4) as u64, &mut cell).unwrap();
+            assert_eq!(
+                got as i64, want,
+                "{m} × {k} × {n}: s8 product at row {row} token {tok}"
+            );
+            g.download(&bufs[5], ((tok * m + row) * 4) as u64, &mut cell)
+                .unwrap();
             worst = worst.max((f32::from_le_bytes(cell) as f64 - wf).abs() / wa);
         }
-        assert!(worst < 1e-5, "{m} × {k} × {n}: f16 product {worst:e} of Σ|a·b|");
+        assert!(
+            worst < 1e-5,
+            "{m} × {k} × {n}: f16 product {worst:e} of Σ|a·b|"
+        );
         let time = |kern: &gpu::Kernel, args: &dyn Fn(&mut gpu::Recorder<'_>, &gpu::Kernel)| {
             let mut r = g.record(true).unwrap();
             args(&mut r, kern);

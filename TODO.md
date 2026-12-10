@@ -3244,6 +3244,14 @@ more are accepted unverified.
   15.1 fails on `xp_mvr_q4_k_i8.comp` (`GL_EXT_integer_dot_product`), so the job takes Khronos' 16.6.0
   release; README says so. `style` will be red until the 11 unformatted and 9 over-long files (F13,
   F14, F21 work, not section U's) are dealt with. Open: the first run on GitHub after publishing.
+  **First run on GitHub 2026-12-10:** `build-test` green, `style` red at the file-length step on exactly
+  those 9 files (the format step did not run). Dealt with: the 9 split without a change of code — child
+  modules `attn/record/cols.rs`, `decode/ckpt/park.rs`, `decode/prefill/format.rs`, `gemm/mul.rs`,
+  `matvec/reference.rs`, `vit/encode.rs`, the tier tests into `decode/tier/tests.rs`,
+  `tools/sqtt_packets.py` (the walk's output on a saved capture is byte-identical),
+  `tools/tensor-dump/vision-dump-hooks.h` (compiles) — and `cargo fmt --all`. `tools/lint-lines.sh`,
+  `cargo fmt --all --check` and clippy pass; of the tests only the moved tier test was run (another
+  session was building for a card run). Open: publish, and the second run on GitHub.
 - [ ] U9 `host` Publish, tag v0.1.0 (`publish.sh --tag`), answer issue #1.
 - [ ] U10 `card` Server start and one `bench-endpoint` run from a clean clone; one start with `--ctx 32768`.
 

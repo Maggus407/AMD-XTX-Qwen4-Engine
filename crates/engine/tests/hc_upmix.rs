@@ -59,7 +59,9 @@ struct PreArgs {
 unsafe impl Args for PreArgs {}
 
 fn env_u32(key: &str, default: u32) -> u32 {
-    std::env::var(key).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{key} = {v}")))
+    std::env::var(key).map_or(default, |v| {
+        v.parse().unwrap_or_else(|_| panic!("{key} = {v}"))
+    })
 }
 
 fn rnd(seed: u32) -> impl FnMut() -> f32 {
@@ -72,12 +74,16 @@ fn rnd(seed: u32) -> impl FnMut() -> f32 {
 
 fn f32s(n: usize, seed: u32, scale: f32, offset: f32) -> Vec<u8> {
     let mut r = rnd(seed);
-    (0..n).flat_map(|_| (r() * scale + offset).to_le_bytes()).collect()
+    (0..n)
+        .flat_map(|_| (r() * scale + offset).to_le_bytes())
+        .collect()
 }
 
 fn f16s(n: usize, seed: u32, scale: f32) -> Vec<u8> {
     let mut r = rnd(seed);
-    (0..n).flat_map(|_| f32_to_f16(r() * scale).to_le_bytes()).collect()
+    (0..n)
+        .flat_map(|_| f32_to_f16(r() * scale).to_le_bytes())
+        .collect()
 }
 
 fn upload(g: &Gpu, st: &mut Staging, b: &gpu::Buffer, data: &[u8]) {
@@ -105,7 +111,9 @@ fn median(g: &Gpu, reps: u32, f: impl FnOnce(&mut gpu::Recorder<'_>)) -> (f64, f
     f(&mut r);
     r.barrier();
     let c = r.finish().unwrap();
-    let mut us: Vec<f64> = (0..reps.max(1)).map(|_| g.run(&c).unwrap().unwrap().total_us).collect();
+    let mut us: Vec<f64> = (0..reps.max(1))
+        .map(|_| g.run(&c).unwrap().unwrap().total_us)
+        .collect();
     us.sort_by(f64::total_cmp);
     (us[us.len() / 2], us[0])
 }
@@ -131,13 +139,21 @@ fn upmix_vs_pair() {
         })
         .collect();
     let name = |f: [u32; 4]| format!("{}.{}.{}.{}", f[0], f[1], f[2], f[3]);
-    let post = g.kernel("pf_hc_post", kernels::PF_HC_POST, 32, &[]).unwrap();
+    let post = g
+        .kernel("pf_hc_post", kernels::PF_HC_POST, 32, &[])
+        .unwrap();
     let pre = g.kernel("pf_hc_pre", kernels::PF_HC_PRE, 32, &[]).unwrap();
     let fused: Vec<gpu::Kernel> = forms
         .iter()
         .map(|&[wg, tn, ti, xi]| {
             let abl = env_u32("HU_ABL", 0);
-            g.kernel("pf_hc_upmix", kernels::PF_HC_UPMIX, 32, &[wg, tn, abl, ti, xi]).unwrap()
+            g.kernel(
+                "pf_hc_upmix",
+                kernels::PF_HC_UPMIX,
+                32,
+                &[wg, tn, abl, ti, xi],
+            )
+            .unwrap()
         })
         .collect();
     let t = np as usize;
@@ -147,16 +163,33 @@ fn upmix_vs_pair() {
     let res = f32s(t * 8192, 3, 4.0, 0.0);
     let scale = f32s(t * 4, 4, 0.2, 0.6);
     let gamma = f32s(8192, 5, 0.5, 1.0);
-    let buf = |bytes: usize| g.buffer(Heap::Device, (bytes as u64).next_multiple_of(256)).unwrap();
-    let (ba, bb, bres, bscale, bgamma) = (buf(a16.len()), buf(b16.len()), buf(res.len()), buf(scale.len()), buf(gamma.len()));
-    for (b, d) in [(&ba, &a16), (&bb, &b16), (&bres, &res), (&bscale, &scale), (&bgamma, &gamma)] {
+    let buf = |bytes: usize| {
+        g.buffer(Heap::Device, (bytes as u64).next_multiple_of(256))
+            .unwrap()
+    };
+    let (ba, bb, bres, bscale, bgamma) = (
+        buf(a16.len()),
+        buf(b16.len()),
+        buf(res.len()),
+        buf(scale.len()),
+        buf(gamma.len()),
+    );
+    for (b, d) in [
+        (&ba, &a16),
+        (&bb, &b16),
+        (&bres, &res),
+        (&bscale, &scale),
+        (&bgamma, &gamma),
+    ] {
         upload(&g, &mut st, b, d);
     }
     let (m32, m16) = (t * 2048 * 4, t * 2048 * 2);
     let (bg, bm, bm16, bm2, bm16_2) = (buf(t * 8192 * 4), buf(m32), buf(m16), buf(m32), buf(m16));
     // pre's outputs: res_out, xn tiles, scale
     let (bro, bxn, bsc2) = (buf(res.len()), buf(t * 8192 * 2), buf(scale.len()));
-    let rec_up = |r: &mut gpu::Recorder<'_>| gm.record_mul(r, ba.addr, 8192, 256, bb.addr, 0, n, bg.addr, 8192);
+    let rec_up = |r: &mut gpu::Recorder<'_>| {
+        gm.record_mul(r, ba.addr, 8192, 256, bb.addr, 0, n, bg.addr, 8192)
+    };
     let rec_post = |r: &mut gpu::Recorder<'_>, n: u32| {
         r.dispatch(
             &post,
@@ -177,7 +210,11 @@ fn upmix_vs_pair() {
         let (el, tok) = (2048 / (16 * ti), np / (16 * tn));
         r.dispatch(
             &fused[i],
-            if xi != 0 { [el.div_ceil(wg / 32), tok, 1] } else { [tok.div_ceil(wg / 32), el, 1] },
+            if xi != 0 {
+                [el.div_ceil(wg / 32), tok, 1]
+            } else {
+                [tok.div_ceil(wg / 32), el, 1]
+            },
             &UpMixArgs {
                 a: ba.addr,
                 b: bb.addr,
@@ -200,7 +237,11 @@ fn upmix_vs_pair() {
         })
         .unwrap();
         let (want, want16) = (download(&g, &bm, m32), download(&g, &bm16, m16));
-        let sum: f64 = want.chunks_exact(4).take(nn as usize * 2048).map(|c| f32::from_le_bytes(c.try_into().unwrap()).abs() as f64).sum();
+        let sum: f64 = want
+            .chunks_exact(4)
+            .take(nn as usize * 2048)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()).abs() as f64)
+            .sum();
         assert!(sum.is_finite() && sum > 0.0, "the reference mix is empty");
         for i in 0..forms.len() {
             g.once(|r| rec_fused(r, i, nn)).unwrap();
@@ -220,9 +261,13 @@ fn upmix_vs_pair() {
             }
             println!(
                 "bits {} tokens {nn}: mixed {d32} of {} differ (largest {worst:e}), f16 tiles {d16}",
-                name(forms[i]), nn as usize * 2048
+                name(forms[i]),
+                nn as usize * 2048
             );
-            assert!(worst < 1e-5 || env_u32("HU_ABL", 0) != 0, "the fused mix is off");
+            assert!(
+                worst < 1e-5 || env_u32("HU_ABL", 0) != 0,
+                "the fused mix is off"
+            );
         }
     }
     let mac = 8192.0 * 256.0 * np as f64;
@@ -268,12 +313,16 @@ fn upmix_vs_pair() {
         "tokens {n}: up alone {up_us:.0} us ({:.1} TMAC/s), post alone {post_us:.0} us, pre alone (no combine) {pre_us:.0} us",
         mac / 1e6 / up_us
     );
-    println!("pair (up, barrier, post): {:.0} / {:.0} / {:.0} us", p[0], p[1], p[2]);
+    println!(
+        "pair (up, barrier, post): {:.0} / {:.0} / {:.0} us",
+        p[0], p[1], p[2]
+    );
     let mut best = 0;
     for (i, &(med, min)) in row.iter().enumerate() {
         println!(
             "fused {:<10} {med:>7.0} us  min {min:>7.0}  {:>+6.1} % of the pair",
-            name(forms[i]), (med / p[1] - 1.0) * 100.0
+            name(forms[i]),
+            (med / p[1] - 1.0) * 100.0
         );
         if med < row[best].0 {
             best = i;
@@ -281,9 +330,13 @@ fn upmix_vs_pair() {
     }
     println!(
         "best: PF_HC_FUSE={} gain_us={:.1} pair_us={:.1}",
-        name(forms[best]), p[1] - row[best].0, p[1]
+        name(forms[best]),
+        p[1] - row[best].0,
+        p[1]
     );
-    for b in [ba, bb, bres, bscale, bgamma, bg, bm, bm16, bm2, bm16_2, bro, bxn, bsc2] {
+    for b in [
+        ba, bb, bres, bscale, bgamma, bg, bm, bm16, bm2, bm16_2, bro, bxn, bsc2,
+    ] {
         g.free(b);
     }
     for k in fused {

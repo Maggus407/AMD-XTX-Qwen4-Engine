@@ -3235,7 +3235,7 @@ more are accepted unverified.
   most needed and `--help` for the rest, "If it does not start", "Benchmark", "Tests". Not touched: the
   speed tables at the top (they predate F13 / F14 / F25 and still show the llama.cpp column; which
   numbers go there is the owner's choice).
-- [ ] U8 `host` CI — build and host tests on GitHub Actions. Needs a tree that passes `./check.sh`: at
+- [x] U8 `host` CI — build and host tests on GitHub Actions. Needs a tree that passes `./check.sh`: at
   09c50bd `cargo fmt --check` fails on 11 files and `tools/lint-lines.sh` on 9.
   **Written and rehearsed 2026-12-10, not yet run on GitHub.** `.github/workflows/ci.yml`: job
   `build-test` (clippy, `cargo test --workspace --release`) and job `style` (file length, format). The
@@ -3251,7 +3251,9 @@ more are accepted unverified.
   `tools/sqtt_packets.py` (the walk's output on a saved capture is byte-identical),
   `tools/tensor-dump/vision-dump-hooks.h` (compiles) — and `cargo fmt --all`. `tools/lint-lines.sh`,
   `cargo fmt --all --check` and clippy pass; of the tests only the moved tier test was run (another
-  session was building for a card run). Open: publish, and the second run on GitHub.
+  session was building for a card run).
+  **Done 2026-12-10:** published, the second run on GitHub is green in both jobs (`build-test` 2.5 min,
+  `style` 18 s). `actions/checkout` v4 → v5 (the runner warned that v4 targets Node.js 20).
 - [ ] U9 `host` Publish, tag v0.1.0 (`publish.sh --tag`), answer issue #1.
 - [ ] U10 `card` Server start and one `bench-endpoint` run from a clean clone; one start with `--ctx 32768`.
 

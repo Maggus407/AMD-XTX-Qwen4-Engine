@@ -3,7 +3,7 @@
 Measurements and the history of every subsystem are in `TODO.md` and `TODO-history.md`; this file lists
 what changes for someone who uses the engine.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-10)
 
 The first version meant to be installed by others (section U of `TODO.md`, after issue #1).
 

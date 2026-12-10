@@ -22,7 +22,7 @@ jobs:
     name: build, clippy, host tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # The distribution's glslang 15.1 does not know GL_EXT_integer_dot_product (one kernel uses it):
       # the release the kernels are developed with, from Khronos.
       - name: glslang 16.6.0
@@ -50,7 +50,7 @@ jobs:
     name: format, file length
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: file length

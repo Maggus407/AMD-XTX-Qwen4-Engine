@@ -140,11 +140,11 @@ fn serve(
     // Dynamically reserve VRAM for KV caches (10 trunk + 1 MTP), prefill scratch, fixed decoder
     // buffers (~175 MiB), a MoeCache target (shared with KV slot planes when tiered),
     // and DEVICE_KEEP.
-    // For ctx > 131072 without explicit KV_HOT, keep a 64K hot ring in VRAM so short-context
+    // For ctx > 65536 without explicit KV_HOT, keep a 64K hot ring in VRAM so short-context
     // requests use full MoeCache capacity and only pay for KV slot planes above ~64K.
     let hot = if std::env::var_os("KV_HOT").is_some() {
         engine::attn::kv_hot(opt.ctx, opt.kv_q8)
-    } else if opt.ctx > 131072 {
+    } else if opt.ctx > 65536 {
         65536
     } else {
         opt.ctx
@@ -296,6 +296,9 @@ fn serve(
                 spec::Config::PARK,
             )
         } else {
+            // This request resets the decoder: park the live sequence first so a later
+            // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
+            sess.park_live(&mut dec, spec::Config::PARK);
             sess.clear();
             (&mut cold, 0, 0, 0)
         };

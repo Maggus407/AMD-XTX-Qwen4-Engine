@@ -25,12 +25,12 @@ pub const SLOTS_MIN: u32 = 4 * TOP_BLOCKS;
 
 /// Slots per cache for a context of `ctx` cells whose planes on the card hold `hot` cells (`hot` = 0:
 /// the default ring is meant): `KV_SLOTS=n` (a power of two ≥ [`SLOTS_MIN`], or 0 for none), else 4,096
-/// above 131072 (8 × the selection: T0's traces miss ≈ 10 % of the cold blocks there, first in first
+/// above 65536 (8 × the selection: T0's traces miss ≈ 10 % of the cold blocks there, first in first
 /// out as well as least recently used) and none for an untiered cache.
 pub fn kv_slots(ctx: u32, hot: u32) -> u32 {
     let n = match std::env::var("KV_SLOTS") {
         Ok(v) => v.parse().expect("KV_SLOTS: blocks"),
-        Err(_) if ctx > 131072 => 4096,
+        Err(_) if ctx > 65536 => 4096,
         Err(_) => 0,
     };
     if n == 0 || (hot != 0 && hot >= ctx) {

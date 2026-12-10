@@ -1,0 +1,43 @@
+{
+  "commit": "ded7fff",
+  "timestamp": "20261209-190518",
+  "url": "http://127.0.0.1:5805",
+  "results": [
+    {
+      "workload": "short",
+      "prompt_tokens": 1923,
+      "predicted_tokens": 200,
+      "prefill_tok_s": 3162.57,
+      "decode_tok_s": 179.54,
+      "ttft_s": 0.63,
+      "median_round_ms": 10.76,
+      "trunk_wait_us": 10001.6,
+      "ple_us": 6.4,
+      "wall_s": 3.4
+    },
+    {
+      "workload": "long128k",
+      "prompt_tokens": 127998,
+      "predicted_tokens": 512,
+      "prefill_tok_s": 2309.43,
+      "decode_tok_s": 190.71,
+      "ttft_s": 55.45,
+      "median_round_ms": 12.64,
+      "trunk_wait_us": 11580.5,
+      "ple_us": 6.0,
+      "wall_s": 58.13
+    },
+    {
+      "workload": "long250k",
+      "prompt_tokens": 249978,
+      "predicted_tokens": 512,
+      "prefill_tok_s": 1786.61,
+      "decode_tok_s": 180.99,
+      "ttft_s": 139.94,
+      "median_round_ms": 13.92,
+      "trunk_wait_us": 12770.9,
+      "ple_us": 5.7,
+      "wall_s": 142.79
+    }
+  ]
+}

@@ -3,7 +3,7 @@
 use super::*;
 
 /// Checkpoint slots per sequence ([`Decoder::checkpoint`]; 66 MB of host memory each).
-pub const CKPT_SLOTS: usize = 24;
+pub const CKPT_SLOTS: usize = 48;
 /// Host memory left free by checkpoints, parked sequences and the host blocks of a tiered cache.
 pub(super) const HOST_KEEP: u64 = 4 << 30;
 

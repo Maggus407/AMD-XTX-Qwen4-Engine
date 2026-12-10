@@ -88,6 +88,45 @@ impl Session {
         self.np = 0;
     }
 
+    /// Moves the live sequence to host memory before a request that resets the decoder
+    /// (`cache_prompt: false`) loses it: a later request sharing its prefix unparks it instead
+    /// of re-prefilling. Returns whether the sequence was parked; the caller must
+    /// [`Session::clear`] either way, because after the reset the bookkeeping no longer matches
+    /// what the decoder holds.
+    pub fn park_live(&mut self, dec: &mut Decoder, limit: usize) -> bool {
+        let fed = self.fed;
+        let mut st = Stats::default();
+        if fed < SWAP_MIN {
+            return false;
+        }
+        // A parked sequence resumes at checkpoints only, so give its end one first.
+        let mtp_tok = self.spec.then(|| self.seq[fed]);
+        if checkpoint(dec, &mut st, fed, mtp_tok, fed).is_err() {
+            return false;
+        }
+        if dec.checkpoint_at(fed as u32) != Some(fed as u32) {
+            return false; // no host memory for the end checkpoint
+        }
+        let bytes = dec.park_size(fed as u32) + u64::from(fed as u32) * 4;
+        if !self.make_room(dec, limit, bytes, None) {
+            return false;
+        }
+        self.clock += 1;
+        match dec.park(fed as u32) {
+            Ok(p) => {
+                self.shelf.push(Shelved {
+                    seq: self.seq[..fed].to_vec(),
+                    spec: self.spec,
+                    p,
+                    used: self.clock,
+                });
+                true
+            }
+            // No host memory (or another failure): the live sequence is lost as before.
+            Err(_) => false,
+        }
+    }
+
     /// Releases the parked sequences. Call it before the decoder is destroyed.
     pub fn destroy(mut self, dec: &mut Decoder) {
         for s in self.shelf.drain(..) {

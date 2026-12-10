@@ -921,3 +921,120 @@ fn slots() {
     dw.free(&g);
     assert_eq!(bad, 0);
 }
+
+/// A `cache_prompt:false` request must not destroy the live sequence: the worker clears its session
+/// and the cold successor resets the decoder, so without parking first the next request sharing the
+/// prefix re-prefills all of it (observed 2026-12-09: 54,628 tokens destroyed, next request at 0%
+/// hit, ~22 s wasted). Both halves in one run:
+///   old path — `Session::clear()` then a cold request: re-feeding A re-prefills it (reused == 0);
+///   fixed    — `Session::park_live` before the clear: re-feeding A resumes from the parked
+///              sequence instead (unparked, reused past SWAP_MIN = 1,024).
+///
+/// `cargo test -p engine --release --test spec cache_prompt_reset -- --ignored --nocapture`
+#[test]
+#[ignore = "needs the GPU"]
+fn cache_prompt_reset() {
+    let mp = gguf::locate::model_path();
+    let w = model::Weights::open(&mp).unwrap();
+    let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
+    let tpl = template::ChatTemplate::from_gguf(&w.model).unwrap();
+    let one = |s: &str| tok.encode(s, true)[0];
+    let eog = [one("<|im_end|>"), one("<|endofmessage|>")];
+    let chat = |user: &str| {
+        let msgs = serde_json::json!([{"role": "user", "content": user}]);
+        tok.encode(
+            &tpl.render(&template::normalize_messages(&msgs), None, None, true)
+                .unwrap(),
+            true,
+        )
+    };
+    // Past SWAP_MIN (1,024): a live sequence this long is worth parking.
+    let long: String = gguf::locate::prompt("long.txt")
+        .chars()
+        .take(9000)
+        .collect();
+    let prompt_a = chat(&long);
+    let prompt_b = chat(&gguf::locate::prompt("reason.txt"));
+    assert!(
+        prompt_a.len() > 1024,
+        "{} prompt tokens: past SWAP_MIN",
+        prompt_a.len()
+    );
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
+    let mut dec = Decoder::new(
+        &g,
+        &dw,
+        CTX,
+        w.cfg.rms_eps,
+        w.cfg.rope_freq_base as f32,
+        false,
+    )
+    .unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let go = |dec: &mut Decoder, sess: &mut Session, ids: &[u32]| {
+        generate_in(
+            &w,
+            dec,
+            sess,
+            ids,
+            None,
+            Config {
+                n: 2,
+                depth: Depth::fixed(0),
+                suffix: None,
+                images: &[],
+                params: SampleParams::greedy(),
+                eog: &eog,
+                tamper: None,
+                first_logits: false,
+                prompt_window: true,
+                prefill: false,
+                ckpt_every: 512,
+                ckpt_gen: 0,
+                park: 2,
+                on_tokens: None,
+                cancel: Some(&cancel),
+                round_log: false,
+            },
+        )
+        .unwrap()
+    };
+
+    // The old path: A feeds the live sequence; a cache_prompt:false request clears the session and
+    // its cold successor resets the decoder; re-feeding A finds nothing left to resume.
+    let mut sess = Session::default();
+    go(&mut dec, &mut sess, &prompt_a);
+    sess.clear();
+    go(&mut dec, &mut Session::default(), &prompt_b);
+    let r_old = go(&mut dec, &mut sess, &prompt_a);
+    assert_eq!(
+        r_old.stats.reused, 0,
+        "the clear + reset destroyed the live sequence: A re-prefilled from scratch"
+    );
+    assert!(!r_old.stats.unparked);
+
+    // The fix: park the live sequence before the clear. The cold request still resets the decoder,
+    // but re-feeding A resumes from the parked sequence instead of re-prefilling.
+    let mut sess2 = Session::default();
+    go(&mut dec, &mut sess2, &prompt_a);
+    assert!(
+        sess2.park_live(&mut dec, Config::PARK),
+        "parking the live sequence failed"
+    );
+    sess2.clear();
+    go(&mut dec, &mut Session::default(), &prompt_b);
+    let r_new = go(&mut dec, &mut sess2, &prompt_a);
+    assert!(r_new.stats.unparked, "the parked sequence was not resumed");
+    assert!(
+        r_new.stats.reused >= 1024,
+        "resumed at {} of {} prompt tokens",
+        r_new.stats.reused,
+        prompt_a.len()
+    );
+
+    sess.destroy(&mut dec);
+    sess2.destroy(&mut dec);
+    dec.destroy();
+    dw.free(&g);
+}

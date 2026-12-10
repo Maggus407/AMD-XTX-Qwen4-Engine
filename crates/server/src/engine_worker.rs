@@ -249,6 +249,9 @@ fn serve(
                 spec::Config::PARK,
             )
         } else {
+            // This request resets the decoder: park the live sequence first so a later
+            // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
+            sess.park_live(&mut dec, spec::Config::PARK);
             sess.clear();
             (&mut cold, 0, 0, 0)
         };

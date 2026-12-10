@@ -17,3 +17,4 @@ bench/results/*/*.rgp
 .claude/worktrees/
 .claude/*.patch
 tools/tensor-dump/vision-dump
+tools/tensor-dump/dflash-dump

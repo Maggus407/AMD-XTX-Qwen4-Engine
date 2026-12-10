@@ -5,6 +5,8 @@
 //! Model: `AMD_ENGINE_MODEL` if set (and nothing else then), otherwise the first that exists of
 //! `./models/`, `$XDG_DATA_HOME/amd-engine/` (`~/.local/share/amd-engine/`) and `~/Downloads/`.
 //! Projector: `AMD_MMPROJ` if set, otherwise beside the model, then the same directories.
+//! DFlash2 drafter (optional): `AMD_DFLASH` if set, otherwise beside the model or in the same directories,
+//! directly or under `Qwen4-35B-A3B-dflash2-unsloth/`.
 //! Reference build of llama.cpp (parity tests only): `AMD_ENGINE_LLAMA_REF`, otherwise
 //! `~/llama.cpp-qwen4/build-ref`.
 //! Prompts: `AMD_ENGINE_WORKLOADS` if set, then `./bench/workloads/`, then `bench/workloads/` of the
@@ -108,6 +110,29 @@ pub fn mmproj_path() -> PathBuf {
         );
         all.into_iter().next().unwrap()
     })
+}
+
+/// File names of the DFlash2 drafter (Unsloth's GGUF conversions of RadixArk's drafter; TODO DF).
+pub const DFLASH_FILES: [&str; 2] = [
+    "dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+    "dflash-Qwen4-35B-A3B-Q8_0.gguf",
+];
+/// Directory the drafter files were downloaded into, beside the model.
+pub const DFLASH_DIR: &str = "Qwen4-35B-A3B-dflash2-unsloth";
+
+/// The DFlash2 drafter file `name` (one of [`DFLASH_FILES`]): `AMD_DFLASH` if set, otherwise the first
+/// that exists of `<dir>/<name>` and `<dir>/Qwen4-35B-A3B-dflash2-unsloth/<name>` over the model's
+/// directory and the data directories.
+pub fn dflash(name: &str) -> Option<PathBuf> {
+    if let Some(p) = env_path("AMD_DFLASH") {
+        return p.is_file().then_some(p);
+    }
+    let beside = model().and_then(|m| Some(m.parent()?.to_path_buf()));
+    beside
+        .into_iter()
+        .chain(data_dirs())
+        .flat_map(|d| [d.join(name), d.join(DFLASH_DIR).join(name)])
+        .find(|p| p.is_file())
 }
 
 /// The CPU-only llama.cpp build some parity tests compare against (its `bin/` holds `llama-tokenize`,

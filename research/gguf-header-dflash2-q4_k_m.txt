@@ -1,0 +1,71 @@
+# /home/user/Downloads/Qwen4-35B-A3B-dflash2-unsloth/dflash-Qwen4-35B-A3B-Q4_K_M.gguf
+version=3 tensors=81 kv=46
+general.architecture = 'dflash'
+general.type = 'model'
+general.name = 'Df2_Hf'
+general.size_label = '395M'
+general.license = 'apache-2.0'
+general.base_model.count = 1
+general.base_model.0.name = 'Qwen4 35B A3B'
+general.base_model.0.organization = 'Qwen'
+general.base_model.0.repo_url = 'https://huggingface.co/Qwen/Qwen4-35B-A3B'
+general.tags = ['speculative-decoding', 'dflash2', 'qwen4', 'text-generation']
+dflash.block_count = 5
+dflash.context_length = 1048576
+dflash.embedding_length = 2048
+dflash.feed_forward_length = 6144
+dflash.attention.head_count = 16
+dflash.attention.head_count_kv = 2
+dflash.rope.freq_base = 10000000.0
+dflash.attention.layer_norm_rms_epsilon = 9.999999974752427e-07
+dflash.attention.key_length = 128
+dflash.attention.value_length = 128
+dflash.rope.dimension_count = 128
+dflash.block_size = 8
+dflash.conv_kernel_size = 2
+dflash.conv_group_size = 16
+dflash.selector_rank = 256
+dflash.selector_top_k = 16
+dflash.logit_scale = 1.0
+dflash.target_layers = [20, 24, 28, 32, 36]
+dflash.attention.sliding_window = 2048
+dflash.attention.sliding_window_pattern = [True, True, True, True, True]
+dflash.attention.causal = True
+dflash.rope.dimension_sections = [64, 0, 0, 0]
+tokenizer.ggml.model = 'gpt2'
+tokenizer.ggml.pre = 'qwen35'
+tokenizer.ggml.tokens = '<array x248320 first=[\'!\', \'"\', \'#\', \'$\', \'%\']>'
+tokenizer.ggml.token_type = '<array i x248320 first=[1, 1, 1, 1, 1, 1, 1, 1]>'
+tokenizer.ggml.merges = "<array x247587 first=['Ġ Ġ', 'ĠĠ ĠĠ', 'i n', 'Ġ t', 'ĠĠĠĠ ĠĠĠĠ']>"
+tokenizer.ggml.eos_token_id = 248046
+tokenizer.ggml.padding_token_id = 248044
+tokenizer.ggml.add_bos_token = False
+tokenizer.ggml.add_eos_token = False
+tokenizer.chat_template = "{#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:\n    - tool-result ordering is limited to text-only runs with explicit tool_call_id.\n      Media runs keep input order: HF collects media before rendering this template.\n      Missing/null tool_call_id never falls back to...
+tokenizer.ggml.clean_spaces = False
+tokenizer.ggml.mask_token_id = 248077
+general.quantization_version = 2
+general.file_type = 15
+types: {'F32': 32, 'Q4_K': 45, 'Q6_K': 4}
+  enc.output_norm.weight [2048] F32
+  fc.weight [10240, 2048] Q4_K
+  output_norm.weight [2048] F32
+  selector_hidden.weight [2048, 256] Q4_K
+  selector_predecessor.weight [256, 248320] Q4_K
+  selector_successor.weight [256, 248320] Q4_K
+  blk.0.attn_conv_base [2048, 2, 2] F32
+  blk.0.attn_conv_proj.weight [2048, 512] Q4_K
+  blk.0.attn_k.weight [2048, 256] Q4_K
+  blk.0.attn_k_norm.weight [128] F32
+  blk.0.attn_norm.weight [2048] F32
+  blk.0.attn_output.weight [2048, 2048] Q4_K
+  blk.0.attn_q.weight [2048, 2048] Q4_K
+  blk.0.attn_q_norm.weight [128] F32
+  blk.0.attn_v.weight [2048, 256] Q4_K
+  blk.0.ffn_conv_base [2048, 2, 2] F32
+  blk.0.ffn_conv_proj.weight [2048, 512] Q4_K
+  blk.0.ffn_down.weight [6144, 2048] Q4_K
+  blk.0.ffn_gate.weight [2048, 6144] Q4_K
+  blk.0.ffn_norm.weight [2048] F32
+  blk.0.ffn_up.weight [2048, 6144] Q4_K
+pattern counts: {'blk.N.attn_conv_base': 5, 'blk.N.attn_conv_proj.weight': 5, 'blk.N.attn_k.weight': 5, 'blk.N.attn_k_norm.weight': 5, 'blk.N.attn_norm.weight': 5, 'blk.N.attn_output.weight': 5, 'blk.N.attn_q.weight': 5, 'blk.N.attn_q_norm.weight': 5, 'blk.N.attn_v.weight': 5, 'blk.N.ffn_conv_base': 5, 'blk.N.ffn_conv_proj.weight': 5, 'blk.N.ffn_down.weight': 5, 'blk.N.ffn_gate.weight': 5, 'blk.N.ffn_norm.weight': 5, 'blk.N.ffn_up.weight': 5}

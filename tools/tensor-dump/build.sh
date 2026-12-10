@@ -11,6 +11,11 @@ clang++ -O2 -std=c++17 -Wno-deprecated-declarations \
   -I"$L/include" -I"$L/ggml/include" mtp-dump.cpp \
   -L"$L/build-ref/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$L/build-ref/bin" \
   -o mtp-dump
+# the DFlash2 drafter oracle (TODO DF1)
+clang++ -O2 -std=c++17 -Wno-deprecated-declarations \
+  -I"$L/include" -I"$L/ggml/include" dflash-dump.cpp \
+  -L"$L/build-ref/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$L/build-ref/bin" \
+  -o dflash-dump
 # the same tool against the Vulkan build (the server's libraries, read-only use): logits of the GPU backend
 clang++ -O2 -std=c++17 -Wno-deprecated-declarations \
   -I"$L/include" -I"$L/ggml/include" tensor-dump.cpp \

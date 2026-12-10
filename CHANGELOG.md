@@ -25,6 +25,13 @@ what changes for someone who uses the engine.
   - a request that is refused (too long, a bad parameter) no longer empties the tokenizer's cache of
     the conversation before it.
 - `timings` reports `parked`, `unparked` and `swap_ms`.
+- DFlash2 (the external block drafter, Unsloth's GGUF files of 2026-12-09) was measured again and is not
+  used: on this engine's output it confirms 1.1–2.0 of its 7 proposals per round at temperature 1, and no
+  way of mixing it with the built-in MTP drafts comes out ahead (`bench/DFLASH2-FINDINGS.md`). The engine
+  and the server do not read a drafter file; serving is unchanged. New for whoever wants to repeat the
+  measurement: a CPU reference of the drafter with a parity test against llama.cpp
+  (`cargo test -p reference --release --test dflash`), `examples/dflash_taps`, `examples/dflash_replay`
+  and `tools/dflash-project.py`.
 
 ## 0.1.0 (2026-12-10)
 

@@ -108,6 +108,8 @@ benchmarks or memory spill.
   One exception by the user's decision (2026-12-07, M1): the MTP block of shard 1 is Qwen's update of that
   day (shard 1 SHA-256 `9ac1d6d2…bd1832`; the original `513d029c…` is kept in
   `~/Downloads/Qwen4-35B-A3B-mtp-20261204/`, loadable through `AMD_ENGINE_MODEL`).
+  Second exception (2026-12-10, section DF): Unsloth's DFlash2 drafter GGUFs as an optional second draft
+  source beside MTP, in `~/Downloads/Qwen4-35B-A3B-dflash2-unsloth/`.
 - Every risky change gets a switch and keeps the plain path. No grid-wide spin barrier between workgroups
   (guide p.7).
 - Benchmarks: `bench/PROTOCOL.md`; compare only against the frozen baseline, same prompts and seeds. Since
@@ -280,6 +282,125 @@ image_prompt` — all passed.
   in `Plan::chunk` — SA3 confirmed for a start inside the context's last 63 cells; further back the old
   code could also run a window over image cells unnoticed, which the cut chunks now rule out.
   `image_near_limit` on the fixed tree with its corrected assertion: passed.
+
+## DF — DFlash2 as a second draft source (user request 2026-12-10)
+
+The user reopened DFlash2 on 2026-12-10 (decisions log) for Unsloth's GGUF drafters of 2026-12-09
+(`unsloth/Qwen4-35B-A3B-GGUF`, `MTP/dflash-Qwen4-35B-A3B-{Q4_K_M,Q8_0}.gguf`, conversions of RadixArk's
+drafter, Apache-2.0), with two conditions: MTP's gains stay, and every step is measured.
+Read first: `bench/DFLASH2-FINDINGS.md` (the experiment of 2026-12-07 lost at 158–207 against 246–268 tok/s;
+its code was never committed), C5 (a window column past 4 ≈ 2.0 ms; 8 columns ≈ 18.5 ms), Z1–Z6.
+
+The arithmetic that shapes the section: MTP runs at ≈ 0.30–0.36 tokens/ms. A fixed 8-column window needs
+≈ 6 committed tokens per round to tie; published acceptance on this model is 2.7–3.4 mixed, 3–5 code,
+> 7 structured, ≈ 1.6 prose. So DFlash2 is a per-round choice with an adaptive verify width, never a
+replacement: an extra column pays when its acceptance probability is above ≈ 2.0 ms × the current rate
+(≈ 0.6–0.7). The accept rule does not change (Rules), so the text stays seed-identical with any source.
+Drafter (RadixArk config): 5 layers, width 2048, FFN 6144, 16 query / 2 K/V heads of 128, causal, window
+2048, block 8 (anchor + 7), features = the inputs of target layers 20/24/28/32/36 written into the
+drafter's K/V, two-tap convolutions around attention and FFN, top-16 path selector of rank 256; embedding
+and LM head are the target's.
+
+- [x] DF0 `host` Files and header. Both GGUFs under `~/Downloads/Qwen4-35B-A3B-dflash2-unsloth/` with
+  SHA-256, licence and notice; header dump with `tools/ggufdump.py` into `research/`; tensor list with
+  formats against what the mat-vec kernels cover (F32, BF16, Q8_0, Q4_K, Q5_K, Q6_K).
+  **Done 2026-12-10.** Q4_K_M 240,357,440 bytes, SHA-256 `6105d544…b8b4ca`; Q8_0 431,124,544 bytes,
+  `641fb784…40546c`; the notice names RadixArk revision `162f0a55…` (the sidecar in `refs/dflash2/`),
+  "converted to GGUF and quantized; not otherwise modified". Headers:
+  `research/gguf-header-dflash2-{q4_k_m,q8_0}.txt`. Arch `dflash`, 81 tensors, the same shapes in both
+  files: 32 F32 (norms, convolution bases) and 49 matrices — Q4_K_M: 45 Q4_K + 4 Q6_K (`attn_v` and
+  `ffn_down` of blocks 2 and 4); Q8_0: 49 Q8_0. Every format has a mat-vec kernel. Metadata as expected:
+  block 8, causal, sliding window 2048 on all 5 layers, target layers [20, 24, 28, 32, 36], convolution
+  kernel 2 / group 16, selector rank 256 / top 16, RoPE base 1e7 over 128 dimensions, RMS ε 1e-6,
+  logit scale 1, mask token 248077, no embedding and no head. `fc` is [10240, 2048] (5 × the target's
+  2048); the selector tables are [256, 248320], one Q4_K super-block per token row.
+- [x] DF1 `host` Loader and CPU reference. `crates/model`: `DraftConfig` and typed views of the second GGUF
+  (`Config::from_gguf` stays `qwen4exp` only). CPU forward: `fc` + norm, K/V injection per layer, block
+  forward `[anchor, MASK×7]` with both convolution sides, final norm, target LM head, top-16, selector
+  scores, greedy walk. Algorithm from `~/llama.cpp-qwen4/src/models/{dflash,dflash2}.cpp` and
+  `common/speculative.cpp` (MIT, attributed). Bar: features, logits and the chosen path match a dump target
+  added to `~/llama.cpp-qwen4` on fixed inputs.
+  **Done 2026-12-10.** `model::draft` (`DraftConfig` refuses any other shape, `DraftWeights`),
+  `gguf::locate::dflash` (`AMD_DFLASH`), `reference::dflash` (`Dflash::{inject, block}`, `Lattice::walk`
+  with the selector probability per proposal), taps in the target reference (`Trace::taps`),
+  `tools/tensor-dump/dflash-dump` (public API of the CPU reference build, nothing added to that tree),
+  `cargo test -p reference --release --test dflash` (34 s). Two prompts × two rounds × both files:
+  - tap definition (stream mean of llama.cpp's `l_last-(N-1)` = its feature rows): 0.0; the reference's
+    free-running taps are 1.3e-1 … 1.5e-1 from llama.cpp's (its Q8 activation rounding over 20–36 layers);
+  - A, emulation + every layer forced from llama.cpp's `l_out`: injected K/V ≤ 9.4e-5, 68 block tensors
+    worst 3.1e-3 … 5.7e-3 (Q8_0) and 9.5e-3 … 1.6e-2 (Q4_K_M), always an `ffn_out` (one flipped rounding
+    step of the emulation; rows whose inputs agree to 1e-7 leave every stage at 1e-7), the 1,792 pair
+    scores of a block within 5.7e-6, all 16 candidates of every row, the path equal 8 of 8;
+  - C, f32 free-running: logits 2.5e-2 … 5.6e-2, 1–6 of 112 candidates differ, the path equal 8 of 8.
+  Found on the way: llama.cpp keeps the drafter's windowed K/V in fp16 whatever type is asked for
+  (attention 2.9e-4 off without that, 8.7e-6 with it); the convolution's row 0 reads zeros before the
+  block, not the last verified token; block row i ≥ 1 is the i-th token after the anchor.
+  Selector probabilities along the eight paths: first three proposals 0.83–1.00, rows 4–7 0.34–0.99.
+  `./check.sh` passes.
+- [x] DF2 `card` GPU drafter, parity only. Taps (mean of the 4 hyper-connection streams at the 5 layers)
+  from step, window and prefill into a 2048-position ring; injection as a lazy batched catch-up (the MTP
+  cache's pattern), so a round without DFlash2 pays only the tap copy. One command buffer per draft;
+  existing mat-vecs at `NCOL` 8, the shortlist head and the margin sampler; new kernels only for the
+  convolution mix, attention over ring + block, top-16 and selector scores; the walk on the host from one
+  readback. Bar: logits and path equal DF1's reference; `./check.sh`.
+  **Not built (2026-12-10): closed by DF3**, which measured acceptance with the CPU reference on engine
+  taps instead and found no policy worth a GPU drafter.
+- [x] DF3 `card` Shadow measurement — decides whether the section goes on. Serving stays MTP; the drafter
+  runs beside it and its 7 proposals with selector probabilities go to `--round-log`. Offline replay
+  against the committed stream: acceptance-length histogram per workload (copy, long, reason, 80K, 128K,
+  qwen-toolcall, qwen-patch) and region, calibration of the selector probability, Q4_K_M against Q8_0,
+  draft cost per kernel. With C5's column costs: projected tokens/ms per policy. **If no policy projects
+  above MTP on any workload class, the section ends here with a second part in the findings file.**
+  **Done 2026-12-10, and the section ends here** (`bench/results/DF3-20261210/`,
+  `bench/DFLASH2-FINDINGS.md` second part). Done without a GPU drafter: `examples/dflash_taps` (card run
+  19:31–19:37 from the desktop on the user's word for this session, 0 kernel amdgpu lines; plain steps
+  with `Decoder::snapshots`, stream mean of the residual after layers 19/23/27/31/35) → `examples/
+  dflash_replay` (CPU reference drafter at every generated position) → `tools/dflash-project.py` with
+  Z6's round logs (the same text: lengths and seeds agree).
+  - Engine taps against the CPU target reference over 32 positions: 5.6e-3 … 1.6e-2 (copy), 2.6e-2 …
+    4.8e-2 (reason).
+  - Leading proposals confirmed of 7 (Q4_K_M; Q8_0 +0 … 0.1): copy 1.99, reason 1.73, long 1.24, long80k
+    1.28, long128k 1.15, qwen-toolcall 0.84 (0.59 inside calls), qwen-patch 1.07 (0.35 inside calls).
+    llama.cpp's CPU drafter on its own features of the same text: 1.80 / 1.30 against 1.80 / 1.35.
+  - Selector probability → confirmed: 0.5–0.6 41 %, 0.7–0.8 57 %, 0.8–0.9 69 %, 0.9–0.95 82 %, 0.95–0.99
+    90 %, ≥ 0.99 97 %.
+  - Costs today (Z6 logs): window 5.5 / 6.4 / 7.0 / 8.6 ms at 1–4 columns, MTP draft 0.77 ms, host 0.02.
+  - Projection, tok/s (copy / reason / long / qwen-toolcall / qwen-patch), MTP 297 / 301 / 298 / 371 / 320:
+    DFlash2 every round at a 1.2 ms draft ≤ 250 / 255 / 221 / 181 / 179; region gate: no region goes to
+    DFlash2; draft first, then choose from the probabilities: 301 / 299 / 280 / 340 / 294 at 1.2 ms,
+    314 / 312 / 293 / 354 / 307 at 0.8 ms, 270 / 265 / 248 / 306 / 265 at the 2.35 ms measured on
+    2026-12-07; hindsight bound 346 / 347 / 329 / 388 / 344. A column at 1.0 ms instead of 2.0: 0–2 %.
+  So a gain needs a draft ≤ 0.8 ms (MTP's two drafts: 0.77) and then is +4–6 % on copy / reason with −2 …
+  −5 % on long and both tool-call workloads. Not above MTP on any workload class at a draft cost the
+  kernels could reach → DF4–DF7 void.
+- [x] DF4 (void, DF3) `card` Draft cost, target ≤ 1.2 ms (2.35 on 2026-12-07): quantised weights, shortlist head, fused
+  convolution + norm, batched injection, one submission. One line per change: ms before / after, parity.
+- [x] DF5 (void, DF3) `card` Windows up to 8 columns: `MAX_COLS`, the step-buffer layout, `cmd_win` / `cmd_winq`, the
+  1..=4 assert. Bar: `window_vs_steps` and `mv_cols` bit-exact at 5–8 columns; measured ms per column;
+  widths ≤ 4 cost what they cost today.
+- [x] DF6 (void, DF3) `host` `card` Scheduler. `DraftSource::Dflash2`, a `spec::Config` field, `--dflash FILE`,
+  `--dflash-policy off|auto|always`. Per round: suffix proposal, else MTP, else DFlash2 where the controller
+  (region, running acceptance per source, DF3's thresholds) projects more tokens/ms; verify width = the
+  prefix above the probability floor; the unverified tail of a fully accepted block is reused without a new
+  draft. Round log, `/metrics` and `timings` name the source. CPU test: seed-identical sampling with the
+  new source.
+- [x] DF7 (void, DF3) `console` `card` Gates and benchmark. `spec_equals_plain` with the new source, `greedy_vs_reference`;
+  `tools/bench-b7.sh` with policy off / auto / always against the engine's own last run, plus qwen-toolcall
+  and qwen-patch; VRAM at 131072 and 262144 (Q4_K_M ≈ 250 MiB + ring against 360–420 MiB free at 262144;
+  if the load is refused there the route keeps MTP only). **`auto` becomes the default only if it is ≥ MTP
+  on every workload**; otherwise it stays a flag and the findings file says where it wins.
+- [x] DF9 `card` Serving is what it was (user request after DF3: no drafter in VRAM, MTP as before, a quick
+  speed check, then commit and publish). **Done 2026-12-10** (`bench/results/DF9-20261210/`, 20:42–20:43, 0
+  kernel amdgpu lines): the engine and the server contain no reference to the drafter (only `model`,
+  `reference`, `gguf::locate` and two examples do), the server's memory table is identical line for line
+  to Z6's (weights 19,221.9 MiB, listed 21,198.5 MiB). Two servers of the serving configuration against
+  Z6's three of the same afternoon, 5 seeds, warm, the same text on every request: copy 297.4 → 297.9,
+  long 296.9 → 297.1, reason 300.0 → 300.2, qwen-toolcall 375.4 → 372.3 (369.2 and 375.5: the first
+  server read 1.7 % low, the second as before), qwen-patch 332.4 → 332.2; mean −0.11 %.
+- [x] DF8 Not built: MTP's first token as a second anchor for DFlash2 (DMTP, arXiv 2611.37561) needs
+  retrained drafter weights. Note only, revisit if such weights are published for this model.
+
+---
 
 ## L — Loose ends (before any speed work)
 
@@ -3740,7 +3861,7 @@ operating point. Seven ideas from the records; two needed card runs, both closed
     gap is the number format first (our single-f16 runs reached 2,550–2,780 at 512-token chunks and failed
     the gate at a 1.6-logit flip), then chunk size, then kernel shape.
 - Out of scope under the guide's constraint (p.1, p.11): a Q8_0 n-gram table, other quants, re-quantised
-  or pruned experts, model training, an external draft model.
+  or pruned experts, model training, an external draft model (reopened 2026-12-10 for DFlash2 only: DF).
 
 ---
 
@@ -3870,3 +3991,5 @@ operating point. Seven ideas from the records; two needed card runs, both closed
 | 2026-12-10 | Depth stays 2 + 0.5 / 1 after Z5 | three servers each through the endpoint: depth 3 + 0.5 / 1 / 2 −0.06 % on the mean of five workloads (tool calls +1.3 %, copy −0.8 %, reason −1.0 %) |
 | 2026-12-10 | `--suffix auto` includes depth 3 + 0.5 / 1 / 2 for MTP rounds inside tool calls (`SuffixPolicy::CALL_MARGINS`; `--no-call-margins` = off) | user: take a minimal gain; Z6: qwen-toolcall +1.6 %, qwen-patch +0.9 % through the endpoint (three servers each, spread ≤ 0.4 %), prose unchanged, the same text on every request |
 | 2026-12-10 | Decode windows score with `attn_score_win` beyond the shallow limit of the tiered cache (the 262144 route past ≈ 104K tokens; `ATTN_SCORE_WIN=0` = the form before) | N6: bit for bit at 200K / 248K; long250k +1.94 %, copy / long unchanged through the endpoint; at every depth it cost copy 0.6 % |
+| 2026-12-10 | DFlash2 reopened as a second draft source beside MTP (section DF); the decision of 2026-12-08 to drop it is lifted for Unsloth's GGUF drafters | user: optimise DFlash2 for this engine "without losing the gains we got from MTP", measure every step. MTP stays the default per round; DFlash2 serves only if it is ≥ MTP on every workload, DF3 can end the section |
+| 2026-12-10 | Section DF ends at DF3: DFlash2 is not built on the GPU; MTP + suffix drafter stay the only draft sources | measured on the engine's own output: 1.1–2.0 of 7 proposals confirmed (0.35–0.59 inside tool calls), the same as llama.cpp's CPU drafter; no policy projects above MTP at a reachable draft cost (`bench/DFLASH2-FINDINGS.md`). Reopen only for new drafter weights or a temperature-0 default |

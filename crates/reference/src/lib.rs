@@ -7,6 +7,7 @@
 //!
 //! Layouts: activations are token-major (`x[t * width + i]`); the wide residual is `res[t][s][i]`
 //! (`t * 8192 + 2048 s + i`), matching ggml's `[D, HC, T]`.
+pub mod dflash;
 pub mod dump;
 pub mod ops;
 pub mod vit;
@@ -61,6 +62,8 @@ pub struct Trace {
     /// Stop after this layer (for captures of one early layer; the logits and `h_nextn` are then not the
     /// model's).
     pub last_layer: Option<usize>,
+    /// TODO DF: per layer listed here, its input rows of the last chunk ([`dflash::stream_mean`]).
+    pub taps: BTreeMap<usize, Vec<f32>>,
     /// TODO F20: attention reads this shared selection instead of each query's own top-k.
     pub sel: Option<SelShare>,
     /// TODO F20: with the exact selection applied, per query that selects what each of these would have
@@ -264,6 +267,9 @@ impl<'w> Reference<'w> {
         st.pos.extend_from_slice(cells.pos);
         st.next_pos = cells.next_pos;
         for (il, layer) in w.layers.iter().enumerate() {
+            if let Some(t) = tr.taps.get_mut(&il) {
+                *t = dflash::stream_mean(&res);
+            }
             if let Some(p) = &layer.ple {
                 self.ple(st, p, pos0, &mut res, tr);
             }

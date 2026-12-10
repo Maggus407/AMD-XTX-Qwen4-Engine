@@ -3357,6 +3357,67 @@ more are accepted unverified.
     rows come from the host, MTP K/V only for the rows the drafter can still reach. Rough count: 6,000
     tok/s needs ≈ 34 TFLOPS of useful products; we deliver ≈ 21 (≈ 10 TMAC/s useful of 31 raw). So the
     gap is the number format first (our single-f16 runs reached 2,550–2,780 at 512-token chunks and failed
+## Z — Combinations of dropped items (user request 2026-12-10)
+
+Every change was measured alone at the serving point (3-column window, "not slower at one column") and
+dropped if it did not win there. This section asked whether dropped items win together or at another
+operating point. Seven ideas from the records; two needed card runs, both closed. Raw data under
+`bench/results/Z1-20261210/` and `Z2-20261210/` (READMEs there). Do not re-propose without a new measurement.
+
+- [x] Z1 `host` → `card` The switches that get better with more columns, stacked, to make the 4th column
+  cheap enough for depth 3. **Closed 2026-12-10.** Host replay (`Z1/replay.py`, MTP-20261207's depth-3 log
+  with today's per-width window costs) promised +2 … +5 %; it overstates depth 3 by ≈ 2 points (checked twice,
+  on the MTP build and on today's log). `MV_RULES`' 4-column list is already the default (narrowB, K5).
+  Window (`window_ab AB_SET=z1`, 6 processes): only every-mat-vec wave64 takes 64–190 µs off a 4-column
+  window (+175 … +225 µs at 3 columns); `MVR_DEDUP`, dense-only wave64, `ATTN_SCORE_WIN` are noise at 4
+  columns, `MVR_AHEAD=2 / 4` slower (+110 / +160 µs). Today's 4th column 1.33 ms. In-process, 131072, 5 seeds,
+  pooled: serving depth 2 + 0.5 / 1 301.7 tok/s; depth 3 −2.2 %; depth 3 + 0.5 / 1 / 2 −0.1 %; + 0.5 / 1 / 4
+  −0.4 % (tok_hash equal). Depth 3 is still a tie; it needs a 4th column under ≈ 1.0 ms. `AB_SET=z1` stays.
+- [x] Z2 `host` → `card` The next mixer's weights prefetched into the Infinity Cache beside stages that leave
+  the bus idle (GDN delta rule, sparse attention, routing): old 5.2's premise changed with K5 (mixer chain
+  8.4 µs cold against 5.45 hot). **Closed 2026-12-10, code reverted** (it is in `Z2/tree.patch`). Gates
+  passed; window within ± 90 µs of base in 3 processes (bound ≈ 250–300); in-process with the attention
+  prefetch copy / long / reason −0.1 / +0.1 / −0.1 % (base runs 0.2–1.6 % apart).
+- Closed on the records, no run: per-width kernel forms (the forms that win only at 1 column are worth
+  nothing: 7 of 4,027 serving rounds run one column, K10's log); a bundle of exact sub-noise gains (only the
+  end-token cut, ≈ 0.1 %, is left); prefill items dropped under split operands (WMMA attention → D2, the
+  two-product expert kernel → F13, dense products ahead → F15; the down kernel's 2-byte LDS stores already
+  compile to `ds_store_b128`, `tools/shaderstats.sh gemm_exp_q4_k 32 0 1 0`); int8 dots with the shared
+  expert read (the shared read does not pay even at 4 columns); per-kernel wave64 (wins only at 4 columns).
+- [x] Z3 `host` Why the GDN family jumps at the 4th column (ablation: +359 … +389 µs, columns 2 and 3 ≈ free).
+  **Done 2026-12-10, no card, no box.** By K6's per-kernel profile (`K6-20261208/run2/window_profile-base-c.log`)
+  the group goes 1,815 → 2,163 µs from 3 to 4 columns; `mvd_q5_k` (qkvz, 30 layers) is 741 / 758 / 965 µs
+  at 2 / 3 / 4 columns, +207 of the +348, the largest single excess of the 4th column (then `mv_q8_0`,
+  the F32 router, `gdn_delta_win` +77). Not occupancy: VGPRs 96 / 96 / 168 / 192 (16 / 16 / 9 / 8 waves per
+  SIMD), the waves drop at 3 columns where the time does not move. It is the crossover from memory to
+  instructions: 17.3 MB per layer in 21.1 µs ≈ 820 GB/s at 1–3 columns; the inner loop is 290 → 345 ops
+  (3 → 4 columns, `tools/asm-blocks.py`), +42 float ops per column per row and lane = 8 `precise` vec4
+  dots + their adds, which the bit-identity with plain steps fixes (5 shuffles per column, the decode is
+  shared). What is left to take is the overlap (27.0 µs against ≈ 21 memory / ≈ 18 issue): ≤ 4 µs × 30 =
+  ≤ 0.12 ms of a 4-column window, with wave64 on this kernel at 4 columns only (K6: 25.1 against 27.0) about
+  0.06 of that. The 4th column would stay ≈ 1.2 ms against the ≈ 1.0 depth 3 needs (Z1).
+- [x] Z4 `card` Every mat-vec at wave64 in 4-column windows only (`MV_WAVE4`, `Shapes::wave4`; the routed
+  kernels count 8 slots per column). 4-column windows run today in suffix rounds (tool calls) and would in
+  depth 3. **Done 2026-12-10, taken as the default** (user: "if we get minimal gain we take it";
+  `bench/results/Z4-20261210/`). Gates: `mv_cols`, `window_vs_steps` F16 and Q8_0 bit-identical. Window: 4
+  columns −75 / −126 µs, other widths unchanged. In-process wave4 at depth 3 +0.4 … +0.6 % on every prompt.
+  Endpoint, serving config, same text 25 / 25: qwen-toolcall pooled +1.0 % (round 8.45 / 8.35 → 8.31 / 8.32
+  ms), qwen-patch +1.6 % by the ratio (old against new equal, old2 low), prose unchanged (no 4-column round).
+  Depth 3 + 0.5 / 1 / 2 with wave4, one endpoint run: −0.8 / +1.0 / 0.0 / +1.8 / +0.4 % on copy / long /
+  reason / qwen-toolcall / qwen-patch against depth 2; in-process +0.4 % — still not changed.
+- [x] Z5 `card` Depth 3 + 0.5 / 1 / 2 against the serving depth 2 + 0.5 / 1 through the endpoint, three servers
+  each, interleaved, on the Z4 build (`bench/results/Z5-20261210/`). **Done 2026-12-10: depth stays 2.** Pooled
+  d3 / d2: copy −0.8 %, long +0.1 %, reason −1.0 %, qwen-toolcall +1.3 %, qwen-patch +0.1 % (spread inside a
+  depth 0.1–1.0 %), mean −0.06 %; same text on every request. Depth 3 wins inside tool calls and loses on prose.
+- [x] Z6 `host` → `card` Depth by region: MTP rounds inside a tool call at depth 3 + 0.5 / 1 / 2, elsewhere the
+  serving depth 2 + 0.5 / 1 (`SuffixPolicy::call_depth`, `spec/generate.rs` picks the policy per round by the
+  region before drafting; server `--call-margins`, `--no-call-margins`). Z5's round logs: depth 3 +9.8 / +9.9 %
+  tokens per ms in `call` MTP rounds, −1.0 … +0.2 % in thinking, −2.3 … −2.6 % in answer text.
+  **Done 2026-12-10, taken as the default of `--suffix auto`** (user: take a minimal gain;
+  `bench/results/Z6-20261210/`). Endpoint, three servers each, interleaved: qwen-toolcall 369.5 → 375.4 tok/s
+  (+1.6 %, spread 0.1 / 0.2 %), qwen-patch 329.4 → 332.4 (+0.9 %, spread ≤ 0.4 %), copy / long / reason
+  0.0 / 0.0 / −0.1 % (their rounds are identical); same text on every request across all six servers.
+
     the gate at a 1.6-logit flip), then chunk size, then kernel shape.
 - Out of scope under the guide's constraint (p.1, p.11): a Q8_0 n-gram table, other quants, re-quantised
   or pruned experts, model training, an external draft model.
@@ -3481,3 +3542,9 @@ more are accepted unverified.
 | 2026-12-10 | Public support: RX 7900 XTX verified, other Navi31 cards with 24 GB or more unverified, smaller RDNA3 cards refused; `~/Downloads` stays the last place the model is looked for | section U: the weights need 19.2 GiB on the card and there is no host path for them; the served route starts without a model argument |
 | 2026-12-10 | The fork MAD-Engine (github.com/sxiii/MAD-Engine, read at `ad3bea8`; it changes no kernel) → taken: the host part of N5 and the `chunked_prep` column of the GDN probe (D3). Not taken: `--mtp-tail` (F27), the 4-bit K/V emulation (F22), its terminal HUD, `bench/s5_replay.py` | F27 and F22 are closed on its numbers (a loss; outside the kvq8 gate). Its replay of a `--spec 3` round log found no margin gate, static or by region, position or the previous round, that brings its 20K prose prompt from 284.6 to 300 tok/s (best 281.2; picking the width per round with hindsight 308.4), which is S3's verdict again: do not re-propose depth 3 by margin without a new signal. Its 456 tok/s on `copy` is this engine on another 7900 XTX with other prompt files |
 | 2026-12-10 | Prefill attention with two columns per WMMA tile (`pf_pair_union` + `pf_attn_pair`, D2) is the default on the Q8_0 cache; `PF_ATTN_PAIR=0` = `attn_sparse`. N2 is closed by it | user: "if good accept as default". Cold prefill 4,874–4,923 → 5,199–5,244 prompt tok/s on `long`, 4,676–4,707 → 5,024–5,031 on `long128k`; q91b against llama.cpp Vulkan mean KL 1.39e-2 → 1.43e-2, top-1 96.8 → 96.5 %; decode medians over 20 seeds within −1.1 … +6.3 %. One rule set before the run was missed by one position (`prefill_vs_steps` on Q8_0: top-1 123 → 122 of 128) |
+| Column-scaling switches stacked for depth 3 (`MVR_DEDUP`, wave64, `MVR_AHEAD`, `ATTN_SCORE_WIN` at 4 columns) | only wave64 helps at 4 columns (≈ −0.1 ms); gated depth 3 −0.1 % pooled against depth 2 + 0.5 / 1 | Z1, 2026-12-10 |
+| Next mixer's weights prefetched beside GDN delta / sparse attention / routing (`WIN_PREFETCH`) | exact; window ± 90 µs, in-process ± 0.1 %; code reverted | Z2, 2026-12-10 |
+| 2026-12-10 | Section Z (combinations of dropped items) closed: depth 3 stays off, `WIN_PREFETCH` reverted, only `window_ab AB_SET=z1` kept (Z4 below adds `MV_WAVE4`) | user asked for combinations of no-gain items; Z1: gated depth 3 −0.1 % pooled at today's column cost, only wave64 helps the 4th column; Z2: prefetch ± 0.1 % in-process; the other five ideas closed on the records |
+| 2026-12-10 | `MV_WAVE4=64` is the default: every mat-vec of a 4-column window runs at wave64 (`MV_WAVE4=32` = the form before); depth stays 2 + 0.5 / 1 | user: take a minimal gain; Z4: bit-identical (`mv_cols`, `window_vs_steps`), 4-column window −75 … −126 µs, qwen-toolcall +1.0 % through the endpoint with the same text, prose unchanged; depth 3 with it +0.4 % in-process and mixed (−0.8 … +1.8 %) in one endpoint run |
+| 2026-12-10 | Depth stays 2 + 0.5 / 1 after Z5 | three servers each through the endpoint: depth 3 + 0.5 / 1 / 2 −0.06 % on the mean of five workloads (tool calls +1.3 %, copy −0.8 %, reason −1.0 %) |
+| 2026-12-10 | `--suffix auto` includes depth 3 + 0.5 / 1 / 2 for MTP rounds inside tool calls (`SuffixPolicy::CALL_MARGINS`; `--no-call-margins` = off) | user: take a minimal gain; Z6: qwen-toolcall +1.6 %, qwen-patch +0.9 % through the endpoint (three servers each, spread ≤ 0.4 %), prose unchanged, the same text on every request |

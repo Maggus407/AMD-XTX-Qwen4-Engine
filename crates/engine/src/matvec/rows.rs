@@ -47,6 +47,11 @@ pub struct Shapes {
     pub wave: u32,
     /// Wave size of `mvd_q5_k` (`MVD_WAVE`) and `mvd_q8_0` (`MVD8_WAVE`) where it is not [`Shapes::wave`].
     pub mvd_wave: [Option<u32>; 2],
+    /// `MV_WAVE4` (TODO Z4): wave size of every mat-vec in a 4-column window (routed: 32 slots), over
+    /// [`Shapes::wave`] and [`Shapes::mvd_wave`]. Default 64 since Z4 (the same bits: `mv_cols`,
+    /// `window_vs_steps`; a 4-column window −75 … −126 µs, suffix rounds ≈ 1 % shorter); `MV_WAVE4=32` = the
+    /// form before. At 3 columns wave64 costs ≈ 200 µs (Z1), so the other widths keep their wave size.
+    pub wave4: Option<u32>,
     /// `MV_WG`: threads per workgroup of the skeleton (64, 128 or 256) instead of its rule.
     pub wg: Option<u32>,
     /// `MV_RULES`: skeleton shapes for single matrices, `type/K/rows=lanes x threads` separated by
@@ -144,6 +149,7 @@ impl Shapes {
         mvd8: (16, 256),
         wave: 32,
         mvd_wave: [None; 2],
+        wave4: Some(64),
         wg: None,
         rules: [None; 8],
         narrow: NARROW,
@@ -179,6 +185,7 @@ impl Shapes {
                 ),
                 wave: env_u32("MV_WAVE").unwrap_or(d.wave),
                 mvd_wave: [env_u32("MVD_WAVE"), env_u32("MVD8_WAVE")],
+                wave4: env_u32("MV_WAVE4").or(d.wave4),
                 wg: env_u32("MV_WG"),
                 rules: parse_rules(&std::env::var("MV_RULES").unwrap_or_default()),
                 narrow: std::env::var("MV_NARROW").map_or(d.narrow, |v| parse_rules(&v)),
@@ -220,6 +227,11 @@ impl Shapes {
             s.mvd_wave.iter().all(|w| matches!(w, None | Some(32 | 64))),
             "MVD_WAVE / MVD8_WAVE {:?}",
             s.mvd_wave
+        );
+        assert!(
+            matches!(s.wave4, None | Some(32 | 64)),
+            "MV_WAVE4 {:?}",
+            s.wave4
         );
         assert!(
             matches!(s.wg, None | Some(64 | 128 | 256)),

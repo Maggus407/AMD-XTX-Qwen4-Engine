@@ -141,6 +141,10 @@ pub struct SuffixPolicy {
     /// Token ids of `<think>`, `</think>`, `<tool_call>`, `</tool_call>`; without them every position is
     /// [`Region::Answer`].
     pub marks: Option<[u32; 4]>,
+    /// Depth policy of MTP rounds inside a tool call ([`Region::Call`]) instead of the request's (TODO Z6);
+    /// `None` = the same everywhere. Z5: depth 3 + 0.5 / 1 / 2 commits 9.8–9.9 % more tokens per ms than
+    /// depth 2 + 0.5 / 1 in MTP rounds of tool calls, −1 … +0.2 % in thinking, −2.5 % in answer text.
+    pub call_depth: Option<super::Depth>,
 }
 
 impl SuffixPolicy {
@@ -156,15 +160,30 @@ impl SuffixPolicy {
         SuffixPolicy {
             min_k: [Some(k); 3],
             marks: None,
+            call_depth: None,
         }
     }
 
-    /// [`SuffixPolicy::AUTO`] with the marker ids.
+    /// Inside a tool call MTP rounds draft 3 and verify them by these margins (TODO Z6, part of `auto`
+    /// since 2026-12-10): through the endpoint qwen-toolcall +1.6 %, qwen-patch +0.9 %, prose unchanged,
+    /// the same text (`bench/results/Z6-20261210/`).
+    pub const CALL_MARGINS: [f32; 3] = [0.5, 1.0, 2.0];
+
+    /// [`SuffixPolicy::AUTO`] and [`SuffixPolicy::CALL_MARGINS`] with the marker ids.
     pub fn auto(marks: [u32; 4]) -> SuffixPolicy {
         SuffixPolicy {
             min_k: Self::AUTO,
             marks: Some(marks),
+            call_depth: Some(super::Depth::Margins3(Self::CALL_MARGINS)),
         }
+    }
+
+    /// The depth policy of an MTP round in `region` ([`SuffixPolicy::call_depth`] inside a tool call, TODO
+    /// Z6), else `base`.
+    pub fn depth(&self, region: Region, base: super::Depth) -> super::Depth {
+        self.call_depth
+            .filter(|_| region == Region::Call)
+            .unwrap_or(base)
     }
 
     /// The region after `toks`, starting from `r`.

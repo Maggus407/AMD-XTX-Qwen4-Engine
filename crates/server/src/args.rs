@@ -7,7 +7,7 @@ amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an O
   amd-engine-server [--model FILE] [--host 127.0.0.1] [--port 8090] [--ctx 131072]
       [--device INDEX|NAME] [--list-devices]
       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
-      [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins]
+      [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
       [--round-log FILE]
 
@@ -33,6 +33,8 @@ Generation (the defaults are the measured configuration)
   --kv q8|f16          format of the K/V cache (q8 above a context of 65536, f16 at 65536)
   --spec N             draft tokens per round, 0 to 3 (2)
   --margins A,B[,C]    acceptance margins of the drafts (0.5,1); --no-margins: none
+  --call-margins A,B,C inside tool calls: 3 MTP drafts verified by these margins (0.5,1,2 with --suffix
+                       auto); --no-call-margins: the --spec / --margins policy there too
   --suffix auto|K      draft from an earlier occurrence of the last K tokens (auto); --no-suffix: never
   --shortlist N        size of the draft vocabulary (40960)
   --prefill FORMAT     number format of the prompt pass: f16, dense or split (f16)
@@ -51,7 +53,7 @@ The model is opened at start and loaded into VRAM by the first chat request.
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 17] = [
+const VALUES: [&str; 18] = [
     "--model",
     "--host",
     "--port",
@@ -59,6 +61,7 @@ const VALUES: [&str; 17] = [
     "--kv",
     "--spec",
     "--margins",
+    "--call-margins",
     "--shortlist",
     "--idle-unload",
     "--round-log",
@@ -71,7 +74,12 @@ const VALUES: [&str; 17] = [
     "--device",
 ];
 /// Options without one.
-const FLAGS: [&str; 3] = ["--no-margins", "--no-suffix", "--list-devices"];
+const FLAGS: [&str; 4] = [
+    "--no-margins",
+    "--no-suffix",
+    "--no-call-margins",
+    "--list-devices",
+];
 
 /// What the command line asks for before the server starts.
 #[derive(Debug, PartialEq, Eq)]

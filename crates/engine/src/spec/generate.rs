@@ -248,6 +248,8 @@ pub fn generate_in(
             None => DraftSource::Mtp,
         };
         let match_k = proposal.as_ref().map_or(0, |p| p.k as u8);
+        let dpol = cfg.suffix.map_or(cfg.depth, |p| p.depth(region, cfg.depth));
+        let depth = dpol.drafts().min(left - 1).min(room - 1);
         let pr = Probe::start(dec);
         // with a proposal the MTP cache still takes this position's cell (and the last window's
         // accepted columns), so that a later MTP round finds it level with the sequence
@@ -271,7 +273,7 @@ pub fn generate_in(
                     *m = o.margin;
                 }
                 // a doubtful draft is not worth its window column
-                (drafts, depth, d.len(), cfg.depth.verify(&mg[..d.len()]))
+                (drafts, depth, d.len(), dpol.verify(&mg[..d.len()]))
             }
         };
         let margins = &mg[..n_margins];

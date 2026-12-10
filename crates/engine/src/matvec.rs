@@ -235,8 +235,19 @@ impl MatVec {
         assert_eq!(units as u64 * unit_weights(ty), k);
         // the decoder uses up to MAX_COLS (4); wider batches are for measurements (TODO C5)
         assert!((1..=16).contains(&bt.cols), "1..=16 columns");
-        // dense shapes with real columns: lanes own a K segment and walk down the rows (kernels/mvd_*.comp)
-        let sh = &self.shapes;
+        // window width: real columns, or 8 routed slots per column; a 4-column window may run its own wave
+        // size (`MV_WAVE4`, TODO Z4)
+        let width = if bt.ids != 0 { bt.slots / 8 } else { bt.cols };
+        let w4 = self.shapes.wave4.filter(|_| width == 4);
+        let sh = &Shapes {
+            wave: w4.unwrap_or(self.shapes.wave),
+            mvd_wave: if w4.is_some() {
+                [w4; 2]
+            } else {
+                self.shapes.mvd_wave
+            },
+            ..self.shapes
+        };
         if let Some(d) = sh.dense_rows_kernel(ty, k, rows).filter(|_| {
             self.dense_rows && bt.cols <= 4 && bt.slots == 1 && bt.ids == 0 && bt.expert_cols == 1
         }) {

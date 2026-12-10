@@ -6,7 +6,9 @@
 //! `--margins` takes three numbers with `--spec 3` (TODO S2). `--suffix K` (TODO C3): a round whose last
 //! K ≥ 3 tokens occurred earlier in the sequence verifies the tokens that followed instead of MTP drafts;
 //! `--suffix auto` (TODO C4, the default) by region: never in thinking, from 8 matched tokens in answer
-//! text, from 6 inside a tool call; `--no-suffix` = MTP drafts only.
+//! text, from 6 inside a tool call; `--no-suffix` = MTP drafts only. With `auto`, MTP rounds inside a tool
+//! call draft 3 and verify them by margins 0.5,1,2 (TODO Z6); `--call-margins a,b,c` sets others,
+//! `--no-call-margins` keeps the request's depth there too.
 //!
 //! `--prefill` (TODO F7): the number format of the prompt pass. `f16` (the default since 2026-12-09) = one
 //! product on f16 operands per multiply; `split` = operands in two f16 parts (the default before, about
@@ -203,6 +205,22 @@ fn main() {
             id("</tool_call>"),
         ]));
     }
+    if a.iter().any(|x| x == "--no-call-margins") {
+        if let Some(p) = opt.suffix.as_mut() {
+            p.call_depth = None;
+        }
+    } else if let Some(m) = arg("--call-margins") {
+        let v: Vec<f32> = m.split(',').filter_map(|x| x.parse().ok()).collect();
+        let (Some(p), &[a, b, c]) = (opt.suffix.as_mut(), v.as_slice()) else {
+            die(format!(
+                "--call-margins {m}: three numbers, and --suffix auto"
+            ));
+        };
+        if p.marks.is_none() {
+            die("--call-margins needs --suffix auto".into());
+        }
+        p.call_depth = Some(engine::spec::Depth::Margins3([a, b, c]));
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let loaded = Arc::new(AtomicBool::new(false));
     let mut app =
@@ -226,6 +244,7 @@ fn main() {
         "spec_depth": opt.depth.drafts(),
         "margins": opt.depth.margins(),
         "suffix": opt.suffix.map(|p| p.min_k),
+        "call_margins": opt.suffix.and_then(|p| p.call_depth).and_then(|d| d.margins()),
         "shortlist": opt.shortlist,
         "prefill_chunk_tokens": engine::decode::pf_max(),
         "prefill_format": engine::decode::prefill_format().name(),

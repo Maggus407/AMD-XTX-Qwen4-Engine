@@ -4,18 +4,27 @@ An inference engine for exactly one model on one GPU family:
 **Qwen4-35B-A3B** (Unsloth `UD-IQ4_XS` GGUF, arch `qwen4exp`) on the **Radeon RX 7900 XTX** (24 GB).
 Rust host, hand-written Vulkan compute kernels (GLSL, RADV), an OpenAI-compatible server.
 
-It exists because a single-purpose engine can be much faster than a general one. Measured on the
-development machine (131072 context, Q8_0 K/V cache, MTP speculation depth 2, 5-seed medians):
+It exists because a single-purpose engine can be much faster than a general one:
 
 | | llama.cpp (Vulkan, same machine) | This engine |
 | --- | --- | --- |
-| Decode | 136–147 tok/s | about 300 tok/s (305 / 297 / 300 on three prompts, warm) |
-| Prefill | about 2,200 tok/s | 3,600–3,850 tok/s on prompts of 1.3K to 128K tokens; 4,100–4,350 on prompts up to 20K with `PF_MAX_TOK=2048` (`--prefill split`, the more exact form: 2,500–2,750) |
+| Decode | 136–147 tok/s | about 300 tok/s |
+| Prefill | about 2,200 tok/s | 3,600–3,850 tok/s |
 | Model load, warm / cold page cache | — | 1.5 s / 4.4 s |
 
+Development machine, 131072 context, Q8_0 K/V cache, MTP speculation depth 2, 5-seed medians.
 Context sizes: 65536, 131072, or 262144 (the last keeps older K/V history in host memory).
 
-Speed with a full context (one prompt of that length, then 512 generated tokens; 2 seeds each):
+<details>
+<summary><b>Measurement details and speed with a full context</b></summary>
+
+**The table above**
+
+- Decode: 305 / 297 / 300 tok/s on three prompts, warm.
+- Prefill: 3,600–3,850 tok/s on prompts of 1.3K to 128K tokens; 4,100–4,350 on prompts up to 20K
+  with `PF_MAX_TOK=2048`. With `--prefill split`, the more exact form: 2,500–2,750.
+
+**Full context** (one prompt of that length, then 512 generated tokens; 2 seeds each)
 
 | Prompt length | Server context | Decode | Prefill | Time to first token | llama.cpp decode |
 | --- | --- | --- | --- | --- | --- |
@@ -24,62 +33,48 @@ Speed with a full context (one prompt of that length, then 512 generated tokens;
 | 128K (127,998 tokens) | 262144 | 279 tok/s | 2,483 tok/s | 52 s | not measured |
 | 256K (249,978 tokens) | 262144 | 260 tok/s | 1,926 tok/s | 130 s | not measured |
 
-The prefill and time-to-first-token columns of this table were measured with `--prefill split`. With
-the default since 2026-12-09 (`--prefill f16`) a 20K prompt runs at 3,842 tok/s (5.1 s to the first
-token), a 64K prompt at 3,805 tok/s (17 s) and a 128K prompt at 3,800 tok/s (34 s) on a 131072 server
-(1,024-token chunks, cold, medians of 5 seeds).
+The prefill and time-to-first-token columns were measured with `--prefill split`. With the default
+since 2026-12-09 (`--prefill f16`), on a 131072 server (1,024-token chunks, cold, medians of 5 seeds):
+
+| Prompt | Prefill | Time to first token |
+| --- | --- | --- |
+| 20K | 3,842 tok/s | 5.1 s |
+| 64K | 3,805 tok/s | 17 s |
+| 128K | 3,800 tok/s | 34 s |
 
 Decode speed depends on the text, because it sets how many speculated tokens are accepted: that is
-why the 64K prompt decodes faster than the short ones above. A 262144 server is as fast as a 131072
-one while the conversation is short, and slower past about 120K tokens, where it starts reading old
-K/V history from host memory.
+why the 64K prompt decodes faster than the short ones. A 262144 server is as fast as a 131072 one
+while the conversation is short, and slower past about 120K tokens, where it starts reading old K/V
+history from host memory.
 
-## Status: read this first
+</details>
 
-- **It has only ever run on one machine.** Nothing here was tested on another 7900 XTX, another
-  distribution or another Mesa version. Server, tools and tests no longer assume that machine's
-  paths; the scripts under `tools/` still do (see "Benchmark").
-- **It needs a 24 GB card.** The weights alone take 19.2 GiB of VRAM and none of them can stay in
-  host memory, so the 8, 16 and 20 GB cards of the RX 7000 series cannot load the model: the engine
-  refuses with the amount it would need. The RX 7900 XTX is the only card that has run it. Other
-  RDNA3 cards with 24 GB or more (the Radeon Pro siblings) are opened and unverified; any other
-  card only with `--device`, also unverified.
-- **One model file.** Another quantisation or another model is refused when it is opened.
+## Read this first
+
 - **It can reset your GPU.** One test (`spec_equals_plain`) reset the card several times when run
   next to a desktop session. A reset closes your compositor and everything in it. Save your work
   before the first runs.
+- **It needs a 24 GB card.** The weights alone take 19.2 GiB of VRAM and none of them can stay in
+  host memory. Cards with 8, 16 or 20 GB are refused with the amount the engine would need.
+- **One model file.** Another quantisation or another model is refused when it is opened.
+- **It has only ever run on one machine**: one 7900 XTX, one distribution, one Mesa version.
+
+<details>
+<summary>More on what is and is not verified</summary>
+
+- The RX 7900 XTX is the only card that has run it. Other RDNA3 cards with 24 GB or more (the
+  Radeon Pro siblings) are opened and unverified; any other card only with `--device`, also
+  unverified.
+- Server, tools and tests no longer assume the development machine's paths; the scripts under
+  `tools/` still do (see [Benchmark](#benchmark)).
 - The raw benchmark logs are not in this repository; the numbers are quoted in `TODO.md`.
 
-## What you need
+</details>
 
-| Item | Requirement |
-| --- | --- |
-| GPU | Radeon RX 7900 XTX (24 GB). About 21.7 GiB of VRAM must be free at 131072 context, so the desktop on the same card may hold at most roughly 2.4 GiB |
-| OS / driver | Linux with Mesa RADV. Developed on Arch Linux, kernel 7.3, Mesa 26.3.1. The driver must offer `VK_KHR_cooperative_matrix` |
-| Host RAM | Developed with 62 GiB. The engine keeps an 11.5 GB lookup table in RAM, and the 20.5 GB weight file sits in the page cache |
-| Build tools | Rust 1.99.1 through `rustup` (pinned in `rust-toolchain.toml`), `glslangValidator` from glslang 16.6 or newer (package `glslang`; Ubuntu 24.04 ships 15.1, which fails on one kernel: take the release from <https://github.com/KhronosGroup/glslang/releases>), the Vulkan loader |
-| Model | Both shards of `Qwen4-35B-A3B-UD-IQ4_XS`, 32 GB together (next section) |
+## Quick start
 
-## Get the model
-
-The files are Unsloth's, from <https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF>. Put them into one
-directory:
-
-| File | Bytes | SHA-256 |
-| --- | ---: | --- |
-| `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` | 20,516,282,464 | `9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832` |
-| `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf` | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
-| `Qwen4-35B-A3B-mmproj-BF16.gguf` (only for image input) | 902,822,144 | `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` |
-
-The engine looks for the first shard in `./models/`, `~/.local/share/amd-engine/` and `~/Downloads/`;
-`--model FILE` or `AMD_ENGINE_MODEL=FILE` names any other place. The second shard is found beside
-the first.
-
-The first shard changed on 2026-12-07, when Qwen replaced the draft (MTP) block; the hash above is
-the file since then. A download from before (`513d029c…`) runs too, with fewer accepted drafts and
-so a lower decode speed; `amd-engine info` says which one a file is.
-
-## Build and run
+You need a free RX 7900 XTX on Linux with Mesa RADV, Rust, `glslangValidator` 16.6 or newer, and the
+two model shards (32 GB).
 
 ```sh
 git clone https://github.com/Maggus407/AMD-XTX-Qwen4-Engine.git
@@ -109,21 +104,45 @@ Endpoints: `/v1/chat/completions` (streaming and tool calls), `/v1/models`, `/to
 `/apply-template`, `/metrics`. One request at a time. There is no authentication: keep it on
 `127.0.0.1`.
 
-`amd-engine-server --help` lists every option; an option it does not know is refused. The ones
-most often needed:
+## Setup in detail
 
-| Flag | Meaning |
+<details>
+<summary><b>What you need</b></summary>
+
+| Item | Requirement |
 | --- | --- |
-| `--model FILE` | the first shard, if it is not in one of the places above |
-| `--ctx 65536 \| 131072 \| 262144` | context size (default 131072). `16384` and `32768` start as well and leave more VRAM to the desktop; they have not been measured |
-| `--host ADDR`, `--port N` | where to listen (127.0.0.1, 8090) |
-| `--device INDEX\|NAME`, `--list-devices` | which card to open, if the default (the RDNA3 card with the most VRAM) is not the right one |
-| `--spec 0…3` | speculation depth with the model's own MTP block (default 2) |
-| `--idle-unload SECONDS` | free the card after this long without a request |
-| `PF_MAX_TOK=2048` (environment) | prompt tokens per prefill chunk (default 1024): faster on long prompts, needs more VRAM |
-| `--mmproj FILE` | image input: `image_url` parts (data: URIs, base64) through the vision tower of FILE, 1024 tokens per image (`--image-min-tokens`, `--image-max-tokens`); its weights go on the card as far as more than `--vision-reserve` MiB (256) of VRAM stay free, the rest is streamed from host memory |
+| GPU | Radeon RX 7900 XTX (24 GB). About 21.7 GiB of VRAM must be free at 131072 context, so the desktop on the same card may hold at most roughly 2.4 GiB |
+| OS / driver | Linux with Mesa RADV. Developed on Arch Linux, kernel 7.3, Mesa 26.3.1. The driver must offer `VK_KHR_cooperative_matrix` |
+| Host RAM | Developed with 62 GiB. The engine keeps an 11.5 GB lookup table in RAM, and the 20.5 GB weight file sits in the page cache |
+| Build tools | Rust 1.99.1 through `rustup` (pinned in `rust-toolchain.toml`), the Vulkan loader, and `glslangValidator` from glslang 16.6 or newer (package `glslang`). Ubuntu 24.04 ships 15.1, which fails on one kernel: take the release from <https://github.com/KhronosGroup/glslang/releases> |
+| Model | Both shards of `Qwen4-35B-A3B-UD-IQ4_XS`, 32 GB together (see "Get the model") |
 
-### Before the first run
+</details>
+
+<details>
+<summary><b>Get the model</b></summary>
+
+The files are Unsloth's, from <https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF>. Put them into one
+directory:
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` | 20,516,282,464 | `9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832` |
+| `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf` | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+| `Qwen4-35B-A3B-mmproj-BF16.gguf` (only for image input) | 902,822,144 | `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` |
+
+The engine looks for the first shard in `./models/`, `~/.local/share/amd-engine/` and `~/Downloads/`;
+`--model FILE` or `AMD_ENGINE_MODEL=FILE` names any other place. The second shard is found beside
+the first.
+
+The first shard changed on 2026-12-07, when Qwen replaced the draft (MTP) block; the hash above is
+the file since then. A download from before (`513d029c…`) runs too, with fewer accepted drafts and
+so a lower decode speed; `amd-engine info` says which one a file is.
+
+</details>
+
+<details>
+<summary><b>Before the first run</b> (free the card, pin the clocks, check the upload)</summary>
 
 1. **Free the card.** Stop every other program that holds VRAM (other model servers, games). Check
    with `cat /sys/class/drm/card*/device/mem_info_vram_used`.
@@ -142,7 +161,29 @@ most often needed:
    `LimitMEMLOCK=infinity` in a systemd unit). Without it the server prints "n-gram table not
    locked" and still works.
 
-### If it does not start
+</details>
+
+<details>
+<summary><b>Server options</b></summary>
+
+`amd-engine-server --help` lists every option; an option it does not know is refused. The ones
+most often needed:
+
+| Flag | Meaning |
+| --- | --- |
+| `--model FILE` | the first shard, if it is not in one of the places the engine looks in |
+| `--ctx 65536 \| 131072 \| 262144` | context size (default 131072). `16384` and `32768` start as well and leave more VRAM to the desktop; they have not been measured |
+| `--host ADDR`, `--port N` | where to listen (127.0.0.1, 8090) |
+| `--device INDEX\|NAME`, `--list-devices` | which card to open, if the default (the RDNA3 card with the most VRAM) is not the right one |
+| `--spec 0…3` | speculation depth with the model's own MTP block (default 2) |
+| `--idle-unload SECONDS` | free the card after this long without a request |
+| `PF_MAX_TOK=2048` (environment) | prompt tokens per prefill chunk (default 1024): faster on long prompts, needs more VRAM |
+| `--mmproj FILE` | image input: `image_url` parts (data: URIs, base64) through the vision tower of FILE, 1024 tokens per image (`--image-min-tokens`, `--image-max-tokens`); its weights go on the card as far as more than `--vision-reserve` MiB (256) of VRAM stay free, the rest is streamed from host memory |
+
+</details>
+
+<details>
+<summary><b>If it does not start</b></summary>
 
 | Message | Meaning |
 | --- | --- |
@@ -155,61 +196,19 @@ most often needed:
 | `glslangValidator not found` (while building) | install the `glslang` package |
 | `shader compile failed: … extension not supported` (while building) | glslang is older than 16.6 |
 
-### Qwen Code
+</details>
+
+<details>
+<summary><b>Qwen Code</b></summary>
 
 `tools/qwen-code/settings.json` is a provider entry for the `qwen` CLI. Its `baseUrl` points at
 port 8080 (a llama-swap router on the development machine); change it to the port you started the
 server on.
 
-## Benchmark
+</details>
 
-The requests of `bench/PROTOCOL.md` against a running server; the prompt files are in
-`bench/workloads/`:
-
-```sh
-target/release/amd-engine-server --ctx 131072 &          # port 8090
-cargo run --release -p benchrun --bin bench-endpoint -- --prompts copy,long,reason
-```
-
-One warm-up request (`--no-warmup` skips it), then every prompt with seeds 1 to 5 and 512 generated
-tokens each. It prints decode and prefill tokens per second per prompt and writes every request to
-`bench/results/endpoint-STAMP.jsonl`, with the commit, the model files' hashes, driver versions and
-the card's state in the first line. `--help` lists the options; `bench/workloads/README.md` describes
-the prompts (`long80k`, `long128k`, `long250k` and replayed Qwen Code requests for deeper contexts).
-The numbers at the top of this page were taken with the clocks pinned (step 2 above) and nothing
-else on the card.
-
-`tools/bench-b7.sh` and the other scripts in `tools/` are the development machine's own runs: they
-assume its `card1`, its services and a text console. Read them before running one.
-
-## Tests
-
-`./check.sh` runs the format check, clippy and `cargo test --workspace --release`. The tests that
-run by default need no GPU; those that read the model skip without it. Everything that needs the
-card is `#[ignore]`d and run on purpose, one test at a time, on a free card, e.g.
-
-```sh
-cargo test --release -p engine --test load -- --ignored --nocapture
-```
-
-Some parity tests compare against llama.cpp and skip unless a CPU build of it is found
-(`AMD_ENGINE_LLAMA_REF`, see `crates/gguf/src/locate.rs`).
-
-## Where things are
-
-| Path | What |
-| --- | --- |
-| `crates/gpu` | Vulkan layer: memory, pipelines, pre-recorded command buffers |
-| `kernels/` | the GLSL compute kernels |
-| `crates/engine` | decode, prefill, attention, MoE, speculation, K/V cache |
-| `crates/server` | the OpenAI-compatible server |
-| `crates/gguf`, `model`, `tokenizer`, `template`, `quant` | file format, configuration, tokenizer, chat template, block formats |
-| `crates/reference` | CPU reference the kernels are checked against |
-| `bench/` | the benchmark protocol and its prompt files |
-| `TODO.md`, `TODO-history.md` | the plan, every measurement, and what was tried and dropped |
-| `research/` | specifications, prior art and audits |
-
-## Let an AI agent set it up
+<details>
+<summary><b>Let an AI agent set it up</b> (a prompt to paste)</summary>
 
 Paste this into a coding agent (Claude Code, Qwen Code, …) started in an empty directory on the
 machine with the card:
@@ -257,6 +256,74 @@ Steps:
    block (tokens per second). Check `journalctl -k` for amdgpu messages afterwards.
 9. Summarise: versions found, load time, decode speed, anything that differed from the README.
 ```
+
+</details>
+
+## Benchmark
+
+The requests of `bench/PROTOCOL.md` against a running server; the prompt files are in
+`bench/workloads/`:
+
+```sh
+target/release/amd-engine-server --ctx 131072 &          # port 8090
+cargo run --release -p benchrun --bin bench-endpoint -- --prompts copy,long,reason
+```
+
+<details>
+<summary>What it does and what it writes</summary>
+
+One warm-up request (`--no-warmup` skips it), then every prompt with seeds 1 to 5 and 512 generated
+tokens each. It prints decode and prefill tokens per second per prompt and writes every request to
+`bench/results/endpoint-STAMP.jsonl`, with the commit, the model files' hashes, driver versions and
+the card's state in the first line. `--help` lists the options; `bench/workloads/README.md` describes
+the prompts (`long80k`, `long128k`, `long250k` and replayed Qwen Code requests for deeper contexts).
+
+The numbers at the top of this page were taken with the clocks pinned ("Before the first run",
+step 2) and nothing else on the card.
+
+`tools/bench-b7.sh` and the other scripts in `tools/` are the development machine's own runs: they
+assume its `card1`, its services and a text console. Read them before running one.
+
+</details>
+
+## Tests
+
+`./check.sh` runs the format check, clippy and `cargo test --workspace --release`. The tests that
+run by default need no GPU; those that read the model skip without it.
+
+<details>
+<summary>GPU tests and llama.cpp parity tests</summary>
+
+Everything that needs the card is `#[ignore]`d and run on purpose, one test at a time, on a free
+card, e.g.
+
+```sh
+cargo test --release -p engine --test load -- --ignored --nocapture
+```
+
+Some parity tests compare against llama.cpp and skip unless a CPU build of it is found
+(`AMD_ENGINE_LLAMA_REF`, see `crates/gguf/src/locate.rs`).
+
+</details>
+
+## Where things are
+
+<details>
+<summary>Repository layout</summary>
+
+| Path | What |
+| --- | --- |
+| `crates/gpu` | Vulkan layer: memory, pipelines, pre-recorded command buffers |
+| `kernels/` | the GLSL compute kernels |
+| `crates/engine` | decode, prefill, attention, MoE, speculation, K/V cache |
+| `crates/server` | the OpenAI-compatible server |
+| `crates/gguf`, `model`, `tokenizer`, `template`, `quant` | file format, configuration, tokenizer, chat template, block formats |
+| `crates/reference` | CPU reference the kernels are checked against |
+| `bench/` | the benchmark protocol and its prompt files |
+| `TODO.md`, `TODO-history.md` | the plan, every measurement, and what was tried and dropped |
+| `research/` | specifications, prior art and audits |
+
+</details>
 
 ## Licence
 

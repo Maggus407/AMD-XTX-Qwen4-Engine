@@ -26,6 +26,11 @@ plan, frozen here). Tags follow `TODO.md` conventions: `host` = no GPU needed ·
   tiering ruled out. No prefill profiler exists (`bench.rs`: "no prefill path yet").
   Cheap zero-code first step: `PF_MAX_TOK=4096` probe at depth (F-section item).
   Biggest remaining TTFT item: 52.6 s at 128K vs 0.63 s short.
+  External claim to verify before investing: "Avalon" reports 6,258 tok/s prefill on the
+  same GPU (vs our 3,126–3,164 short / 2,286–2,435 at 128K; their cited 2,817 baseline
+  matches no current measurement). If real, prefill has ~2× kernel-level headroom and the
+  P-section's 5–8 % ceiling for compiler/hipBLASLt work is too pessimistic; the
+  chunk-size hypothesis tests with the PF_MAX_TOK probe above.
 - [ ] XT5 `host` **(droppable)** Why deep prefill leaves a less decode-aligned expert
   cache (LFU decay vs PCIe contention with cold KV reads) — only matters if XT2's design
   needs it.

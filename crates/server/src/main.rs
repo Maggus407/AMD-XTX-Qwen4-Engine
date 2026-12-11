@@ -226,6 +226,26 @@ fn main() {
     let loaded = Arc::new(AtomicBool::new(false));
     let mut app =
         App::new(&w.model, opt.ctx as usize, tx, loaded.clone()).unwrap_or_else(|e| die(e));
+    if let Some(name) = arg("--alias") {
+        app.model_id = name;
+    }
+    let number = |k: &str| {
+        arg(k).map(|v| {
+            v.parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .unwrap_or_else(|| die(format!("{k} {v}: a number")))
+        })
+    };
+    app.defaults = server::api::SamplingOverrides {
+        temp: number("--temp"),
+        top_p: number("--top-p"),
+        top_k: arg("--top-k").map(|v| {
+            v.parse()
+                .unwrap_or_else(|_| die(format!("--top-k {v}: a whole number")))
+        }),
+        present: number("--presence-penalty"),
+    };
     if let Some(v) = &opt.vision {
         let m = model::gguf::Model::open(&v.mmproj)
             .unwrap_or_else(|e| die(format!("cannot open {}: {e}", v.mmproj.display())));

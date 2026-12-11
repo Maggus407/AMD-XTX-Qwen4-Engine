@@ -276,7 +276,7 @@ fn from_chat(v: &Value) -> Value {
         "id": message_id(str_of(v, "id")),
         "type": "message",
         "role": "assistant",
-        "model": MODEL_ID,
+        "model": v["model"],
         "content": content,
         "stop_reason": stop_reason(str_of(&v["choices"][0], "finish_reason")),
         "stop_sequence": null,

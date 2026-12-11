@@ -79,7 +79,7 @@ impl Events {
                 "id": message_id(str_of(&v, "id")),
                 "type": "message",
                 "role": "assistant",
-                "model": MODEL_ID,
+                "model": v["model"],
                 "content": [],
                 "stop_reason": null,
                 "stop_sequence": null,

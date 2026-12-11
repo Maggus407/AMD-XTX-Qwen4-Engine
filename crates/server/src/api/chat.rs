@@ -207,6 +207,9 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
             msg = rx.recv().await.ok_or_else(gone)?;
         };
         drop(guard);
+        if par.json {
+            content = json_mode::json_only(&content).to_string();
+        }
         let mut message = json!({"role": "assistant", "content": content});
         if !reasoning.is_empty() {
             message["reasoning_content"] = Value::String(reasoning);
@@ -221,7 +224,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
             "id": id,
             "object": "chat.completion",
             "created": created,
-            "model": MODEL_ID,
+            "model": app.model_id,
             "choices": [{"index": 0, "message": message, "finish_reason": finish_reason(&stats, stopped, calls)}],
             "usage": usage(&stats),
             "timings": timings(&stats),
@@ -241,6 +244,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         head: [Option<String>; 2],
         id: String,
         created: u64,
+        model: String,
         _guard: CancelOnDrop,
     }
     impl St {
@@ -249,7 +253,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
                 "id": self.id,
                 "object": "chat.completion.chunk",
                 "created": self.created,
-                "model": MODEL_ID,
+                "model": self.model,
                 "choices": choices,
             })
         }
@@ -286,6 +290,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         head: [Some(String::new()), Some(String::new())],
         id,
         created,
+        model: app.model_id.clone(),
         _guard: guard,
     };
     let events = stream::unfold(st, |mut st| async move {

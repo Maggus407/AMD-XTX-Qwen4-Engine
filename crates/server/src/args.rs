@@ -9,7 +9,7 @@ amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an O
       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
       [--preload] [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
-      [--round-log FILE]
+      [--round-log FILE] [--alias NAME] [--temp N] [--top-p N] [--top-k N] [--presence-penalty N]
 
 Model and endpoint
   --model FILE         first shard of the model (…-00001-of-00002.gguf; the second lies beside it).
@@ -29,6 +29,10 @@ Model and endpoint
   --vision-reserve MIB VRAM to keep free when the projector's weights go on the card (256)
   --preload            load the model into VRAM at start instead of with the first chat request
   --idle-unload SEC    free the card after SEC seconds without a request
+  --alias NAME         the model name in responses (amd-engine)
+
+Sampling defaults, for requests that leave the field out (else the model card's values)
+  --temp N, --top-p N, --top-k N, --presence-penalty N
 
 Generation (the defaults are the measured configuration)
   --kv q8|f16          format of the K/V cache (q8 above a context of 65536, f16 at 65536)
@@ -54,7 +58,7 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 18] = [
+const VALUES: [&str; 23] = [
     "--model",
     "--host",
     "--port",
@@ -73,6 +77,11 @@ const VALUES: [&str; 18] = [
     "--image-max-tokens",
     "--vision-reserve",
     "--device",
+    "--alias",
+    "--temp",
+    "--top-p",
+    "--top-k",
+    "--presence-penalty",
 ];
 /// Options without one.
 const FLAGS: [&str; 5] = [

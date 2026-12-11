@@ -328,7 +328,7 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
     // The model card's defaults (thinking / non-thinking). Its presence penalty of 1.5 without
     // thinking is meant for prose: a forced tool call is all structure (every quote and brace it has
     // written would be penalised), so that one keeps 0 unless the request asks.
-    let d = match (p.think_mode, &p.call_seed) {
+    let card = match (p.think_mode, &p.call_seed) {
         (true, _) => Sampling::THINKING,
         (false, None) => Sampling::PLAIN,
         (false, Some(_)) => Sampling {
@@ -336,6 +336,7 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
             ..Sampling::PLAIN
         },
     };
+    let d = app.defaults.apply(card);
     let get = |key: &str, d: f32| Ok::<f32, ApiError>(num(req, key)?.map_or(d, |v| v as f32));
     let sampling = Sampling {
         temp: get("temperature", d.temp)?,

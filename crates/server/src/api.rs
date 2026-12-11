@@ -44,13 +44,15 @@ mod prompt_tokens;
 use prompt_tokens::PromptTokens;
 mod anthropic;
 mod chat;
+mod defaults;
+pub use defaults::SamplingOverrides;
 mod effort;
 mod json_mode;
 use chat::*;
 mod report;
 use report::*;
 
-/// The name the server answers with (any requested model name is accepted).
+/// The name the server answers with unless `--alias` gives another (any requested name is accepted).
 pub const MODEL_ID: &str = "amd-engine";
 
 #[derive(Default)]
@@ -79,6 +81,10 @@ pub struct App {
     /// Context cells of the decoder.
     pub ctx: usize,
     pub eog: Vec<u32>,
+    /// The model's name in every response: [`MODEL_ID`], or `--alias`.
+    pub model_id: String,
+    /// Sampling defaults from the command line.
+    pub defaults: SamplingOverrides,
     /// Tokens whose text is no part of an answer (control tokens other than the thinking / tool tags).
     hidden: Vec<bool>,
     jobs: Sender<Job>,
@@ -135,6 +141,8 @@ impl App {
             vision: None,
             ctx,
             eog,
+            model_id: MODEL_ID.into(),
+            defaults: SamplingOverrides::default(),
             hidden,
             jobs,
             loaded,
@@ -240,7 +248,7 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({
         "object": "list",
         "data": [{
-            "id": MODEL_ID,
+            "id": app.model_id,
             "object": "model",
             "created": app.started,
             "owned_by": "amd-engine",

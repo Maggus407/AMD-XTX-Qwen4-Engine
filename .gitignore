@@ -19,3 +19,8 @@ bench/results/*/*.rgp
 .claude/*.patch
 tools/tensor-dump/vision-dump
 tools/tensor-dump/dflash-dump
+# needle cases, token files and llama.cpp dumps (TODO NR2 / NR3): 25-180 MB, written again by
+# `tools/needle.py --cases`, `needle_trace --ids-only` and bench/results/NR3-20261211/dump.sh
+bench/results/NR*/cases/
+bench/results/NR*/**/ids/
+bench/results/NR*/llama/

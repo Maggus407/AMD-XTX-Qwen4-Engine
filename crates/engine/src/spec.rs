@@ -20,8 +20,9 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 mod chunks;
-use chunks::{CHUNK_MIN, Chunks};
+use chunks::{Chunks, chunk_min};
 mod generate;
+mod header;
 mod images;
 pub use images::ImageCells;
 mod resume;

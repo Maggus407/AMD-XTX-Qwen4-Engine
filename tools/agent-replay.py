@@ -18,6 +18,12 @@ per request; `max_tokens` 1 unless a block decodes. Blocks (each on a fresh serv
      the original prompt again
   D  growth to 222K, a compaction (the summary request, then system prompt + task + a 20K-token summary)
      and growth past 104K again
+  E  starts that are no appends (TODO TT1): a chat of one user message without tools on the fresh
+     server (`plain`), the session's first request (`first`), a second conversation on the same system
+     prompt and tools with another task (`second`: it should reuse the whole system part), a plain chat
+     again, then both conversations again
+  F  small appends (TODO TT3): at 64K and 245K a reply and a user message of 0 ... 48 words behind the
+     live sequence, about 17 ... 70 new tokens (`timings.prompt_n` has the count)
 
 Every row has the client's first-event and total times beside the server's `timings`, and the prompt's
 token count. Append-only requests (the previous request's prompt is a prefix and ended the live
@@ -49,7 +55,9 @@ TURNS = [[(x[0], int(x[1:])) for x in t.split("+")] for t in G2C.split(",")]
 # characters per token of the two sources (bench/workloads/README.md: characters / rendered tokens)
 CPT = {"long250k.txt": 858257 / 249978, "long80k.txt": 280392 / 65291}
 DEPTHS = {"A": [64000, 128000, 200000, 245000], "B": [64000, 128000, 200000, 245000], "C": [200000],
-          "D": [222000]}
+          "D": [222000], "F": [64000, 245000]}
+# words of the user message of block F's appends
+SMALL = [0, 4, 8, 12, 16, 20, 24, 32, 40, 48]
 APPENDS = [16, 256, 2048, 8192, 30720]
 
 
@@ -88,12 +96,13 @@ class Session:
         self.live_session = False  # that request's messages were the session's own (grow, rebase, compacted)
         self.rows = open(a.out, "w")
         self.misses = 0
+        self.plain = False  # requests without the session's tools and template arguments (block E)
         self.t0 = time.time()
 
     # requests ----------------------------------------------------------------------------------
 
     def body(self, messages, n, seed):
-        b = {k: self.base[k] for k in ("tools", "chat_template_kwargs", "reasoning_effort")}
+        b = {} if self.plain else {k: self.base[k] for k in ("tools", "chat_template_kwargs", "reasoning_effort")}
         b.update(model=self.a.model, messages=messages, max_tokens=n, temperature=1.0, top_p=0.95, top_k=20,
                  seed=seed, cache_prompt=True, stream=True, stream_options={"include_usage": True})
         return b
@@ -296,12 +305,44 @@ class Session:
         self.send("compacted", self.messages, session=True)
         self.grow(120000)
 
+    def block_e(self):
+        def plain(chars):
+            self.turn += 1
+            self.plain = True
+            text = self.probe.take(chars) + "\nSay in one sentence what this code is for."
+            self.send("plain", [{"role": "user", "content": text}], chars=chars)
+            self.plain = False
+
+        first = list(self.base["messages"])
+        task = "Find where the request queue is drained and describe the locking around it. " + self.growth.take(6000)
+        second = [first[0], {"role": "user", "content": [{"type": "text", "text": task}]}]
+        plain(1500)
+        for kind, msgs in (("first", first), ("second", second)):
+            self.turn += 1
+            self.send(kind, msgs)
+        plain(1500)
+        plain(4500)
+        for kind, msgs in (("first", first), ("second", second), ("first", first)):
+            self.turn += 1
+            self.send(kind, msgs)
+
+    def block_f(self):
+        for d in DEPTHS["F"]:
+            self.grow(d)
+            for words in SMALL:
+                if not self.live_session:
+                    self.rebase()
+                self.turn += 1
+                reply = {"role": "assistant", "content": "Read."}
+                ask = {"role": "user", "content": " ".join(["next"] * words) if words else "ok"}
+                self.send("small", self.messages + [reply, ask], append_only=True, words=words, depth=d)
+
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--url", default="http://127.0.0.1:18090")
     p.add_argument("--model", default="amd-engine")
-    p.add_argument("--block", choices="ABCD", required=True)
+    p.add_argument("--block", choices="ABCDEF", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--ctx", type=int, default=262144)

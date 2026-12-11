@@ -2,10 +2,26 @@
 
 use crate::decode::pf_max;
 
-/// Text chunks below this many cells are left to quiet windows and steps. About 74 ms of a chunk do
-/// not depend on its size (expert and dense weight decode, TODO 7.7), so few large chunks beat many
-/// small, and below this the quiet windows are cheaper (≈ 2.3 ms per token).
-pub(super) const CHUNK_MIN: usize = 40;
+/// Text chunks below this many cells are left to quiet windows and steps. A chunk of 16 … 60 cells
+/// costs about 45 ms whatever its size (it reads nearly every routed expert), a quiet window about
+/// 2.2 ms per token. Measured through the endpoint at 65K and 250K (TODO TT3; an append of n new
+/// tokens is a chunk of n − 2 cells behind one quiet step): from 24 cells on the chunk wins — 26 … 38
+/// new tokens take 62 … 94 ms to the first token through windows and 50 … 58 ms as a chunk — at 20
+/// cells both cost the same, at 16 the chunk loses 10 ms. 40 until 2026-12-11, from a build whose
+/// chunks had 74 ms of fixed cost (TODO 7.7).
+pub(super) const CHUNK_MIN: usize = 24;
+
+/// [`CHUNK_MIN`], or `PF_CHUNK_MIN` (1 … 64; a test switch, TODO TT3).
+pub(super) fn chunk_min() -> usize {
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let n = std::env::var("PF_CHUNK_MIN")
+            .ok()
+            .map_or(CHUNK_MIN, |v| v.parse().expect("PF_CHUNK_MIN"));
+        assert!((1..=64).contains(&n), "PF_CHUNK_MIN = {n}");
+        n
+    })
+}
 
 /// The chunks of a prompt of `np` tokens in a context of `ctx` cells, at most `pf` cells each.
 pub(super) struct Chunks {
@@ -32,7 +48,7 @@ impl Chunks {
     /// — but a cut chunk whatever its size: it ends where the next one must start.
     pub(super) fn min(&self, pos: usize, n: usize) -> usize {
         let whole = (self.np - 1).saturating_sub(pos).min(self.pf);
-        if n < whole { 1 } else { CHUNK_MIN }
+        if n < whole { 1 } else { chunk_min() }
     }
 
     /// How far chunks reach from `start` ([`end`]).

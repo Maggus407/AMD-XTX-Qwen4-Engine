@@ -6,9 +6,12 @@
 //
 // usage: tensor-dump -m MODEL -o OUTDIR -t "id,id,..." [-f REGEX] [-b UBATCH] [--threads N] [--kv f32|f16|q8]
 //                    [--ngl N]   (tensor-dump-vk = the same source against the Vulkan build, for --ngl)
-//                    [--no-logits] [--gen N] [-T TOKFILE] [--logits-from P]
+//                    [--no-logits] [--gen N] [-T TOKFILE] [--logits-from P] [--tail N]
 //   -T TOKFILE: the token ids from a file (separated by commas and/or whitespace) instead of -t
 //   --logits-from P: logits.bin holds positions P .. n-1 only (ne[1] = n - P); a deep corpus would not fit otherwise
+//   --tail N: the last N tokens (N <= UBATCH) are decoded as a chunk of their own, and tensors are written
+//             for that chunk only, to OUTDIR/tail/ (TODO NR3: a deep prompt's indexer scores for its last
+//             tokens; every chunk's would be gigabytes)
 //   --gen N: after the prompt, decode N tokens greedily one at a time (no tensor dumps for those steps) and
 //            write OUTDIR/gen.txt: one line per step "id top1_logit top2_id top2_logit"
 //   tokens are decoded in chunks of UBATCH (default: all at once); chunk k writes OUTDIR/c<k>/
@@ -36,6 +39,7 @@ struct dump_state {
     fs::path                dir;
     std::map<std::string, int> occ;
     int                     n_written = 0;
+    bool                    on = true; // false: this chunk writes nothing (--tail)
 };
 
 static bool want(const dump_state & st, const char * name) {
@@ -58,7 +62,7 @@ static void write_header(FILE * f, uint32_t kind, const int64_t ne[4]) {
 
 static bool cb_eval(struct ggml_tensor * t, bool ask, void * ud) {
     auto & st = *static_cast<dump_state *>(ud);
-    if (!want(st, t->name)) {
+    if (!st.on || !want(st, t->name)) {
         return false;
     }
     if (ask) {
@@ -127,6 +131,7 @@ int main(int argc, char ** argv) {
     int ngl = 0; // --ngl N: layers on the GPU (needs a build with a GPU backend: tensor-dump-vk)
     int n_gen = 0;
     int logits_from = 0;
+    int tail = 0;
     ggml_type kv = GGML_TYPE_F16;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -147,6 +152,7 @@ int main(int argc, char ** argv) {
         else if (a == "--ngl") ngl = std::stoi(next());
         else if (a == "--gen") n_gen = std::stoi(next());
         else if (a == "--logits-from") logits_from = std::stoi(next());
+        else if (a == "--tail") tail = std::stoi(next());
         else if (a == "-T") {
             FILE * tf = fopen(next().c_str(), "rb");
             if (!tf) {
@@ -183,6 +189,11 @@ int main(int argc, char ** argv) {
     }
     const int n = (int) toks.size();
     if (ubatch <= 0) ubatch = n;
+    if (tail < 0 || tail > std::min(ubatch, n)) {
+        fprintf(stderr, "--tail %d: at most UBATCH and the number of tokens\n", tail);
+        return 2;
+    }
+    const int head = n - tail; // tokens in front of the tail chunk
 
     llama_log_set(quiet_log, nullptr);
     llama_backend_init();
@@ -218,10 +229,12 @@ int main(int argc, char ** argv) {
 
     fs::create_directories(outdir);
     llama_batch b = llama_batch_init(ubatch, 0, 1);
-    for (int c = 0, p0 = 0; p0 < n; ++c, p0 += ubatch) {
-        const int m = std::min(ubatch, n - p0);
-        st.dir = fs::path(outdir) / ("c" + std::to_string(c));
-        fs::create_directories(st.dir);
+    for (int c = 0, p0 = 0, m = 0; p0 < n; ++c, p0 += m) {
+        const bool last = tail > 0 && p0 >= head;
+        m = last ? n - p0 : std::min(ubatch, (tail > 0 ? head : n) - p0);
+        st.on = tail == 0 || last;
+        st.dir = fs::path(outdir) / (last ? std::string("tail") : "c" + std::to_string(c));
+        if (st.on) fs::create_directories(st.dir);
         st.occ.clear();
         b.n_tokens = m;
         for (int j = 0; j < m; ++j) {

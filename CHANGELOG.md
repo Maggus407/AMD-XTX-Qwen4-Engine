@@ -26,6 +26,18 @@ what changes for someone who uses the engine.
   after about 10 ms instead of 40.
 - The engine stops using the card for good, with an error, at the first page fault or lost device instead
   of submitting more work (which had reset the card once in testing).
+- The checkpoint at the end of a conversation's system part is taken only when that part is at least
+  1,024 tokens long, and where it really ends (behind the client's system message, not only behind the
+  tool list). A chat without tools no longer starts with a chunk of the template's 13-token system block:
+  its first request gets the first token about 45 ms sooner (184 → 139 ms for a 466-token prompt). A new
+  conversation on the same system prompt and tools re-reads 3 tokens of it instead of up to 3,300 (first
+  token after 0.34 s instead of 0.60 s). `CKPT_HEADER_MIN=0` restores the previous rule.
+- An append of 26 to 38 new tokens to a conversation goes through a prefill chunk instead of single
+  windows: first token after 51–58 ms instead of 62–94 ms. `PF_CHUNK_MIN=40` restores the previous limit.
+- `--preload` loads the model into VRAM when the server starts instead of with the first chat request,
+  which then does not wait for the load (about 1.6 s). Off by default: the card is taken from the start.
+- `timings.prefix_n`: the prompt tokens a request shares with a conversation the engine still holds;
+  `prefix_n − cache_n` of them were read again.
 
 - Sessions (an outside audit, five findings):
   - a request that shares only the beginning of a parked conversation (a sub-agent on the same system

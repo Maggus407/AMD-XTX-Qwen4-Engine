@@ -9,6 +9,9 @@
 //! 4. `park_refused` — a park that host memory refuses releases no other parked conversation.
 //! 5. `scratch_handoff` — the vision tower borrows the prefill scratch while a cancelled prompt still
 //!    has its hidden row there: the row is moved out, the sequence goes on.
+//! 6. `header_points` — where a prompt's system part ends a chunk ends and its checkpoint is kept: a
+//!    second conversation on the same system part starts there; a prompt without tools gets no such
+//!    point behind the template's own 13-token system block (TODO TT1).
 //!
 //! Q8_0 cells at 65536 (the served format; `KV_Q8=0` for F16), `KV_HOT=4096 KV_SLOTS=2048` for the
 //! tiered cache. One test per process:
@@ -159,6 +162,25 @@ fn same(a: &Generated, b: &Generated) -> (usize, bool) {
         .filter(|(x, y)| x.to_bits() != y.to_bits())
         .count();
     (d, a.tokens == b.tokens)
+}
+
+/// Of two first-token logit rows: KL(a ‖ b), the largest difference of a logit, and whether the top
+/// token is the same.
+fn distance(a: &Generated, b: &Generated) -> (f64, f32, bool) {
+    let (la, lb) = (
+        a.first_logits.as_ref().unwrap(),
+        b.first_logits.as_ref().unwrap(),
+    );
+    let lsm = |l: &[f32]| {
+        let m = l.iter().fold(f32::MIN, |m, &x| m.max(x)) as f64;
+        let z = l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln() + m;
+        l.iter().map(|&x| x as f64 - z).collect::<Vec<f64>>()
+    };
+    let (pa, pb) = (lsm(la), lsm(lb));
+    let kl = pa.iter().zip(&pb).map(|(x, y)| x.exp() * (x - y)).sum();
+    let d = (la.iter().zip(lb)).fold(0f32, |d, (x, y)| d.max((x - y).abs()));
+    let top = |l: &[f32]| (0..l.len()).max_by(|&i, &j| l[i].total_cmp(&l[j]));
+    (kl, d, top(la) == top(lb))
 }
 
 /// llama.cpp's embedding rows of a reference image (`tools/vision/refs.sh`) and its grid.
@@ -566,4 +588,114 @@ fn scratch_handoff() {
     dec.destroy();
     dw.free(&g);
     assert_eq!(bad, 0);
+}
+
+/// TODO TT1 (DC9's header checkpoint). A prompt in the shape Qwen Code sends — the template's system
+/// block with the tool list, the client's system message, the first user turn — and a second
+/// conversation on the same system part: it must start at that part's end (both header checkpoints
+/// kept, the second one exact) and give what a run from an empty decoder with the same chunk ends
+/// gives. A prompt of one user message has its second message start 13 tokens in: no chunk ends
+/// there and no checkpoint is kept for it. The marks are found as the server finds them
+/// (`server::engine_worker::marks`).
+#[test]
+#[ignore = "needs the GPU"]
+fn header_points() {
+    let r = Rig::new();
+    let long = gguf::locate::prompt("long.txt");
+    let cut = |a: usize, n: usize| long.chars().skip(a).take(n).collect::<String>();
+    let turn = r.tok.encode("<|im_start|>", true)[0];
+    let system = r.tok.encode("system", false)[0];
+    let marks = |p: &[u32]| -> Vec<usize> {
+        let s: Vec<usize> = (0..p.len()).filter(|&i| p[i] == turn).collect();
+        let other = s.iter().copied().find(|&i| p.get(i + 1) != Some(&system));
+        s.get(1).copied().into_iter().chain(other).collect()
+    };
+    let head = r.tok.encode(
+        &format!(
+            "<|im_start|>system\n{}<|im_end|>\n<|im_start|>system\n{}<|im_end|>\n",
+            cut(0, 9_000),
+            cut(9_000, 6_000)
+        ),
+        true,
+    );
+    let conv = |user: &str| {
+        let mut p = head.clone();
+        p.extend(r.tok.encode(&format!("<|im_start|>user\n{user}"), true));
+        p.extend(r.ask("Name the three functions above that matter most."));
+        p
+    };
+    let pf = pf_max() as usize;
+    let p1 = conv(&cut(15_000, 12_000));
+    let m = marks(&p1);
+    let (h1, h2) = (m[0], m[1]);
+    assert!(h1 >= 1024 && h2 >= h1 + 1024, "header at {h1} / {h2}");
+    // the second conversation: its last chunk is a chunk in both runs it is compared in (a rest
+    // below 40 tokens would go through windows, which round differently)
+    let p2 = (0..20)
+        .map(|i| conv(&cut(40_000, 10_000 - 300 * i)))
+        .find(|p| (p.len() - 1) % pf >= 64 && (p.len() - 1 - h2) % pf >= 64)
+        .expect("no length whose last chunk is a chunk in both runs");
+    assert_eq!(marks(&p2), m);
+    let p3 = r.chat(&cut(50_000, 4_000));
+    let m3 = marks(&p3);
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &r.w.model, 1 << 30).unwrap();
+    let mut dec = r.decoder(&g, &dw, false);
+    let mut sess = Session::default();
+    sess.set_headers(&m);
+    let a1 = r.go(&mut dec, &mut sess, &p1, &[], 8, 3);
+    let held1 = dec.checkpoints();
+    let b1 = r.go(&mut dec, &mut sess, &p2, &[], 8, 3);
+    sess.set_headers(&m3);
+    let c1 = r.go(&mut dec, &mut sess, &p3, &[], 8, 3);
+    let held3 = dec.checkpoints();
+    sess.destroy(&mut dec);
+    let mut fresh = Session::default();
+    fresh.set_headers(&m);
+    let fb = r.go(&mut dec, &mut fresh, &p2, &[], 8, 0);
+    let fb_grid = r.go(&mut dec, &mut Session::default(), &p2, &[], 8, 0);
+    let fc = r.go(&mut dec, &mut Session::default(), &p3, &[], 8, 0);
+    let (sb, sg, sc) = (same(&b1, &fb), same(&b1, &fb_grid), same(&c1, &fc));
+    // chunk ends at the header against chunk ends on the grid: another realisation of the single-f16
+    // prompt pass (the pair attention sums a query's cells in the order of its pair's union)
+    let (kl, dmax, top) = distance(&b1, &fb_grid);
+    let agree = (b1.tokens.iter().zip(&fb_grid.tokens))
+        .take_while(|(x, y)| x == y)
+        .count();
+    println!(
+        "header_points: system part ends at {h1} / {h2}; first conversation {} tokens cold {:.2} s, checkpoints {held1:?}; \
+         second {} tokens shares {} and reused {} ({:?}, prompt {:.3} s; from an empty decoder {:.3} s); \
+         against a fresh run with the same chunk ends: logits differing {} tokens equal {}; with chunk ends on the \
+         grid alone: {} {} — first-token KL {kl:.3e}, largest logit difference {dmax:.4}, top token equal {top}, \
+         {agree} of {} tokens equal",
+        p1.len(),
+        a1.stats.prompt_s,
+        p2.len(),
+        b1.stats.prefix,
+        b1.stats.reused,
+        b1.stats.resume,
+        b1.stats.prompt_s,
+        fb.stats.prompt_s,
+        sb.0,
+        sb.1,
+        sg.0,
+        sg.1,
+        b1.tokens.len()
+    );
+    println!(
+        "  one user message: {} tokens, message starts at {m3:?}, checkpoints {held3:?}, prompt {:.3} s; \
+         against a fresh run: logits differing {} tokens equal {}",
+        p3.len(),
+        c1.stats.prompt_s,
+        sc.0,
+        sc.1
+    );
+    dec.destroy();
+    dw.free(&g);
+    assert!(held1.contains(&(h1 as u32)) && held1.contains(&(h2 as u32)));
+    assert_eq!(b1.stats.reused, h2, "the second conversation's start");
+    assert!(b1.stats.prefix >= h2 && b1.stats.prefix - h2 < 16);
+    assert_eq!(sb, (0, true), "the second conversation");
+    assert!(m3[0] < 64 && !held3.iter().any(|&c| (c as usize) < 64));
+    assert_eq!(sc, (0, true), "the prompt without a header");
 }

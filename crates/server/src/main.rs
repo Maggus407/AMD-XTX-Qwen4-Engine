@@ -126,6 +126,7 @@ fn main() {
                 .unwrap_or_else(|_| die("--idle-unload: seconds".into())),
         )
     });
+    opt.preload = a.iter().any(|x| x == "--preload");
     opt.round_log = arg("--round-log").map(std::path::PathBuf::from);
     let format = parsed("--prefill", "f16");
     engine::decode::set_prefill_format(
@@ -261,6 +262,10 @@ fn main() {
     });
     let (eog, special) = (app.eog.clone(), app.tok.special_ids());
     opt.turn_start = app.tok.token_id("<|im_start|>");
+    opt.system_role = match app.tok.encode("system", false)[..] {
+        [id] => Some(id),
+        _ => None,
+    };
     let worker = std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || engine_worker::run(rx, w, eog, special, opt, loaded))

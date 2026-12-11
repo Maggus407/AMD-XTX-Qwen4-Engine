@@ -15,6 +15,7 @@ pub(super) fn timings(s: &GenStats) -> Value {
     let (gm, gpt, gps) = per(s.predicted_n, s.predicted_s);
     json!({
         "cache_n": s.cache_n,
+        "prefix_n": s.prefix_n,
         "prompt_n": s.prompt_n,
         "prompt_ms": pm,
         "prompt_per_token_ms": ppt,

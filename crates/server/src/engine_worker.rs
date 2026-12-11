@@ -6,7 +6,7 @@
 //! an amdgpu reset, and the workload must not be repeated blindly from a desktop session.
 
 use crate::rounds::write_rounds;
-use crate::tower::{self, Tower, VisionOptions};
+use crate::tower::{self, Tower};
 use crate::worker::{Failure, GenStats, Job, SessionTimes};
 use engine::decode::Decoder;
 use engine::sample::{Mt19937, SampleParams};
@@ -16,52 +16,13 @@ use request::{gen_stats, session_for};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+mod marks;
+use marks::header_marks;
+mod options;
+pub use options::Options;
 mod request;
-
-pub struct Options {
-    /// 65536, 131072 or 262144 (tiered K/V cache).
-    pub ctx: u32,
-    /// Q8_0 K/V cells (the serving format at 131072) instead of F16.
-    pub kv_q8: bool,
-    /// MTP drafts per round (0 = no speculation) and the margin gate of the second draft.
-    pub depth: spec::Depth,
-    /// Suffix drafts (TODO C3 / C4); `None` = off.
-    pub suffix: Option<spec::suffix::SuffixPolicy>,
-    /// Static draft-head shortlist size (0 = full head) on top of a ring of 8,192 recent tokens.
-    pub shortlist: usize,
-    /// Free the card after this long without a request (`None` = keep the model loaded).
-    pub idle: Option<Duration>,
-    /// Bytes that must stay free in each heap on top of the weights when loading.
-    pub reserve: u64,
-    /// Append one JSON line per generation round to this file (TODO B6); `None` = off.
-    pub round_log: Option<std::path::PathBuf>,
-    /// Image input (TODO V7): the mmproj file; `None` = text only, nothing of vision is built.
-    pub vision: Option<VisionOptions>,
-    /// `<|im_start|>`: a prompt's second one starts the first user turn, where the system message ends
-    /// (TODO DC9: a checkpoint is kept there); `None` = unknown.
-    pub turn_start: Option<u32>,
-}
-
-impl Options {
-    /// The measured serving configuration (TODO 6.6 / 7.7): 131072 cells in Q8_0, depth 2 with the
-    /// margin gate 0.5 / 1, shortlist 40,960.
-    pub fn serving() -> Options {
-        Options {
-            ctx: 131072,
-            kv_q8: true,
-            depth: spec::Depth::SERVING,
-            suffix: None,
-            shortlist: 40960,
-            idle: None,
-            reserve: 1 << 30,
-            round_log: None,
-            vision: None,
-            turn_start: None,
-        }
-    }
-}
 
 fn failure(e: gpu::Error) -> Failure {
     match e {
@@ -81,6 +42,20 @@ pub fn run(
     loaded: Arc<AtomicBool>,
 ) {
     let mut broken: Option<String> = None;
+    if opt.preload {
+        // serves until the senders are gone or the card is freed (`idle`); later loads are lazy
+        let r = serve(&rx, &mut None, &w, &eog, &special, &opt, &loaded);
+        loaded.store(false, Ordering::Relaxed);
+        match r {
+            Ok(()) => {}
+            Err(Failure::Internal(m)) => {
+                eprintln!("engine: {m}");
+                broken = Some(m);
+            }
+            // the card is busy or short of memory: the first request tries again and answers 503
+            Err(e) => eprintln!("engine: preload: {e:?}"),
+        }
+    }
     while let Ok(job) = rx.recv() {
         if let Some(why) = &broken {
             job.sink.finish(Err(Failure::Unavailable(format!(
@@ -155,6 +130,7 @@ fn serve(
     }
     let mut sess = Session::default();
     let mut load_s = t_load.elapsed().as_secs_f64();
+    let waited = next.is_some();
     // TODO B6: a log that cannot be opened is reported, not fatal
     let mut round_log = opt.round_log.as_deref().and_then(crate::rounds::open);
     // While the model sits in VRAM the n-gram table stays in RAM: a row that memory pressure evicted
@@ -163,6 +139,10 @@ fn serve(
     if result.is_ok() {
         loaded.store(true, Ordering::Relaxed);
         eprintln!("engine: model loaded in {load_s:.2} s");
+        if !waited {
+            // loaded at start (`preload`): no request's `load_ms`
+            load_s = 0.0;
+        }
         // TODO B9: what the load allocated, per buffer class and heap, against the heap budgets
         for l in dec.memory_report(&dw).lines() {
             eprintln!("engine: {l}");
@@ -248,8 +228,7 @@ fn serve(
         };
         let cells = tower::cells(&req.images, &rows);
         if let Some(t) = opt.turn_start {
-            let at = req.prompt.iter().enumerate().filter(|e| *e.1 == t).nth(1);
-            session.set_header(at.map_or(0, |e| e.0));
+            session.set_headers(&header_marks(&req.prompt, t, opt.system_role));
         }
         let tier0 = dec.tier_acc();
         let params = SampleParams {

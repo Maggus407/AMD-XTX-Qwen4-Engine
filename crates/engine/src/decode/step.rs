@@ -150,6 +150,13 @@ impl<'g> Decoder<'g> {
                             SNAP_SEL + (il as u64 / 4) * SNAP_SEL_BYTES,
                             SNAP_SEL_BYTES,
                         );
+                        r.copy(
+                            &self.scratch.buffer,
+                            s.attn.iq - base,
+                            sn,
+                            SNAP_IQ + (il as u64 / 4) * SNAP_IQ_BYTES,
+                            SNAP_IQ_BYTES,
+                        );
                         r.barrier();
                     }
                 } else {

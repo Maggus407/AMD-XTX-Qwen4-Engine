@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Snapshot buffer layout: 40 residuals of 32 KiB, then 10 × (u32[512] blocks + u32 count, padded),
+/// then 10 × f32[512] indexer queries.
+pub(super) const SNAP_SEL: u64 = 40 * 32768;
+pub(super) const SNAP_SEL_BYTES: u64 = 2048 + 256;
+pub(super) const SNAP_IQ: u64 = SNAP_SEL + 10 * SNAP_SEL_BYTES;
+pub(super) const SNAP_IQ_BYTES: u64 = 2048;
+const SNAP_BYTES: u64 = SNAP_IQ + 10 * SNAP_IQ_BYTES;
+
+/// Debug copies of one step ([`Decoder::snapshots`]).
+pub struct Snapshots {
+    /// Residual [4 × 2048] after each of the 40 layers.
+    pub res: Vec<Vec<f32>>,
+    /// Per attention layer (3, 7, …, 39): selected indexer blocks, ascending.
+    pub sel: Vec<Vec<u32>>,
+    /// Per attention layer: the indexer queries [4 heads × 128], normed and rotated, as the score
+    /// kernel read them (TODO NR3: with the pooled keys of [`Decoder::cache_read`] the score of every
+    /// block can be computed again on the host).
+    pub iq: Vec<Vec<f32>>,
+}
+
 impl<'g> Decoder<'g> {
     /// Debug / test: `len` bytes at `off` of the cache block of attention layer `i` (0..10 = layers 3, 7,
     /// …, 39; 10 = the MTP block), laid out as [`AttnCache`] describes.
@@ -115,20 +135,17 @@ impl<'g> Decoder<'g> {
     /// layer's selected indexer blocks to a side buffer (read with [`Decoder::snapshots`]).
     pub fn enable_snapshots(&mut self) -> Result<()> {
         if self.snap.is_none() {
-            self.snap = Some(
-                self.gpu
-                    .buffer(Heap::Device, SNAP_SEL + 10 * SNAP_SEL_BYTES)?,
-            );
+            self.snap = Some(self.gpu.buffer(Heap::Device, SNAP_BYTES)?);
             self.rerecord()?;
         }
         Ok(())
     }
 
     /// Debug: residual after each of the 40 layers, and per attention layer the selected blocks
-    /// (ascending; all blocks when there are at most 512) of the last step.
+    /// (ascending; all blocks when there are at most 512) and the indexer queries of the last step.
     pub fn snapshots(&self) -> Result<Snapshots> {
         let sn = self.snap.as_ref().expect("snapshots not enabled");
-        let mut b = vec![0u8; (SNAP_SEL + 10 * SNAP_SEL_BYTES) as usize];
+        let mut b = vec![0u8; SNAP_BYTES as usize];
         self.gpu.download(sn, 0, &mut b)?;
         let f = |o: usize, n: usize| -> Vec<u32> {
             b[o..o + 4 * n]
@@ -151,7 +168,15 @@ impl<'g> Decoder<'g> {
                 f(o, n)
             })
             .collect();
-        Ok(Snapshots { res, sel })
+        let iq = (0..10)
+            .map(|a| {
+                f((SNAP_IQ + a as u64 * SNAP_IQ_BYTES) as usize, 512)
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect()
+            })
+            .collect();
+        Ok(Snapshots { res, sel, iq })
     }
 
     /// Debug (TODO T3): per cache with a slot cache, the slots `attn_promote` has given out since the

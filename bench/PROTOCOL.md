@@ -116,6 +116,24 @@ Set it to `0` to use the original MTP input path for comparison.
 quality and throughput experiments. For a quality comparison, an `e`-prefixed `Q91B_ENGINE_LABEL` writes each candidate
 to its own logits directories without replacing the existing reference dumps.
 
+## Needle retrieval (TODO NR, an occasional check)
+
+Not part of the checks after a change (decision of 2026-12-11): run now and then, after a batch of prefill,
+indexer or K/V cache changes or before a release. On the engine's server as the route starts it:
+
+    python3 -I tools/needle.py --url http://127.0.0.1:18090 --out DIR/gate.jsonl --suite gate
+    python3 -I tools/needle-report.py DIR/gate.jsonl
+    PF_MAX_TOK=2048 cargo test -p engine --release --test needle -- --ignored --nocapture
+
+`gate` is 24 cases (16K / 64K / 125K tokens; a constant or a function at the tail and at 90 / 50 / 10 %
+depth; no, similar and contradicting distractors), greedy; `--seeds 3` adds sampled runs, `--suite full`
+is the 67 cases of NR2 (4K … 250K, 30 minutes on the engine). A reply is sorted into a class; only `wrong`
+and `none` are retrieval losses and end the tool with exit 1 — `declined` (the model read the line and
+will not repeat it) and `cut` are not. The test teacher-forces the answer of three prompts in-process.
+Against llama.cpp: the same command on a `llama-server` with `--model qwen4-35b`, then both files to
+`needle-report.py` (NR2: 87 minutes for both engines, 50 of them llama.cpp re-reading each prompt).
+Where a needle is lost: `examples/needle_trace.rs` and `tools/needle-diff.py` (TODO NR3).
+
 ## Before the server exists (Phases 4–7)
 
 Rule 4 needs the HTTP endpoint of old 8.1 (`TODO-history.md`). Until then, engine numbers come from an in-process runner with the same

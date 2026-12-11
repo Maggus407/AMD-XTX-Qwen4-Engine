@@ -72,6 +72,9 @@ pub struct GenStats {
     /// Prompt tokens decoded for this request / taken from state the decoder still held.
     pub prompt_n: usize,
     pub cache_n: usize,
+    /// Prompt tokens shared with the best sequence the engine held, live or parked (TODO TT2):
+    /// `prefix_n - cache_n` were decoded again for want of a checkpoint.
+    pub prefix_n: usize,
     pub prompt_s: f64,
     pub predicted_n: usize,
     pub predicted_s: f64,

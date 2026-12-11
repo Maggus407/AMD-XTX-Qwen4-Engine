@@ -138,6 +138,7 @@ fn rig_with(
             sink.finish(Ok(GenStats {
                 prompt_n: req.prompt.len(),
                 cache_n: 0,
+                prefix_n: 0,
                 prompt_s: 0.5,
                 predicted_n: n,
                 predicted_s: 0.25,

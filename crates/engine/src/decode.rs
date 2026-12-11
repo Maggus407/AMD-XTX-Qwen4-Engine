@@ -29,6 +29,8 @@ mod scratch;
 pub use ckpt::*;
 mod build;
 mod debug;
+pub use debug::Snapshots;
+use debug::{SNAP_IQ, SNAP_IQ_BYTES, SNAP_SEL, SNAP_SEL_BYTES};
 mod experts;
 pub use experts::ExpertIds;
 mod memory;
@@ -70,18 +72,6 @@ pub const STEP_MTP_OUT_STRIDE: u64 = 1024;
 pub const STEP_MTP_H: u64 = 16384;
 /// Most draft steps per round.
 pub const MAX_DRAFT: usize = 4;
-/// Snapshot buffer layout: 40 residuals of 32 KiB, then 10 × (u32[512] blocks + u32 count, padded).
-const SNAP_SEL: u64 = 40 * 32768;
-const SNAP_SEL_BYTES: u64 = 2048 + 256;
-
-/// Debug copies of one step ([`Decoder::snapshots`]).
-pub struct Snapshots {
-    /// Residual [4 × 2048] after each of the 40 layers.
-    pub res: Vec<Vec<f32>>,
-    /// Per attention layer (3, 7, …, 39): selected indexer blocks, ascending.
-    pub sel: Vec<Vec<u32>>,
-}
-
 /// A recorded step: commands, kernel-family sections, and the residual buffer that ends up holding h_nextn.
 type Recorded<'g> = (Commands<'g>, Vec<(&'static str, usize)>, u64);
 

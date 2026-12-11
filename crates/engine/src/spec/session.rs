@@ -40,8 +40,9 @@ pub struct Session {
     /// The ends of the last two prompts (TODO DC9): their checkpoints are where a rewritten turn
     /// resumes, so eviction keeps them.
     pub(super) pins: Vec<usize>,
-    /// The end of the system message of the next prompt ([`Session::set_header`]); 0 = unknown.
-    pub(super) header: usize,
+    /// Where the system part of the next prompt ends ([`Session::set_headers`]), ascending; empty =
+    /// unknown or too short to be worth a checkpoint.
+    pub(super) headers: Vec<usize>,
     /// The suffix index of the last prompt (TODO DC11), for the next request to extend.
     pub(super) index: Option<suffix::SuffixIndex>,
 }
@@ -116,21 +117,29 @@ impl Session {
         true
     }
 
-    /// Forgets the live sequence: the next request decodes its whole prompt (or resumes a parked one).
-    /// The position where the next prompt's system message ends (the first user turn starts): a
-    /// prompt chunk ends there and its checkpoint is kept, so a compacted or rewritten history that
-    /// keeps the system message resumes after it (TODO DC9). 0 = unknown.
-    pub fn set_header(&mut self, pos: usize) {
-        self.header = pos;
+    /// Where the system part of the next prompt ends: `marks` = the positions of its message starts
+    /// that can be such a point, ascending — the server passes the prompt's second `<|im_start|>`
+    /// (the template's own system block with the tool list ends there) and the first one that opens
+    /// a turn other than `system`. A prompt chunk ends at each and its checkpoint is kept, so a new
+    /// conversation, a compacted or a rewritten history on the same system part resumes behind it
+    /// (TODO DC9, TT1). A mark closer than [`header::MIN`] tokens to the one before (or to the
+    /// prompt's start) is left out: the chunk that would end there costs more than the tokens.
+    pub fn set_headers(&mut self, marks: &[usize]) {
+        self.headers = header::points(marks, header::min());
     }
 
-    /// The checkpoints eviction keeps for a prompt ending at `pin`, and the header position (0 when
-    /// checkpoints are off: `every` = 0).
-    pub(super) fn keep(&self, pin: usize, every: usize) -> (Vec<usize>, usize) {
-        let hdr = if every > 0 { self.header } else { 0 };
-        let mut k = vec![pin, hdr];
+    /// The checkpoints eviction keeps for a prompt ending at `pin`, and the header positions (none
+    /// when checkpoints are off: `every` = 0).
+    pub(super) fn keep(&self, pin: usize, every: usize) -> (Vec<usize>, Vec<usize>) {
+        let hdrs = if every > 0 {
+            self.headers.clone()
+        } else {
+            Vec::new()
+        };
+        let mut k = vec![pin];
+        k.extend(&hdrs);
         k.extend(&self.pins);
-        (k, hdr)
+        (k, hdrs)
     }
 
     /// A prompt ended at `pin`: one of the two kept prompt ends.
@@ -141,6 +150,7 @@ impl Session {
         }
     }
 
+    /// Forgets the live sequence: the next request decodes its whole prompt (or resumes a parked one).
     pub fn clear(&mut self) {
         self.seq.clear();
         self.fed = 0;

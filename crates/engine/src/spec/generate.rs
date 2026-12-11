@@ -35,8 +35,9 @@ pub fn generate_in(
     let index = cfg.suffix.map(|_| sess.index_for(prompt));
     let plan = images::Plan::new(prompt, cfg.images);
     let start = begin(dec, sess, &mut st, prompt, &plan, spec, &cfg)?;
-    // TODO DC9: checkpoints that eviction keeps, and the end of the system message (a chunk ends there)
-    let (keep, hdr) = sess.keep(np - 1, cfg.ckpt_every);
+    // TODO DC9 / TT1: checkpoints that eviction keeps, and where the system part ends (a chunk ends
+    // at each of these positions)
+    let (keep, hdrs) = sess.keep(np - 1, cfg.ckpt_every);
     let ch = Chunks::new(np, dec.ctx as usize);
     // No prediction is read from a prompt token but the last: no LM head, no sampler. Whole groups of
     // MAX_COLS tokens go through one quiet window (TODO 7.1: every weight read once per group, columns
@@ -73,9 +74,11 @@ pub fn generate_in(
         // Prefill chunks first (TODO 7.1), of any size (7.7). A chunk with MTP cells needs the hidden
         // row of the position before it: after a window (a resumed sequence) one quiet step comes first.
         let left = np - 1 - pos;
-        let chunk = ch
-            .at(pos)
-            .min(if pos < hdr { hdr - pos } else { usize::MAX });
+        let to_hdr = hdrs
+            .iter()
+            .find(|&&h| h > pos)
+            .map_or(usize::MAX, |&h| h - pos);
+        let chunk = ch.at(pos).min(to_hdr);
         let fits = cfg.prefill && dec.prefill_fits(pos as u32, chunk as u32);
         let (rows, want_chunk) = plan.chunk(pos, chunk, fits, ch.min(pos, chunk));
         if want_chunk && (!spec || dec.prefill_ready(pos as u32)) {
@@ -85,7 +88,7 @@ pub fn generate_in(
             };
             let next = (pos + chunk, ch.at(pos + chunk));
             let (r, v) = std::thread::scope(|s| {
-                let h = (next.1 >= CHUNK_MIN).then(|| s.spawn(|| gather(next.0, next.1)));
+                let h = (next.1 >= chunk_min()).then(|| s.spawn(|| gather(next.0, next.1)));
                 let r =
                     dec.prefill_cells(&prompt[pos..pos + chunk], pos as u32, &ples, spec, &rows);
                 (r, h.map(|h| h.join().unwrap()))
@@ -93,7 +96,7 @@ pub fn generate_in(
             r?;
             ahead = v.map(|v| (next.0, next.1, v));
             pos += chunk;
-            if plan.due(cfg.ckpt_every, pos, last_ck, np) || (pos == hdr && hdr < np - 1) {
+            if plan.due(cfg.ckpt_every, pos, last_ck, np) || (hdrs.contains(&pos) && pos < np - 1) {
                 checkpoint(dec, &mut st, pos, None, &keep)?;
                 last_ck = pos;
             }

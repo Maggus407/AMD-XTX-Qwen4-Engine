@@ -28,16 +28,19 @@ pub(super) fn resume(
         dec.checkpoint_at(same as u32).map_or(0, |c| c as usize)
     };
     // The same for the parked sequences: is one of them the better start?
+    let mut shared = if sess.spec == spec { same } else { 0 };
     let best = sess
         .shelf
         .iter()
         .filter(|s| s.spec == spec)
         .filter_map(|s| {
-            let c = common(prompt, &s.seq).min(np - 1) as u32;
-            s.p.checkpoint_at(c).map(|r| (r as usize, s.used))
+            let c = common(prompt, &s.seq).min(np - 1);
+            shared = shared.max(c);
+            s.p.checkpoint_at(c as u32).map(|r| (r as usize, s.used))
         })
         .max()
         .filter(|&(r, _)| r >= r_live + SWAP_MIN);
+    st.prefix = shared;
     // A request that leaves the parked sequence before the end of that sequence's own prompt is
     // another branch of it (a sub-agent on the shared system prompt, an edited history): the
     // prefix is copied back and the sequence stays parked, so its own continuation still finds

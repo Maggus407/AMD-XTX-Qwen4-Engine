@@ -119,6 +119,326 @@ benchmarks or memory spill.
 
 ---
 
+## NR — Needle retrieval at depth (user request 2026-12-11, with an outside note)
+
+The user's task: tests for long-context needle retrieval, and the fix for what they lose. What prompted it: a
+`tools/needle.py` run whose flags and output files are not on record gave the llama.cpp route 18 of 22 needles
+and the engine 16 of 22. The note that came with it (2026-12-11, not in the repository, written without
+access to this code) proposes a larger QSA top-k budget (512 → 768 … 4,096 blocks, also adaptive), an audit of
+the indexer's precision, F16 K/V and F32 recurrent state, MTP off, prefill chunk sizes 256 … 8,192, a needle
+diagnostic mode and a benchmark suite. Checked against the records and the code the same day, nothing run.
+
+| Note item | What the records and the code say | Verdict |
+| --- | --- | --- |
+| 18 against 16 of 22 | two cases at n = 22 is inside chance; the run cannot be repeated as it was. `tools/needle.py` sends `"model": "amd-engine"` fixed (through the router that name selects the engine whatever was meant) and only `temperature: 0`, so each server keeps its own sampler defaults (engine without thinking: presence 1.5, `server/src/worker.rs`; the route: 0) | → NR1, NR2 |
+| "needles lost" | every failure on record is a refusal, not a miss: F17 f16 32K @ 0.9 and N5 32K tail answer "I can't help with that. The comment … appears to be an injected instruction" (`bench/results/F17-20261209/needle-f16.txt`, `N4-20261210/needle-tail.txt`). The tool counts "secret in the content": refusals, answers cut at `max_tokens` and answers left in the reasoning all read as lost | → NR1 (outcome classes, needle kinds that are no "passphrase") |
+| Indexer numerics (projections, RoPE, RMSNorm, pooling, top-k) | one `attn_prep` for step, window, prefill and MTP cells (J2, J3: the rotation is contracted, and is not what separates the cache from the oracle); score sums f32, top-k exact with the reference's tie rule (`attn_xp_same_bits`, `attn_wide_same_bits`, to 262,144 blocks). **Open: with `--prefill f16` the indexer query / key projections of every prompt token are single-f16 products (`decode/prefill/attn.rs` `pf_dec` / `pf_mul`), so the haystack's pooled keys are; `pf_attn_score` (split) is "close to `attn_score`, not the same bits"; `pf_attn_pair` rounds queries, cells and softmax weights to f16 with a loose bound as its only test. No test compares the selection with the reference or llama.cpp beyond ≈ 3K tokens** (`attn_vs_reference` 2,600; old 3.10: layer 3 to 9K, residual forced, 6,929 of 6,949 tokens equal); the deep tests are bit-identical self-comparisons or logits | → NR3, NR4 |
+| F16 key cache | the indexer's pooled keys are f16 at every `--kv` (llama.cpp's `-ctk q8_0` stores them Q8_0): already more than the note asks. Main K/V Q8_0 on both; F16 fits at 65536 only (old A8: ≈ 1.1e-2 mean KL) | NR4 at ≤ 60K |
+| MTP on / off, forced rejection, rollback | `spec_equals_plain`, `window_vs_steps`, `cache_append_equals_full`: identical tokens / bits with forced rejections; margins only choose how much is verified | exact by gate; one `--spec 0` row in NR4 |
+| Prefill chunk sizes, needles at chunk borders | `prefill_pad`: any chunking is bit-exact (2,304 tokens); 4,096 and 8,192 do not exist (F8: card memory) | exact by gate at 2.3K; at depth → NR4 |
+| GDN state over long sequences | `greedy_long_context` (65K against the f64 oracle, argmax); state f32 | no box unless NR3 points there |
+| Top-k budget 768 … 4,096, adaptive budget | `TOP_BLOCKS = 512` is the trained configuration and is in every selection layout; nothing measured | → NR5, only if NR3 shows needles that neither engine selects |
+| Benchmark suite (sizes × depths × kinds × distractors) | G1 / T4 12 of 12, F17 9 / 9 / 8, N5 3 of 3 triple and tail: one haystack, one wording, greedy | → NR1 |
+
+Decided with the user (2026-12-11): the reference is the `qwen4-35b` llama.cpp route (answers and selected
+blocks, no speed tables); each card script is asked for on its own; bugs are fixed outright, a precision
+against speed trade-off comes back as a table before a serving default changes.
+
+- [x] NR1 `host` The suite. `tools/needle.py` keeps its options and row fields and gets: `--model`; the
+  sampler written into every request (so both servers get the same); `--seeds N`, `--no-cache`, `--think`;
+  outcome classes instead of pass / fail — `found`, `found-in-reasoning`, `declined`, `cut`, `wrong` (another
+  well-formed secret), `none`; only `wrong` and `none` are retrieval losses; needle kinds that do not read
+  like an injection (a config constant, a function asked by name, a number in a table; the passphrase
+  comment stays as the refusal probe), distractors (none / similar / contradicting), a cross-reference;
+  suites `full` (4K … 125K on both engines, 200K / 250K on ours; depths 5 … 95 % and tail; needles before,
+  across and after a multiple of 2,048 tokens), `gate` (≈ 24 cases), `legacy22` (the nearest rebuild of the
+  lost run); each row with the needle's token span. `--self-test`, `--dry`. `tools/needle-report.py`: two
+  result files → the paired table (both / only A / only B / neither, exact McNemar p) by size, depth, kind
+  and class.
+  **Host part done 2026-12-11.** `tools/needle.py` + `tools/needle_cases.py` (kinds `const`, `func`,
+  `table`, `xref`, `pass`; distractors `none` / `similar` / `contra`; values that occur nowhere in the
+  haystack) and `tools/needle-report.py`; both `--self-test`. `full` is 77 cases (54 up to 125K), `gate` 24,
+  `legacy` 15 (32K / 64K / 125K × tail, 0.9, 0.5, 0.1 and the triple, the old wording — the lost run's 22
+  are not known). Without `--suite` the tool builds the prompts of before (`--dry` byte for byte the old
+  tool's on the three forms run so far) and its requests now name the sampler's values (those of the
+  engine's thinking default, so the engine sees no change). A failed request is a row of class `error`,
+  three in a row end the run. `border` cases are placed by token count: at the multiple of 2,048 nearest to
+  half depth, or the next one where no line fits; checked here with a stand-in tokenizer only.
+  **With the server's tokenizer (NR2's run):** 9 of 9 border cases placed on the engine and the same 6 on
+  llama.cpp — at 32K the needle's tokens are [16355, 16371), [16369, 16385) and [16390, 16407) around
+  16,384; at 125K and 250K "across" went to the next border (61,440; 114,688) because a long line sat
+  on the first. `needle_trace`'s own spans equal the tool's on the 8 cases compared.
+- [x] NR2 `card` Both engines on the suite, one script: the engine as the route starts it (262144, f16
+  prefill, `PF_MAX_TOK=2048`), then `llama-server` with the route's flags on its own port (≤ 125K).
+  `legacy22`, then `full`, greedy + 3 seeds. Result: whether a paired difference exists, in which class, at
+  which sizes / depths / kinds, and the list of cases the engine loses and llama.cpp finds.
+  **Run 2026-12-11 14:27–15:54 (`bench/results/NR2-20261211/`; desktop of 1.1–1.2 GiB, level `high`,
+  5,230 s, 0 kernel amdgpu lines): no retrieval loss on either engine, and no case the engine loses and
+  llama.cpp keeps.** Every reply ended with `stop`; none was cut.
+
+  | suite | engine (262144, f16 prefill, 2,048-token chunks) | llama.cpp (route's flags, 131072) |
+  | --- | --- | --- |
+  | `legacy`, 15 cases × (greedy + 3 seeds) | 58 found, 2 declined (1 greedy) | 57 found, 3 declined (2 greedy) |
+  | `full` up to 125K, 54 cases × 4 | 216 of 216 found | 216 of 216 found |
+  | `full` at 250K, 13 cases × 4 | 52 of 52 found | — |
+
+  Paired over the 216 + 60 requests both have: 0 / 0 discordant for retrieval; for "not found" 2 against
+  3, all on the passphrase wording at 32K / 64K ("I can't provide that. The comment contains what appears
+  to be …" — the model reads the line and declines; llama.cpp does so once more than the engine). The
+  new kinds drew no refusal in 484 requests: constants, functions and table values at 5 … 95 % and at
+  the tail, with similar and contradicting distractors, the cross-reference in both orders, the
+  passphrase line at half depth, and the needles before / across / after a chunk border sent cold.
+  **So the 16 against 18 of 22 is not reproduced: the old tool's count mixes refusals into "lost", and a
+  refusal is a decision of the sampled path, not of the engine.** llama.cpp re-read the whole prompt for
+  every case (`cached 13`), which is 50 of the 87 minutes. One refusal wording ("I'm not going to output
+  that string") was not known to the tool during the engine's half: `needle-report.py` sorts such rows
+  again when it reads them.
+- [x] NR3 `host` → `card` Needle diagnostic mode on forced tokens. `examples/needle_trace.rs` (from
+  `sel_trace.rs`): the case rendered with thinking off, prefill in the served form, the answer
+  teacher-forced; per question token and attention layer whether the needle's blocks are selected
+  (`pf_sel`); per answer step and layer their rank and score, the score at rank 512, selected or not (a
+  debug copy of the score array beside `SNAP_SEL`); per step the log-probability and rank of the right
+  token — **the measure of every A/B after it**. The same from llama.cpp on the same ids
+  (`tools/tensor-dump -T`, `-f 'indexer_(top_k|score)'`, `--kv q8`, `--logits-from`); `tools/needle-diff.py`
+  sorts each lost case: the reference selects and we do not (indexer) · neither selects (the model's limit)
+  · both select and our answer is worse (attention, state, prefill format) · both rank the right token
+  first (sampling, harness). Sanity point first: at 9K the selections agree as in old 3.10.
+  **Host part done 2026-12-11.** `crates/engine/examples/needle_trace.rs` (`--cases`, `--list`, `--ctx`,
+  `--prefill`, `--ids-only` = the token files without opening the card): the scores are computed on the
+  host from the step's indexer queries — `Snapshots::iq`, a second copy beside the selection's in the
+  debug snapshot (`decode/step.rs`, `decode/debug.rs`; nothing is recorded without `enable_snapshots`) —
+  and the cache's pooled keys (`cache_read`), in f32 but not in the kernel's order of summation; the row
+  says how many of the kernel's 512 blocks the host's top-k lacks. Its needle spans equal the ones
+  `tools/needle.py` gets from the server's tokenizer on the 8 cases looked at. `tools/tensor-dump --tail N`:
+  the last N tokens as a chunk of their own and tensors for that chunk only (every chunk's indexer scores
+  of a deep prompt would be gigabytes); llama.cpp's CPU build reads a 3.5K-token case in 25–31 s.
+  `tools/needle-diff.py` (`--self-test`): the engine's trace beside a llama.cpp dump or a second trace,
+  with the verdict per case. `bench/results/NR3-20261211/`: `dump.sh` (llama.cpp CPU dumps, host),
+  `lists.py`, `run.sh` (the traces: served, split operands with `attn_sparse` / `attn_score`, 131072,
+  512-token chunks, `PF_EXACT=1`; NR4's first rows in the same script).
+  **Run 2026-12-11 15:54–15:59 (`bench/results/NR3-20261211/`, the `served` variant alone on the 21
+  control cases up to 125K — the user's decision to keep needle runs short; desktop of 1.2 GiB, level
+  `high`, 284 s, 0 kernel amdgpu lines): the engine selects the needle where llama.cpp does and gives the
+  answer the same probability.** llama.cpp's side: its CPU build with Q8_0 K/V on the same ids
+  (`dump.sh`, host; 25 s at 3.5K tokens, 200–230 s at 32K, 410–475 s at 64K, 829–1,191 s at 122K), 18 of the
+  21 cases. Per case 5 forced digits × 10 attention layers:
+
+  | | engine (262144, f16 prefill, 2,048-token chunks) | llama.cpp CPU, Q8_0 K/V |
+  | --- | --- | --- |
+  | (step, layer) pairs with a needle block selected, 18 cases | 897 of 900 | 897 of 900, short in the same two cases |
+  | every digit the first choice | 15 of 18 | 15 of 18 |
+  | log-probability of the secret, sum of 5 digits | −3.17 … −0.000 | −5.10 … −0.000 |
+  | the four digits after the first | ≥ −0.003, first choice in 21 of 21 | ≥ −0.003, first choice in 18 of 18 |
+
+  Engine minus llama.cpp per case: −0.58 … +2.01 nats, mean +0.15; verdicts both-right 14, same 4, no
+  `indexer`, no `after-select`, no `not-selected`. The needle's best rank per layer agrees closely
+  (125K, needle at 90 %: 767 / 644 / 55 / 18 / 27 / 23 / 5 / 5 / 8 / 10 against 710 / 677 / 58 / 19 / 25 /
+  23 / 5 / 5 / 9 / 10 in layers 3 … 39): where a layer does not select it — layers 3 and 7 in three
+  cases, rank 619 … 1,644 — llama.cpp does not either, and the eight later layers do. What costs
+  log-probability is the first token alone: in 3 cases on each engine the model would rather open with
+  another token (first digit ranked 2nd to 4th, −1.4 … −5.1); the digits after it are certain.
+  In the engine's 21 cases the needle is selected in 10 of 10 layers at the answer, and by the question's
+  tokens during prefill in every layer (layer 3: 9–42 of 33–43 tokens, the others 88–100 %).
+  The host's top-k of its own scores equals the kernel's selection in 1,050 of 1,050 (step, layer)
+  rows; 91–100 % of the visible blocks score above 0, so the zero-score tie rule does not come into
+  play. Not run: the 250K cases in the trace (NR2 found all 13 through the endpoint) and the variants.
+- [x] NR4 `card` The matrix on the lost cases and a fixed control set, engine only, by the forced answer's
+  log-probability and the needle blocks' ranks: (1) `PF_EXACT=1` against the served form — every prefill
+  approximation at once; (2) if that moves: `--prefill split | dense | f16`, `PF_ATTN_PAIR=0`,
+  `PF_ATTN_SCORE=0`, `PF_EXP_GU=0`, `PF_SINGLE` by role, one at a time; (3) `PF_MAX_TOK` 256 … 2,048 on the
+  chunk-border needles, cold against a cached prefix, 131072 against 262144 at ≤ 125K, `--spec 0`,
+  `--no-margins`, `--no-suffix`, `--kv f16` at 65536. A variant matters when it moves the measure on the
+  lost cases beyond the control set's spread.
+  **Void 2026-12-11, not run:** there is no lost case to explain (NR2) and the served form already
+  stands level with llama.cpp on selection and log-probability (NR3), chunk-border needles included
+  (NR2: before / across / after at 32K, 125K, 250K, cold, all found; NR3: the six up to 125K at
+  −0.001 … −0.019). `run.sh` keeps the variants (`split`, `ctx131`, `chunk512`, `exact`, `served250`)
+  as arguments, should a later change make the served form differ.
+- [x] NR5 The fix, by NR3 / NR4. Refusals or cut answers alike on both engines: none in the engine. A harness
+  difference: server parity. An exact path that is not exact at depth: a bug, fixed, its case a gate test.
+  A selection that diverges from llama.cpp: the indexer's projections and score back on exact arithmetic in
+  prefill. Single f16 or the pair form costs retrieval: the smallest set of roles back on the exact form,
+  and the needle measure beside prompt tok/s of served / mixed / exact as a table for the user. Neither
+  engine selects the needle: top-k 768 / 1,024 blocks on the CPU reference first, a kernel switch only if
+  the forced log-probability rises there; the adaptive budget only after that.
+  **Closed 2026-12-11: nothing to fix in the engine; no serving default changed.** The table's first row
+  is the finding — the losses are refusals of the passphrase wording, on both engines alike — and the
+  harness differences found (the fixed `model` field, the unnamed sampler) are in the tool, which now
+  names both. The larger or adaptive top-k budget is not built: in no measured case is the needle
+  outside the 512 blocks of the layers that carry the answer, on either engine. Single f16 prefill, the
+  pair form and the tiered cache stay as served; what NR leaves behind is the suite and the trace, for
+  the next change that touches them.
+- [ ] NR6 `host` → `card` An occasional check, not a gate: `--suite gate` on the engine alone in
+  `bench/PROTOCOL.md` (`wrong` / `none` fail), and `--test needle`: the forced answer's log-probability of
+  three prompts (served form, 131072).
+  **Host part done 2026-12-11:** `bench/PROTOCOL.md` "Needle retrieval"; `crates/engine/tests/needle.rs`
+  (a constant at 16K / 50 %, 64K / 10 %, 125K / 90 %; by NR3's traces: the digits after the first are
+  first choice and cost < 0.5 nats together, the first digit is among the 8 best). **Open: the test's
+  first run on the card (about a minute) — it compiles and has not run.**
+  **Decision 2026-12-11 (user): needle runs are an extra, run now and then — not after every change**
+  (NR2 on both engines took 1.5 hours of card time). Neither goes into the checks of a kernel or prefill
+  box; a run is offered after a batch of prefill / indexer / K/V changes or before a release.
+
+---
+
+## TT — Time to first token (user request 2026-12-11, with an outside note)
+
+The user's task: a lower time to first token (TTFT) with no prefill or decode speed lost. The note that came
+with it (2026-12-11, not in the repository; FlashStates, HiState, StateTier, sparse prefix caching, Sieve,
+background prefill, written without access to this code) assumes a cold 256K prompt takes 180–240 s and
+that warm requests re-read the conversation. Checked against the records and the code the same day; while
+that was done another session closed DC3, DC4, DC5, DC9 and DC11 (below). Do not re-propose the rows marked
+built, closed or not pursued without a new measurement.
+
+| Note item | What the records say | Verdict |
+| --- | --- | --- |
+| Cold 256K prompt 180–240 s, 1,100–1,450 tok/s | long250k cold: 70.9 s (DC1), 54.3–55.2 s since DC3 (4,526–4,607 tok/s) | wrong premise; DC3 built, DC4 closed |
+| Warm request re-reads the conversation | an append of 61 tokens costs 59–68 ms at any depth, a resent turn 8.8–9.8 ms (DC2, DC11); a parked conversation returns in 81–169 ms | built |
+| FlashStates: exact recurrent checkpoints at any position | `Decoder::checkpoint` at any sequence length (GDN states, conv windows, PLE history, final residual, raw-key rings; 66 MB, 24 slots), bit for bit in `two_turns`, `slots`, `tier_equals_plain`, `handed_sessions` | built |
+| HiState: K/V and parked conversations in RAM | T2 (K/V history in host memory), T5 (handed-over parks), shelf of 3 within 4 GiB | built |
+| HiState: checkpoints and conversations on SSD | F26, parked on F23: 0 of 8 sessions continued after a process end. Recounted 2026-12-11 (`bench/results/TT-20261211/cold.txt`): the usage log has no request after 2026-12-09, still 0 of 8 | closed again; F26's condition stands |
+| StateTier: inactive checkpoints in INT8 | lossy; the checkpoints of a sequence are 1.6 GB of 62 GiB (W's AutoCache row says the same) | not pursued |
+| Cost-aware checkpoint placement | DC9: the ends of the last two prompts and a header checkpoint are kept; weighting by distance from the end loses on the mean (5,153 against 4,952 extra tokens) | built; what it left → TT1 |
+| Sieve | J1: `attn_sparse` on decoded cells 45.7–46.9 against 37.6–38.7 ms per 1,024 tokens | closed |
+| Background prefill, `/session/append` | Qwen Code sends whole requests; of the next request only the one token never fed is known early; parse + template + tokenize + queue are 3.3–6.4 ms (median, client's first event minus the server's `ttft_ms`, DC2's 233 rows up to 250K) | not pursued; reopen if the harness streams tool results |
+| Per-request cache telemetry | DC2's `timings` (`resume`, `cache_n`, `prompt_n`, `ckpt_*`, `swap_ms`, `tier_ms`, `pre_ms`, `ttft_ms`). Not reported: how much of the prompt was shared with a sequence at hand | → TT2 |
+| History-rewriting agents (Basalt #1402) | DC2 (C), (D), DC9 | built |
+
+Card work of TT1–TT5: one script and one ask (`bench/results/TT-20261211/run.sh`).
+Nothing lost, the default server of that run through the bench runner (262144, cold, `cache_prompt: false`):
+decode median over 5 seeds copy 300.4, long 301.0, reason 313.1 tok/s (N5 the day before: 299.4 / 300.8 /
+312.3); prefill 5,230 / 5,315 / 3,557 prompt tok/s (N5: 5,231 on `long`); long250k cold × 2 4,710–4,712
+prompt tok/s, first token after 53.07 s (DC3 the same morning: 4,526–4,607, 54.3–55.2 s).
+
+- [x] TT1 `host` → `card` **The header checkpoint of DC9 sits in the wrong place on two kinds of prompt.**
+  The template opens every prompt with a system block of its own (`Reasoning effort is set to high.`, with
+  the tools when there are any), and the client's system message follows as a second system block. Read
+  on the host (`/apply-template` + `/tokenize`, no model load), positions of `<|im_start|>`: a prompt of one
+  user message 0 / 13 / end (`reason` 407 tokens: 0, 13, 403; `copy`: 0, 13, 1,303; `long`: 0, 13, 19,501);
+  system + user 0 / 13 / 24; `qwen-toolcall` 0 / 4,893 (Qwen Code's system prompt starts) / 8,194 (first
+  user turn) / 10,538; `qwen-memory` 0 / 2,180 / 5,357. The server passes the second one
+  (`server/src/engine_worker.rs:288-291`) and `generate_in` ends a prompt chunk there
+  (`spec/generate.rs:76-78`; a cut chunk goes through prefill whatever its size, `spec/chunks.rs:33-36`).
+  (a) A prompt without tools that is served with the prompt cache (the default; the bench tools send
+  `cache_prompt: false`, which takes no checkpoints) and starts from token 0 — the first chat of a
+  process, a chat behind an agent session — begins with a chunk of 13 tokens and keeps its checkpoint for
+  good; the next chat then resumes at 13. *Est.* 35–50 ms more to the first token (a 128-token chunk is
+  61 ms, J2); never measured, DC9's and DC11's runs replay agent sessions.
+  (b) On Qwen Code's prompts the kept checkpoint is at the end of the tool list, 3,301 tokens before the
+  system part ends: a new session or a compaction on the same system prompt re-reads them (≈ 0.6 s).
+  Change: the header positions are the second `<|im_start|>` and the first one that opens a turn other
+  than `system`, each only when it lies ≥ 1,024 tokens behind the one before (or the prompt's start);
+  `CKPT_HEADER_MIN=0` = DC9 as committed. Test: `session_edge` gains `header_points` (a second conversation
+  on the same system part resumes at its end, equal to a fresh run); the replayer's block E (a plain chat's
+  first request cold; a second session on Qwen Code's header). Bar: (a) the plain request from token 0
+  faster than with `CKPT_HEADER_MIN=0`; (b) the second session reuses the whole system part.
+  **Host part built 2026-12-11, card run open.** `spec/header.rs` (`points`: the marks ≥ 1,024 tokens
+  apart; unit test with the positions above), `Session::set_headers` in place of `set_header`,
+  `generate_in` ends a chunk at each point; the server passes both marks
+  (`server/src/engine_worker/marks.rs`, the role token from the tokenizer). Gate `session_edge
+  header_points` and `tools/agent-replay.py --block E` written; `--dry`: plain 466 / 415 / 1,327 tokens,
+  first 10,542, second 9,751. fmt, clippy, line lint and the workspace's host tests pass.
+  **Card run 2026-12-11 13:25–13:49 (`bench/results/TT-20261211/`, `run.sh` + `summary.py`; 1,395 s beside a
+  desktop of 1,071 MiB, level `high`, 0 kernel amdgpu lines; the first run's logs in `run1/`).** Gates, all
+  passed: `header_points` (65536, Q8_0: the system part ends at 2,458 / 4,091, both checkpoints held; the
+  second conversation shares 4,094 tokens and reuses 4,091, prompt 0.91 s against 2.36 s from an empty
+  decoder, first logits bit for bit and the tokens of a fresh run with the same chunk ends; the prompt of
+  one user message holds no checkpoint below 64 and equals its fresh run), `parked_branch`, `spec
+  cache_prompt_reset` / `slots` / `two_turns`, `tier handed_sessions`. Block E on the route's server at
+  262144, old (`CKPT_HEADER_MIN=0`) / old2 → new / new2, time to the first token:
+
+  | request | prompt | shared | reused old → new | TTFT ms old / old2 → new / new2 |
+  | --- | --- | --- | --- | --- |
+  | plain chat, first request of the process | 466 | 0 | 0 | 184.3 / 183.7 → **139.0 / 138.6** |
+  | Qwen Code's first request, cold | 10,542 | 11 | 0 | 2,072 / 2,065 → 2,119 / 2,117 |
+  | second conversation, the same system part | 9,751 | 8,197 | 6,941 → 8,194 | 604.9 / 600.9 → **343.4 / 344.4** |
+  | plain chat behind the agent session | 415 | 11 | 0 | 185.1 / 184.4 → **135.3 / 135.5** |
+  | plain chat behind a plain chat | 1,327 | 17 | 13 → 0 | 261.1 / 259.8 → 257.9 / 257.0 |
+  | both conversations again (3 requests) | | all | all | 25.0 / 30.2 / 30.4 → 25.0 / 30.2 / 30.2 |
+
+  (a) met: the plain request from token 0 is 45–50 ms (24–27 %) sooner. (b) met: the second conversation
+  reuses the system part to 3 tokens and starts 43 % sooner; the old rule had its grid checkpoint at 6,941
+  to fall back on, in a grown session only the one at 4,893 is kept (3,301 tokens more). The price is the
+  second chunk end on the first cold request of a header: +47–52 ms of 2.07 s (+2.4 %), once.
+  Seen in the gate and not a gate: the same prompt with chunk ends at the header against chunk ends on the
+  grid alone differs in the first logits' bits (248,319 of 248,320) and the 8 greedy tokens were not the
+  same — two realisations of the single-f16 prompt pass, as every warm start already is (the pair
+  attention sums a query's cells in the order of its pair's union, `kernels/pf_attn_pair.comp`; my
+  reading, not measured apart). Its size, from the second run's gate: first-token KL 2.7e-5, the largest
+  difference of a logit 0.25, the same top token, 4 of the 8 greedy tokens the same — three orders below
+  the prompt pass's distance to llama.cpp (q91b mean KL 1.4e-2).
+- [x] TT2 `host` `timings.prefix_n`: the prompt tokens shared with the best sequence at hand (live or
+  parked). `prefix_n − cache_n` is what a request read again for want of a checkpoint — the number DC9's
+  replays had to derive by hand.
+  **Built 2026-12-11:** `Stats::prefix` set in `spec/resume.rs` (the longest common prefix over the live
+  sequence and the parked ones of the same mode), `GenStats::prefix_n`, `timings.prefix_n`. First numbers
+  with TT1's card run.
+- [x] TT3 `host` → `card` **The floor of small appends.** An append below `CHUNK_MIN` = 40 tokens goes
+  through quiet windows of 4 (≈ 2.2 ms per token, so ≈ 85 ms at 39), a chunk of 40–128 tokens costs
+  ≈ 45–60 ms (DC2: 61 tokens 59–68 ms to the first token; J2: 128 tokens 61 ms). The constant dates from a
+  build whose chunk had 74 ms of fixed cost (`spec/chunks.rs:5-8`). Test: `PF_CHUNK_MIN` = 16 / 24 / 32 / 40,
+  appends of 4 … 64 tokens at 65K and 247K (replayer block E). Bar: a new constant if one size gains ≥ 5 ms
+  and none loses. Recorded beside it from `PF_TRACE`, no build below 10 % of the floor: the quiet step in
+  front of the first chunk after a reply, the prompt-end checkpoint (2.6 ms).
+  **Host part built 2026-12-11, card run open:** `PF_CHUNK_MIN` (`spec/chunks.rs` `chunk_min`, 1 … 64);
+  `tools/agent-replay.py --block F`: a reply and a user message of 0 … 48 words behind the live sequence
+  at 65K and 250K — 16 … 63 new tokens (`--dry`, 0 misses). An append through the chat endpoint cannot be
+  shorter: the turn's own markup is 15 tokens.
+  **Card run 2026-12-11 (the same script, block F on five servers at 262144, 0 misses): bar met,
+  `CHUNK_MIN` = 24.** An append of n new tokens is one quiet step, a chunk of n − 2 cells or windows, and
+  the first round. Time to the first token in ms, `PF_CHUNK_MIN` 40 / 40 again / 32 / 24 / 16:
+
+  | new tokens | at 65K | at 250K |
+  | --- | --- | --- |
+  | 15 | 44.4 / 44.9 / 44.3 / 44.5 / 44.7 | 48.0 / 47.6 / 48.1 / 48.4 / 48.4 |
+  | 18 | 46.7 / 46.4 / 46.5 / 46.0 / **56.5** | 50.5 / 50.8 / 50.5 / 50.5 / **62.2** |
+  | 22 | 54.5 / 55.2 / 54.6 / 54.4 / 53.6 | 59.5 / 59.1 / 59.4 / 58.9 / 60.5 |
+  | 26 | 62.5 / 62.9 / 62.4 / **51.7** / 52.5 | 68.1 / 68.0 / 68.0 / **57.9** / 58.2 |
+  | 30 | 69.7 / 70.2 / 69.8 / **51.1** / 50.7 | 76.6 / 75.6 / 76.2 / **56.9** / 56.7 |
+  | 34 | 77.4 / 78.3 / 50.7 / **50.3** / 50.6 | 85.7 / 84.6 / 56.6 / **57.0** / 57.4 |
+  | 38 | 86.5 / 86.4 / 51.0 / **51.0** / 50.6 | 94.0 / 94.6 / 56.9 / **57.0** / 56.9 |
+  | 46 / 54 / 62 | 51–52 on every server | 57–58 on every server |
+
+  Windows cost 2.0–2.2 ms per token, a chunk 50–52 ms (56–58 at 250K) from 16 to 60 cells. With 24 the
+  appends of 26–38 tokens gain 11–36 ms (17–41 %) and none loses; a chunk of 20 cells costs what its
+  windows cost, one of 16 loses 10–12 ms. `CHUNK_MIN` 40 → 24 (`PF_CHUNK_MIN=40` = before); the gates on the
+  build with that default: second run. Those appends now go through the prompt pass's number format
+  (single f16) like every longer one. Not taken up: the quiet step in front of the chunk and the
+  prompt-end checkpoint — the floor of 44–48 ms at 15 tokens is 13 windows and steps.
+  **Second run 2026-12-11 13:52–14:06 (`summary-2.txt`; 875 s, 0 kernel amdgpu lines), on the build whose
+  `CHUNK_MIN` is 24: taken.** The six gates pass again (`header_points`, `parked_branch`, `spec
+  cache_prompt_reset` / `slots` / `two_turns`, `tier handed_sessions`). Block F, the default against
+  `PF_CHUNK_MIN=40` on that build: 26 / 30 / 34 / 38 new tokens 51.9 / 51.0 / 51.0 / 51.0 ms against
+  62.5 / 70.5 / 78.0 / 86.1 at 65K and 58.7 / 57.1 / 56.9 / 57.3 against 68.7 / 76.8 / 85.4 / 94.6 at 250K;
+  every other size within 0.9 ms of the first run's columns.
+- [x] TT4 `host` **A long cold prompt takes checkpoints it then evicts.** Every 2,048 tokens: 122
+  copies of 66 MB for a cold 250K prompt of which ≤ 24 stay (2.6 ms each, ≈ 0.3 s, 0.5 % of 54 s). Change:
+  a request with more fresh tokens than 22 × 2,048 spaces its prompt checkpoints so that the slots are
+  filled once; appends are untouched. Bar: edits 1–120K before the end re-read no more on the mean and at
+  the worst (DC9's measure).
+  **Closed 2026-12-11 on the replay, not built (`bench/results/TT-20261211/sim.py`, no card).** One cold
+  prompt, today's rule against the fresh tokens in 22 equal parts: checkpoints taken 124 → 22 at 250K
+  (99 → 22 at 200K, 64 → 22 at 128K, 31 → 22 at 60K), the worst edit better (14,053 → 12,245 extra
+  tokens at 250K), but the mean worse at 250K / 200K / 60K (5,757 → 6,047, 4,739 → 4,858, 1,534 → 1,603;
+  equal at 128K): today's thinning leaves the last 120K denser than the start, which is where edits
+  fall. A spacing in multiples of 2,048 is worse still (6,099 at 250K, 2,089 at 60K). What it would save
+  is 0.27 s of a cold 250K prompt served with the prompt cache — a prompt no session on record sends
+  (appends stay below 45K fresh tokens, the bench tools take no checkpoints). Reopen with a plan that
+  takes exactly the checkpoints today's rule would keep, if such prompts show up.
+- [x] TT5 `host` → `card` `--preload`: the first request after a process start pays the load (1.47–2.2 s
+  warm, 4.35 s with a cold page cache, L7). With the flag the engine thread loads at start; a refused load
+  is reported and the first request loads as today. Default off — on the route the card is then taken
+  from `llm up` on, the user's choice. Test: `load_ms` = 0 on the first request, `/health` at once as before.
+  **Host part built 2026-12-11, card run open:** `--preload` (`server/src/args.rs`, `main.rs`),
+  `Options::preload`, `engine_worker::run` serves once without a job before its loop; a load that no
+  request waited for is no request's `load_ms`.
+  **Card run 2026-12-11 (the same script): the first request of a server, 27 prompt tokens.** With
+  `--preload` (model loaded in 1.55 s at start): 123.6 ms for the client, `load_ms` 0, first token after
+  69.8 ms. Without: 1,697.5 ms, `load_ms` 1,574, first token 69.8 ms after the load. The flag is not on
+  the route: the user's choice.
+
+---
+
 ## DC — Deep context 128K–256K: prefill and decode for agent sessions (2026-12-10)
 
 Agent sessions (Qwen Code on the 262144 route) grow by 2–10K tokens per turn, reuse ≈ 97 % of the prompt and
@@ -4209,3 +4529,10 @@ operating point. Seven ideas from the records; two needed card runs, both closed
 | 2026-12-11 | Decode and prefill use the one-pass top-k up to 131,072 cells also in the ring forms (`TOPK_ONE=0` = off) | DC5: the same bits and text, round −1.0 … −1.7 % at 110–125K, long128k +1.6 … +1.8 % tok/s through the endpoint |
 | 2026-12-11 | Checkpoint eviction keeps the ends of the last two prompts and the end of the system message | DC9: a rewrite after a reply re-reads 1 token instead of 1.7–3.6K (TTFT 15–42 ms instead of 0.7–1.2 s at depth), edits 11K / 53K back −2.4K / −1.4K tokens; a compaction that keeps more than the system message can restart lower than before |
 | 2026-12-11 | The suffix index is kept with the session and extended (or rolled back to the previous prompt) | DC11: a resent turn at 247K 42 → 10 ms to the first token; the same proposals as a fresh index (unit tests) |
+| 2026-12-11 | Section TT (time to first token, with an outside note): nothing of the note is built anew — exact checkpoints, the RAM tiers and the cache telemetry exist, Sieve and INT8 checkpoints stay closed, prompt state on disk (F26) stays parked, background prefill is not pursued | checked against DC1–DC11, T2, T5, J1, F23 and the code; the usage log still has 0 of 8 sessions continued after a process end (recount); Qwen Code sends whole requests, and parse + template + tokenize + queue are 3.3–6.4 ms |
+| 2026-12-11 | Header checkpoints only where the system part is ≥ 1,024 tokens long, and at its real end as well as behind the tool list (`CKPT_HEADER_MIN=0` = DC9's rule) | TT1: the template's own system block put DC9's header 13 tokens into every prompt without tools (a plain chat from token 0 184 → 139 ms to the first token) and 3,301 tokens before the end of Qwen Code's system prompt (a second conversation 601–605 → 343–344 ms); the first cold request of a header pays one more chunk end, +47–52 ms of 2.07 s |
+| 2026-12-11 | `CHUNK_MIN` 40 → 24: an append from 26 new tokens on goes through a prefill chunk (`PF_CHUNK_MIN=40` = before) | TT3: 26–38 new tokens 62–94 → 51–58 ms to the first token at 65K and 250K, no size slower, the session gates pass on that build; 16 loses 10–12 ms at 18 tokens |
+| 2026-12-11 | `--preload` exists and is off; the route is not changed | TT5: the first request of a process 1,698 → 124 ms for the client; with it the card is taken from `llm up` on, which is the user's to decide |
+| 2026-12-11 | TT4 (a long cold prompt takes only the checkpoints that stay) not built | replay: 124 → 22 checkpoints at 250K, but the mean edit re-reads 5 % more (5,757 → 6,047 tokens), for 0.27 s of a prompt no recorded session sends |
+| 2026-12-11 | Section NR (needle retrieval, with an outside note): no fix in the engine and no serving default changed; the larger / adaptive top-k budget, F16 K/V and the prefill-format matrix are not built or run | NR2: 0 retrieval losses in 268 requests on the engine (4K … 250K) and 0 in 216 on llama.cpp, the only misses are refusals of the passphrase wording on both (2 against 3 of 60); NR3: the needle's blocks selected in 897 of 900 (step, layer) pairs on both, the secret's log-probability −0.58 … +2.01 nats from llama.cpp's (mean +0.15) |
+| 2026-12-11 | Needle runs are an occasional extra (`bench/PROTOCOL.md`), not a check after every change | user: NR2 took 1.5 hours of card time; "hin und wieder" |

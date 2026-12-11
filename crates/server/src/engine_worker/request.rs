@@ -50,6 +50,7 @@ pub(super) fn gen_stats(
     GenStats {
         prompt_n: req.prompt.len() - s.reused,
         cache_n: s.reused,
+        prefix_n: s.prefix,
         prompt_s: s.prompt_s,
         predicted_n: g.tokens.len(),
         predicted_s: s.gen_s,

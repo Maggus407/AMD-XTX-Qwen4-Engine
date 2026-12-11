@@ -25,6 +25,9 @@ pub struct Stats {
     pub gpu_s: f64,
     /// Prompt tokens that were not decoded again: the decoder still held their state ([`Session`]).
     pub reused: usize,
+    /// Prompt tokens shared with the best sequence at hand, live or parked, whether or not a
+    /// checkpoint reached that far (TODO TT2): `prefix - reused` were decoded again.
+    pub prefix: usize,
     /// Wall seconds from the call until the first produced token is known (prompt + first round).
     pub first_s: f64,
     /// Checkpoints taken (prompt and generation) and their wall seconds (TODO 7.6).

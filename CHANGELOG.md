@@ -78,6 +78,8 @@ what changes for someone who uses the engine.
   tokens, at most three quarters of its `max_tokens`; `--no-tools-note` adds a system message that says
   there are no tools to a request with neither tools nor a system message. Both off by default (public
   PR #6, @FoxesRCool1).
+- Server: a streamed answer to `response_format` `json_object` / `json_schema` is cut down to the JSON
+  too: the opening code fence and anything after the value are not sent (public PR #7, @FoxesRCool1).
 
 ## 0.1.0 (2026-12-10)
 

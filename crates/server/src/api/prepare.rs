@@ -295,7 +295,7 @@ pub(super) struct ChatParams {
     pub(super) stream: bool,
     pub(super) include_usage: bool,
     pub(super) think_budget: Option<usize>,
-    /// A non-streaming answer is cut down to its JSON ([`super::json_mode`]).
+    /// The answer is cut down to its JSON, streamed or not ([`super::json_mode`]).
     pub(super) json: bool,
 }
 pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatParams, ApiError> {

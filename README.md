@@ -121,8 +121,8 @@ The model reasons before it answers: the reasoning comes in `reasoning_content` 
 `"reasoning_effort"` (`low`, `high`, `xhigh`), top level or inside `chat_template_kwargs`, sets how
 much of it there is.
 
-`"response_format": {"type": "json_object"}` (or `json_schema`) does not constrain the model, but a
-non-streaming answer is cut down to the JSON itself: no code fence, nothing after it.
+`"response_format": {"type": "json_object"}` (or `json_schema`) does not constrain the model, but the
+answer is cut down to the JSON itself, streamed or not: no code fence, nothing after it.
 
 Endpoints: `/v1/chat/completions` (streaming and tool calls), `/v1/models`, `/tokenize`,
 `/apply-template`, `/metrics`, `/slots`, and Anthropic's `/v1/messages` (with `count_tokens`), which

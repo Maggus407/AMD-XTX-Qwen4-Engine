@@ -239,6 +239,8 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         done: bool,
         include_usage: bool,
         n_calls: usize,
+        /// JSON mode: the content passes through this ([`json_mode::JsonStream`]).
+        json: Option<json_mode::JsonStream>,
         /// The starts of reasoning and content, merged up to [`MERGE`] characters (see the module
         /// docs); `None` once the part is flowing.
         head: [Option<String>; 2],
@@ -287,6 +289,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         done: false,
         include_usage: par.include_usage,
         n_calls: 0,
+        json: par.json.then(json_mode::JsonStream::new),
         head: [Some(String::new()), Some(String::new())],
         id,
         created,
@@ -315,7 +318,11 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
                 let content = !d.content.is_empty();
                 let calls = !d.call_parts.is_empty();
                 st.text(0, &d.reasoning, content || calls, &mut out);
-                st.text(1, &d.content, calls, &mut out);
+                let text = match st.json.as_mut() {
+                    Some(j) => j.push(&d.content),
+                    None => d.content,
+                };
+                st.text(1, &text, calls, &mut out);
                 if calls {
                     let calls = call_parts_json(&st.id, &mut st.n_calls, d.call_parts);
                     out.push(st.delta(json!({"tool_calls": calls})).to_string());
@@ -327,7 +334,8 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
                 calls,
             }) => {
                 st.text(0, "", true, &mut out);
-                st.text(1, "", true, &mut out);
+                let tail = st.json.as_mut().map(|j| j.finish()).unwrap_or_default();
+                st.text(1, &tail, true, &mut out);
                 let mut last = st.chunk(json!([{
                     "index": 0, "delta": {}, "finish_reason": finish_reason(&stats, stopped, calls)
                 }]));

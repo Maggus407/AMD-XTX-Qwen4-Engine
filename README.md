@@ -99,7 +99,12 @@ curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/jso
 
 The model reasons before it answers: the reasoning comes in `reasoning_content` and counts against
 `max_tokens`, so a small limit can end the reply before any `content` (`finish_reason: "length"`).
-`"chat_template_kwargs": {"enable_thinking": false}` in the request skips the reasoning.
+`"chat_template_kwargs": {"enable_thinking": false}` in the request skips the reasoning, and
+`"reasoning_effort"` (`low`, `high`, `xhigh`), top level or inside `chat_template_kwargs`, sets how
+much of it there is.
+
+`"response_format": {"type": "json_object"}` (or `json_schema`) does not constrain the model, but a
+non-streaming answer is cut down to the JSON itself: no code fence, nothing after it.
 
 Endpoints: `/v1/chat/completions` (streaming and tool calls), `/v1/models`, `/tokenize`,
 `/apply-template`, `/metrics`, `/slots`, and Anthropic's `/v1/messages` (with `count_tokens`), which
@@ -162,7 +167,15 @@ so a lower decode speed; `amd-engine info` says which one a file is.
    ```
 4. Optional: let the server lock its lookup table in RAM (`ulimit -l unlimited`, or
    `LimitMEMLOCK=infinity` in a systemd unit). Without it the server prints "n-gram table not
-   locked" and still works.
+   locked" and still works. The table takes about 11 GB of RAM while the model is loaded.
+
+   In a `systemctl --user` unit that line alone does nothing, because your user's own limit (often
+   8 MB) caps it. Raise that too, then log in again:
+   ```sh
+   sudo mkdir -p /etc/systemd/system/user@$(id -u).service.d
+   printf '[Service]\nLimitMEMLOCK=infinity\n' | sudo tee /etc/systemd/system/user@$(id -u).service.d/memlock.conf
+   sudo systemctl daemon-reload
+   ```
 
 </details>
 

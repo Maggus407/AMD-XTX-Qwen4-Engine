@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
-use template::{ChatTemplate, Effort};
+use template::ChatTemplate;
 use tokenizer::{TokenType, Tokenizer};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -44,6 +44,8 @@ mod prompt_tokens;
 use prompt_tokens::PromptTokens;
 mod anthropic;
 mod chat;
+mod effort;
+mod json_mode;
 use chat::*;
 mod report;
 use report::*;

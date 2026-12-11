@@ -207,6 +207,9 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
             msg = rx.recv().await.ok_or_else(gone)?;
         };
         drop(guard);
+        if par.json {
+            content = json_mode::json_only(&content).to_string();
+        }
         let mut message = json!({"role": "assistant", "content": content});
         if !reasoning.is_empty() {
             message["reasoning_content"] = Value::String(reasoning);

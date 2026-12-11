@@ -36,6 +36,8 @@ use template::{ChatTemplate, Effort};
 use tokenizer::{TokenType, Tokenizer};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+mod defaults;
+use defaults::*;
 mod images;
 pub use images::VisionApi;
 mod prepare;
@@ -76,6 +78,12 @@ pub struct App {
     pub vision: Option<VisionApi>,
     /// Context cells of the decoder.
     pub ctx: usize,
+    /// `--reasoning-budget`: the thinking budget of a request that sends no `thinking_budget_tokens`
+    /// (`None`: unlimited). Never more than three quarters of `max_tokens`, so an answer has room.
+    pub reasoning_budget: Option<usize>,
+    /// `--no-tools-note`: a request without tools and without a system message gets one that says
+    /// it has no tools.
+    pub no_tools_note: bool,
     pub eog: Vec<u32>,
     /// Tokens whose text is no part of an answer (control tokens other than the thinking / tool tags).
     hidden: Vec<bool>,
@@ -132,6 +140,8 @@ impl App {
             prompt_tokens,
             vision: None,
             ctx,
+            reasoning_budget: None,
+            no_tools_note: false,
             eog,
             hidden,
             jobs,

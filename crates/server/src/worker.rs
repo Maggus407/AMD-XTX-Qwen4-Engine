@@ -62,6 +62,9 @@ pub struct GenRequest {
     pub sampling: Sampling,
     /// `None`: a different stream every request.
     pub seed: Option<u32>,
+    /// `thinking_budget_tokens`: at most this many tokens inside the think block, which the prompt
+    /// leaves open; `None` = unlimited.
+    pub think_budget: Option<crate::budget::Budget>,
 }
 
 #[derive(Default, Clone, Debug)]

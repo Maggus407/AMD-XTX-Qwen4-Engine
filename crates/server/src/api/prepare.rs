@@ -311,8 +311,8 @@ pub(super) struct ChatParams {
     pub(super) stops: Vec<String>,
     pub(super) stream: bool,
     pub(super) include_usage: bool,
+    pub(super) think_budget: Option<usize>,
 }
-
 pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatParams, ApiError> {
     if num(req, "n")?.is_some_and(|n| n != 1.0) {
         return Err(ApiError::bad("only \"n\": 1 is supported"));
@@ -394,5 +394,7 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
             .pointer("/stream_options/include_usage")
             .and_then(Value::as_bool)
             == Some(true),
+        think_budget: crate::budget::parse(req.get("thinking_budget_tokens"))
+            .map_err(ApiError::bad)?,
     })
 }

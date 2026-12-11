@@ -42,6 +42,7 @@ mod prepare;
 pub use prepare::*;
 mod prompt_tokens;
 use prompt_tokens::PromptTokens;
+mod anthropic;
 mod chat;
 use chat::*;
 mod report;
@@ -63,6 +64,8 @@ pub struct Metrics {
     pub predicted_us: AtomicU64,
     pub drafted: AtomicU64,
     pub accepted: AtomicU64,
+    /// Tokens produced so far, counted as they come (`/slots`).
+    pub live_tokens: AtomicU64,
 }
 
 pub struct App {
@@ -160,6 +163,9 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/chat/completions", post(chat))
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
+        .route("/slots", get(slots))
         .route("/v1/models", get(models))
         .route("/models", get(models))
         .route("/health", get(health))
@@ -239,6 +245,19 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
             "meta": {"n_ctx": app.ctx, "n_vocab": app.tok.tokens.len(), "engine": app.config},
         }],
     }))
+}
+
+/// llama-server's slot view, which clients poll to tell a busy server from a frozen one: one slot,
+/// and `n_decoded` grows while an answer is written.
+async fn slots(State(app): State<Arc<App>>) -> Json<Value> {
+    let m = &app.metrics;
+    Json(json!([{
+        "id": 0,
+        "n_ctx": app.ctx,
+        "is_processing": m.pending.load(Ordering::Relaxed) > 0,
+        "id_task": m.requests.load(Ordering::Relaxed),
+        "next_token": [{"n_decoded": m.live_tokens.load(Ordering::Relaxed)}],
+    }]))
 }
 
 /// Always 200 once the server listens: the model is loaded by the first request.

@@ -134,7 +134,7 @@ Findings from reading the code on 2026-12-10, nothing run; *est.* = estimate. Ru
 `bench/results/DC-20261210/ckpt_sim.py`, `ckpt_g2c.py`. DC1–DC2 measure; the boxes after them say what each
 measurement decides.
 
-- [ ] DC1 `host` → `card` **Measure first** (takes N4's place). Host, every switch off by default:
+- [x] DC1 `host` → `card` **Measure first** (takes N4's place). Host, every switch off by default:
   `prefill_profile` at `PF_CTX=262144` on `long250k` (it asserts 65536 | 131072, `tests/prefill.rs:356`), 3
   adjacent chunks per depth, the sampled chunks' selections dumped, a "recall" chunk of early text after a
   deep one (an agent re-reading an early file: upper bound of the cold share); `PF_TRACE=1`, one line per
@@ -150,7 +150,59 @@ measurement decides.
   slots otherwise change the ring, `attn.rs:243-252`). Decode is judged on round and kernel time, not on
   tok/s of a few seeds at temp 1.0; a stage's share = its ms per token × 2,048 against the served chunk.
   PCIe link speed / width and GTT recorded; `journalctl -k -o short-monotonic` beside the trace.
-- [ ] DC2 `host` → `card` **Agent-session replayer** `tools/agent-replay.py` (standard library, HTTP from
+  **Done 2026-12-10 (`bench/results/DC1-20261210/`, `run.sh` + `summary.py`; 838 s beside a desktop of
+  1,836 MiB, level `high`, PCIe 4.0 x16 at 16 GT/s, 0 kernel amdgpu lines; 2,048-token chunks fitted in every
+  process; drift probe `long` 5,410 → 5,398 tok/s).** Host: `PF_TRACE=1` (`decode/trace.rs`: a line per
+  chunk, checkpoint and form flip, `CLOCK_MONOTONIC` stamps, a chunk's wall split into commit, tier copies,
+  flip, recording, submit, wait); `prefill_profile` `PF_RECALL=src` and `PF_SEL_OUT=dir` (a third, untimed
+  pass, `Decoder::set_pf_sel_dump`, `examples/sel_trace.rs`'s format); `round_profile --widths --warmup
+  --first --upward`. `ATTN_SCORE_WIN` at 200K / 246K was not repeated: N6 measured and took it.
+  (a) Prefill per 2,048-token chunk, served form, long250k, 3 adjacent chunks per depth (ms; host reads =
+  per pair of columns the union of both selections' cold cells, K and V, as `pf_attn_pair` reads them):
+
+  | depth | wall | tok/s | `pf_attn_pair` | cold cells | host reads | score + top-k + union |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 100–117K (7) | 404–420 | 4,878–5,070 | 47–58 | 0–2.4 % | 0–0.85 GB | 26 (6.4 %) |
+  | 162–166K | 559–590 | 3,470–3,664 | 185–216 | 17–20 % | 6.0–7.3 GB | 38 (6.5 %) |
+  | 203–207K | 507–677 | 3,026–4,041 | 128–295 | 7–26 % | 2.8–9.5 GB | 45 (7.7 %) |
+  | 242–246K | 558–590 | 3,469–3,670 | 173–202 | 10–21 % | 4.2–7.4 GB | 52 (9.0 %) |
+  | recall at 247,808 | 1,062 | 1,928 | 676 | 68 % | 24.8 GB | 53 |
+
+  **`pf_attn_pair` = 44.4 ms + 25.3 ms per GB read from host memory (r = 0.997 over the 17 chunks; 39.5 GB/s,
+  above the link's 31.5, so some re-reads hit on-card caches).** Every other kernel stays within ±2 ms from
+  100K to 246K. The cold share follows the text more than the depth (adjacent chunks at 203–207K: 7 / 13 /
+  26 %); the recall chunk (the tokens from 4,096 read again at 248K) is the upper bound. A chunk's unique
+  cold cells are 7–25× fewer than its host reads (0.38–0.57 GB at 205K, 0.99 GB on the recall chunk), a
+  round's 2.0–3.6× fewer.
+  (b) Served server (262144, `PF_TRACE`, long250k cold × 2): 3,665 / 3,658 tok/s over 250K (68.2 s); per 16K
+  of depth 5,409 (0–16K) → 4,888 (96–112K) → 4,332 (112–128K) → 3,483 (128–144K) → 2,866–3,134 (144–208K) →
+  2,414–2,536 (208–240K) → 2,111 (240–256K); the two requests within 1.9 % per bucket, ≤ 0.3 % above 112K.
+  Host part of a chunk 1.9–2.6 ms (max 3.7), gaps between chunks 10 ms per request, tier copies 140 ms per
+  250K, flips 0.2–0.5 ms, no marked line; the slowest chunks (952–1,080 ms at 243,712 / 247,808) are the
+  same in both requests.
+  `cache_prompt: false` takes only the end checkpoint (2.5–2.7 ms): prompt checkpoints are DC2's.
+  (c) Decode, `round_profile` with one prefill 64K → 246K, 150 warm-up rounds per width (µs; kernels of the
+  3-column window):
+
+  | depth | window 2 / 3 / 4 columns | round, 3 | score | top-k | `attn_sparse` | `attn_promote` |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 64,000 | 6,659 / 7,392 / 8,819 | 8,243 | 265 | 163 | 369 | – |
+  | 101,000 | 6,828 / 7,451 / 8,868 | 8,442 | 413 | 197 | 376 | – |
+  | 110,000 | 7,084 / 7,594 / 9,211 | 8,634 | 323 | 309 | 500 | 35 |
+  | 128,000 | 7,321 / 7,736 / 9,312 | 8,718 | 342 | 325 | 488 | 27 |
+  | 164,000 | 7,175 / 7,928 / 9,181 | 8,847 | 390 | 291 | 536 | 104 |
+  | 200,000 | 7,115 / 7,985 / 9,438 | 8,934 | 440 | 292 | 522 | 156 |
+  | 246,000 | 7,231 / 8,112 / 9,465 | 8,957 | 500 | 309 | 541 | 226 |
+
+  From 64K to 246K the 3-column window grows by 720 µs (+9.7 %): score +235, top-k +146, `attn_sparse` +172,
+  promote +226. The first 64 rounds after each prefill run at the warm level (246K: 7,803 / 8,081 / 7,962 for
+  rounds 1 / 2–8 / 17–64, warm 8,112). Without slots (`KV_HOT=106496 KV_SLOTS=0`) the window is +2.0 / +1.6
+  / +3.8 / +5.0 % at 110K / 116K / 200K / 246K (`attn_sparse` 1,311 against 541 at 246K). FIFO simulation on
+  the dumped selections (T3b's rule): 15 % of the selected blocks are cold at 205K / 246K; 4,096 slots miss
+  14.8 / 13.2 % of them, 8,192 slots 7.7 / 7.7 %.
+  Against the bars (each box below has its line): DC3 met, DC4 not yet, DC5 at the bar, DC6 not (closed), DC7
+  not on this text, DC8 not in prefill, DC12 not reproduced; N7 answered.
+- [x] DC2 `host` → `card` **Agent-session replayer** `tools/agent-replay.py` (standard library, HTTP from
   `soak.py`): Qwen Code's system prompt + 10 tools (`bench/workloads/qwen-toolcall.json`), scripted
   assistant turns, tool results cut from `long` / `long80k` / `long250k` with G2c's sizes (read_file median
   7K characters, 1–3 per turn), fixed seed, 8K → 250K; asserts `prompt_n` per turn, client-side TTFT beside
@@ -162,7 +214,46 @@ measurement decides.
   parked / unparked / swap ms, tier flips and their ms, `pre_ms` {resume, shortlist, suffix join}, slot
   promotions (delta of each cache's `attn_promote` `hand` counter) — the engine has most of it
   (`spec/stats.rs:31-37`), `server/src/worker.rs` `GenStats` drops it.
-- [ ] DC3 **Prefill reads cold K/V cells over PCIe once per query pair, never staged.** `pf_attn_pair` picks
+  **Done 2026-12-10 (`bench/results/DC2-20261210/`, `run.sh` + `summary.py`; two card runs of 1,224 s and
+  130 s beside a desktop of 1,836–1,840 MiB, level `high`, 0 kernel amdgpu lines).** Host: the replayer (G2c's
+  60 turns of tool results built in, text cut from long250k, `--dry` checks through `/apply-template` and
+  `/tokenize` that each request extends the one before: 0 misses in 4 dry and 5 card runs); `timings` gain
+  `resume`, `ckpt_n` / `ckpt_ms`, `flip_n` / `flip_ms` / `tier_ms`, `pre_ms` {resume, shortlist, suffix_join},
+  `slot_promotions` (`spec::resume::begin`, `Decoder::tier_acc` / `slot_promotions`). Session gates on the
+  tree, 9 of 9: `session_edge` parked_branch / park_refused (also tiered), `spec` cache_prompt_reset / slots /
+  two_turns, `tier` handed_sessions / slots_equal_plain.
+  (A) Appends to the live sequence, server TTFT (the client's first event 2–6 ms later):
+
+  | depth | 61–63 tokens | 314–384 | 1.7–2.5K | 7.6–9.3K | 28.5–32.4K | slope (fit) |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 65,216 | 59 ms | 135 | 553 | 1,893 | 6,136 | 200 ms per 1K = 4,995 tok/s |
+  | 128,455 | 65 | 138 | 448 | 1,850 | 8,281 | 255 = 3,928 tok/s |
+  | 201,203 | 65 | 180 | 696 | 3,023 | 8,958 | 312 = 3,206 tok/s |
+  | 247,245 | 68 | 215 | 985 | 3,666 | beyond the context | 410 = 2,440 tok/s |
+
+  The floor (61 tokens, one chunk) is 59–68 ms at every depth, `pre_ms` ≤ 0.6 ms of it. The session's own
+  turns (1–13K tokens each): 4,980–5,080 tok/s below 64K, 4,560–4,630 at 96–128K, 3,410–3,570 at 128–160K,
+  2,870–3,030 at 160–224K, 2,510–2,600 at 224–256K (G2c, an older build: 3,830–3,990 / 3,680–3,760 /
+  2,960–3,330 / 2,270–2,720). Checkpoints 2.6 ms each (median; p90 4.9, max 29.9), ≈ 1 % of a turn.
+  (B) Decode probes (a request for a long prose answer, temp 1, fixed seed): 512 tokens at 65K 305.6 tok/s
+  (round 8.14 ms, 82 % accepted), 130K 258.3 (8.55, 74 %), 200K 269.0 (8.70, 80 %), 245K 271.9 (8.96, 81 %);
+  4,096 tokens at 245K 264.2 (9.02 ms, 77 %). Slot promotions of the trunk caches 0 / 120 / 224 / 538 per
+  round, 726 over the 4,096-token answer (73 per layer and window). The first run's tool-call replies ended
+  after 51–334 tokens (327–359 tok/s, 86–95 % accepted; `replay-B-toolcall.jsonl`).
+  (C) Edit → original at 202K: the edit re-reads 1,905 / 19,340 / 58,901 tokens for a change 1.1K / 11.0K /
+  52.8K before the end (+818 / +8,331 / +6,057 over the change, 0.8 / 6.6 / 19.0 s); the live sequence is
+  parked first and the original comes back from the shelf with 1 token to decode (TTFT 81–85 ms).
+  (D) Compaction at 224K: the summary request appends 52 tokens; the compacted prompt (30,926 tokens, leaving
+  the old one at 10,535) restarts at the checkpoint at 8,192 (+2,343 tokens, 4.47 s) and parks the 224K
+  sequence (54 ms) that nothing resumes; growth crosses 104K again with a 0.16 ms flip.
+  Every request that cuts the live sequence back by ≥ 1,024 tokens parks it (27 parks): swap 9–79 ms, 425 ms
+  at the first handover of host blocks (128K); with the prefix copied back the start costs 81–169 ms at
+  128–247K. After a 512-token reply the previous prompt's end checkpoint is gone: a rewrite re-reads
+  1,696–3,637 tokens instead of 1. A request with ≤ 1 new token waits for the suffix index: 8–10 ms at 65K,
+  19 ms at 128K, 30–34 ms at 200–247K (70–75 % of its 41–44 ms TTFT); a prefill chunk hides it otherwise.
+  GTT read 9.2–10.4 GiB inside every server (G3). Against the bars (each box has its line): DC7 not met
+  (closed), DC8 not met (closed), DC9 met, DC10 not met (closed), DC11 met, DC12 not reproduced (closed).
+- [x] DC3 **Prefill reads cold K/V cells over PCIe once per query pair, never staged.** `pf_attn_pair` picks
   host or ring per cell (`kernels/pf_attn_pair.comp:43-49`), has no slot fields (`decode/prefill/pair.rs:25-39`),
   and prefill never runs `attn_promote`: a 64-query round reads ≈ 32 × 730 blocks against ≈ 4.9K unique, at
   ≈ 28 GB/s. *est.* 55–270 ms of a ≈ 420 ms 2,048-token chunk at 248K; it matches G2c's +0.17 ms per token.
@@ -172,7 +263,33 @@ measurement decides.
   cell; `kv_host` gains `pf_pair_host_vs_device` on DC1's dumped selections (does a block re-read by 32 pairs
   cost once in L2 or 32×). Bar: the cold part ≥ 10 % of a served chunk at 200K → kernel box: gather a round's
   (or chunk's) cold union into VRAM once, or promote it into the slots.
-- [ ] DC4 **Prefill indexer score is O(depth) per round and reloads its queries per 32 blocks.**
+  **DC1: bar met.** `pf_attn_pair` = 44.4 ms + 25.3 ms per GB of host reads (r = 0.997, 17 chunks): the cold
+  part is 84–250 ms = 17–37 % of a chunk at 203–207K, 23–27 % at 242–246K, 60 % on the recall chunk. Most
+  re-reads cross the link (39.5 GB/s effective against its 31.5: at least a fifth hit on-card caches). The
+  chunk's unique cold cells are 0.38–0.57 GB at 205K (≈ 14–20 ms at 28 GB/s) against 2.8–9.5 GB read now;
+  a round's union is only 2.0–3.6× below the pair reads, so the gather belongs per chunk (per layer of a
+  chunk), not per round. The 131072 runs of the test line are not needed for the bar; they remain the check
+  of the kernel box.
+  **Built 2026-12-11, the default (`PF_STAGE=0` = off; `bench/results/DC3-20261211/`, 1,050 s, 0 kernel amdgpu
+  lines).** A deep chunk on a tiered cache scores and selects all its rounds first (`sel` holds every column,
+  4.2 MB), then `pf_stage` (`kernels/pf_stage.comp`) copies each fully cold selected block host → card once
+  per layer into a stage slot (claimed by compare-and-swap on a block → slot map, as `attn_promote` does),
+  and `pf_attn_pair` reads a cold cell from its slot when it has one. The stage lives in the family region's
+  room beyond the attention scratch (14,402 slots at 65536, ≈ 12.6K at 262144 with 2,048-token chunks): no
+  memory more; a block without a slot is read from host memory as before. Same bytes, so the same bits:
+  `prefill_stage_same_bits` (65536, ring 8,192, 9 chunks: 9 of 9 equal on / off, also with 600 slots where
+  most blocks find none), `shallow_equals_ring`, `tier_equals_plain`, `prefill_attn_pair` pass.
+  Per 2,048-token chunk on long250k (wall ms, off → on): 161–166K 573–608 → 447–452 (−22 … −26 %), 203–207K
+  520–709 → 457–462 (−12 … −35 %), 242–246K 572–606 → 457–467 (−19 … −23 %), the recall chunk 1,097 → 505;
+  `pf_attn_pair` 130–305 → 52–56 ms at every depth, `pf_stage` 11–23 ms. Through the endpoint, long250k cold
+  × 2 per server (off / on / on2 / off2): **3,524 / 4,526 / 4,607 / 3,566 tok/s, TTFT 70.9 / 55.2 / 54.3 /
+  70.1 s (+28 … +30 %)**.
+  The first card run (2026-12-11 morning) page-faulted the card 13 times in 75 s and the kernel reset it:
+  the stage's addresses were offsets in the scratch, never made addresses (`Stage::at`). Since then the gpu
+  crate stops at the first page fault or lost device (`gpu::lost`, `VK_EXT_device_fault` after every run),
+  checks every transfer against its buffer when it is recorded, and `Buffer::check_addr` guards addresses a
+  kernel is given (the stage's).
+- [x] DC4 **Prefill indexer score is O(depth) per round and reloads its queries per 32 blocks.**
   `pf_attn_score` reads the pooled keys once per round (16 MB per layer at 250K, 32× per layer and chunk),
   but every 32-block workgroup loads its waves' query tiles for all 8 k-steps (`kernels/pf_attn_score.comp:45-58`):
   ≈ 0.5 GB of L2 reads per round-layer at 250K against 16 MB of keys — and the reload sits inside the `KT`
@@ -180,32 +297,78 @@ measurement decides.
   combine runs back to back, 320 times per chunk, on one scratch region (`decode/prefill/layout.rs:162-176`).
   *est.* 30–40 ms per chunk at 250K. Bar: score + top-k + union ≥ 10 % of a served chunk at 246K → queries
   resident in a workgroup across many key tiles; a round's score beside the previous round's attention.
-- [ ] DC5 **The 104,448–131,072 zone pays deep forms early.** The slot cache takes ring bytes (122,880 →
+  **DC1: not met yet.** Score + top-k + union 26 / 38 / 45 / 52 ms per chunk at 100–117K / 164K / 205K / 246K
+  (6.4 / 6.5 / 7.7 / 9.0 %; at 246K `pf_attn_score` 33–35, top-k 14–15, union 3.6–4.0). Without DC3's cold
+  part a 246K chunk is ≈ 440 ms and the three ≈ 12 % of it (*est.*): check again after DC3.
+  **After DC3 (2026-12-11): bar met.** With the stage a 246K chunk is 457–467 ms and score + top-k + union
+  52.7–53.6 ms of it, 11.4 % (`pf_attn_score` 34–35, top-k 14–15, union 3.7–4.2); 9.7–9.9 % at 203–207K.
+  **Closed 2026-12-11, nothing taken (`bench/results/DC4-20261211/`, both forms bit for bit, 0 kernel lines).**
+  (1) Queries resident across key tiles: `pf_attn_score` with each query fragment loaded once per k-step for
+  all KT tiles (accumulators per tile, k in order): the same bits at KT 1 / 2 / 4 / 8 / 16 in
+  `attn_score_mm`, but no faster — split, 30,720 blocks, µs per 64-column dispatch: KT 1 53–55, 2 58–61,
+  4 216–219 (registers); at 16,384: 35–38 / 35–36 / 133–143. The query reload is not what limits it.
+  (2) A round's score beside the previous round's top-k (staged chunks, the score array twice in the idle
+  `part` region, no barrier between them): `prefill_stage_same_bits` passes, chunks at 162–246K −0.4 % on
+  the mean (−0.8 … +1.0 %, one process each): inside the spread. Both reverted.
+- [x] DC5 **The 104,448–131,072 zone pays deep forms early.** The slot cache takes ring bytes (122,880 →
   106,496 cells), so ring forms, the sliced top-k (one more dispatch and barrier per layer) and `attn_promote`
   start at 104,448, though one-pass top-k is exact to 131,072 (`attn/sparse.rs:10-24,107-129`,
   `attn/record.rs:294`); prefill pays the smaller ring and reads no slots. T3b: decode +3.5 % at 110K, prefill
   −1…−2 %. The ring forms also put the cold line 2,048 cells early (`attn.rs:268`, the kernels' `HOT_AHEAD`)
   where decode writes ≤ 4 cells ahead. Bar: prefill or decode at 110–128K ≥ 2 % slower than the shallow form
   (DC1) → top-k form switched at 131,072 on its own; promote only past the first cold block.
-- [ ] DC6 **Decode: every window column and every draft scans all pooled keys.** `attn_score` reads 15.9 MB
+  **DC1: at the bar.** Prefill at 108–117K: the shallow form (`KV_SLOTS=0`, ring 122,880) 417–419 ms per
+  chunk against 414–420 in the ring form (−0.7 … +0.4 %; ring `pf_attn_pair` +6–9 ms and top-k +2 ms, the
+  rest of the GPU time gives it back). Decode, 3-column window: +2.1 % at 110K, +1.8 % at 116K (round +2.2 /
+  +1.7 %, pooled 1.9 %): sliced top-k +102 / +97 µs, ring `attn_sparse` +127 / +115, promote +35 / +29,
+  while the deep window score (N6) gives back 98 µs the shallow form does not use. The one-pass top-k alone
+  is 1.2 % of a round in the 104–131K zone.
+  **Taken 2026-12-11 (`bench/results/DC5-20261211/`, 735 s, 0 kernel amdgpu lines): the one-pass top-k up to
+  131,072 cells in the ring forms too** (`AttnKernels::topk_one`, set by `tier_before` with the shallow
+  rule's hysteresis at 131,072; `TOPK_ONE=0` = the sliced form whenever the ring forms run). The same
+  selection, so the same bits: `tier_equals_plain` (its ring of 4,096 at 65536 now runs this form) and
+  `shallow_equals_ring` pass; long128k through the endpoint the same text on 12 of 12 requests. Top-k per
+  3-column window 303–321 → 207–221 µs, window −1.3 … −1.4 %, round −1.0 … −1.7 % at 110K / 116K / 125K
+  (two processes each); long128k round median 8.63–8.74 → 8.53–8.58 ms, +1.6 … +1.8 % tok/s (off / on /
+  on2 / off2). Promote only past the first cold block: not built, the ring form starts where cells turn
+  cold.
+- [x] DC6 **Decode: every window column and every draft scans all pooled keys.** `attn_score` reads 15.9 MB
   per layer and column at 248K (+159 µs from 2 → 3 columns, T4); `ATTN_SCORE_WIN=1` (one read for all
   columns, bit-identical) was never measured at 200K / 248K. Serving always computes 2 drafts
   (`spec/depth.rs:48`), each with the full-context indexer, and since 088b032 3 drafts / 4-column windows
   inside tool calls — a default chosen at 10K, where a column costs least. Bar: `ATTN_SCORE_WIN` window
   −1 % at 200K / 246K (Q6's rule) → endpoint and default when deep; the 4th column ≥ 15 % dearer at 246K than
   at 64K → endpoint A/B `--call-margins` / `--no-call-margins` on a deep tool-call probe.
-- [ ] DC7 **Decode slot path.** `attn_promote` runs in every deep submission even with nothing cold (31 / 107 /
+  **Closed 2026-12-10 by N6 and DC1.** `attn_score_win` is N6's default beyond the shallow limit. The 4th
+  column costs +1,428 µs of window at 64K and +1,353 at 246K (−5.2 %; +1,253 … +1,617 in between): not
+  dearer when deep, no endpoint A/B.
+- [x] DC7 **Decode slot path.** `attn_promote` runs in every deep submission even with nothing cold (31 / 107 /
   124 µs per window at 110K / 200K / 248K); `attn_sparse` reads the slot map and then V per cold cell as a
   dependent chain, twice per block (`kernels/attn_sparse.comp:58-74`), with `AHEAD` = 0, never measured on the
   ring form; FIFO without refresh, miss rate at depth unmeasured (T3b's simulation stops at 126K). Test: DC1
   (`KV_SLOTS` at a fixed ring), DC2's slot promotions on agent text, T3b's `simulate.py` on DC1's decode
   selections at 200K / 246K for 4,096 / 8,192 slots (8,192 does not fit beside the desktop). Bar: promote +
   slot reads ≥ 5 % of a round at 246K, or 8,192 slots halve the misses.
-- [ ] DC8 **Form flips on the critical path.** Crossing 104,448, and back at ≤ 100,352, runs `rerecord_all`
+  **DC1: not met on long250k.** `attn_promote` 76–226 µs per window at 200–246K (226 = 2.5 % of a 3-column
+  round), the slot path in `attn_sparse` ≈ 170 µs over the shallow form's ≈ 370 (*est.*): ≈ 4.4 %. The slots
+  pay: without them the window is +3.8 / +5.0 % at 200K / 246K. Simulated 8,192 slots: misses 14.8 → 7.7 %
+  at 205K, 13.2 → 7.7 % at 246K (−48 / −42 %), worth ≈ 50 µs a window (*est.*). The first 64 rounds after a
+  prefill run at the warm level: cold slots cost nothing measurable. Open: DC2's promotions on agent text.
+  **Closed 2026-12-10 with DC2, no change.** On the replayed session's long answers the trunk caches promote
+  120 / 224 / 538 blocks per round at 130K / 200K / 245K and 726 over a 4,096-token answer at 245K (2–3× the
+  ≈ 250 per round T3b's rule gives on long250k, *est.*), yet the served round at 245K is 8.96–9.02 ms, as in DC1's profile
+  (8.96): no sign that the slot path takes more there.
+- [x] DC8 **Form flips on the critical path.** Crossing 104,448, and back at ≤ 100,352, runs `rerecord_all`
   inside `tier_before` (`decode/tier.rs:185-190`) with an eager plain-step re-record; a cut back across the
   band (restore, compaction) flips twice in one request; a handed park / unpark re-records too. Untimed.
   Bar: ≥ 20 ms per flip (DC2's flip timings) → re-record lazily, wider hysteresis.
-- [ ] DC9 **Checkpoints: few restore points near the end, none at the header.** Prompt every 2,048 tokens,
+  **DC1:** a flip at 104,448 inside a prefill chunk takes 0.17–0.49 ms (`pf_trace flip`); windows and drafts
+  re-record on first use, +0.4–1.4 ms on the first round after a prefill. Cut-backs across the band, parks
+  and unparks are DC2's.
+  **Closed 2026-12-10 with DC2, no change:** 7 flips in five servers, 0.16–0.53 ms each, the compaction's cut
+  back from 224K to 31K (0.18 ms) and the growth past 104K after it (0.16 ms) included; a park's swap
+  (re-recording with it) 9–79 ms, 425 ms only at the first handover of host blocks (DC10).
+- [x] DC9 **Checkpoints: few restore points near the end, none at the header.** Prompt every 2,048 tokens,
   prompt end, generation every 256; 24 slots × 66 MB; eviction joins the two smallest gaps and protects only
   this request's pin and the newest (`spec/session.rs:170-186`) — a reply's checkpoints push out prompt
   checkpoints, the previous turn's pin is unprotected. Replayed rule: a change 1K / 10K / 50K before the end
@@ -216,21 +379,63 @@ measurement decides.
   30,438 tokens in 7.4 s, ≈ 7K of them avoidable (the next request's restart at 6,144 was Qwen Code
   rewriting its first user message). Test: DC2 (C), (D), resume points against `ckpt_sim.py`. Bar: ≥ 4K extra
   tokens in a case agents hit → keep a checkpoint at the end of the system message and the previous pins.
-- [ ] DC10 **Shelf / park.** One shelf place for a sequence longer than the ring; its first handover allocates
+  **DC2: bar met.** A change 1.1K / 11.0K / 52.8K before the end of a 202K session re-reads 1,905 / 19,340 /
+  58,901 tokens (+818 / +8,331 / +6,057 over the change: 2.8 s more at 11K); `ckpt_sim.py` gave 12.5–17K
+  for the 10K case of a grown session. The compaction restarted at 8,192 against a divergence at 10,535
+  (+2,343; system prompt, tools and task end there). A rewrite after a 512-token reply re-reads 1,696–3,637
+  tokens instead of 1: the previous prompt's end checkpoint lost to the reply's (the smallest gap).
+  **Built 2026-12-11 (`bench/results/DC9-20261211/`: `sim.py`, `run.sh`; 1,076 s, 0 kernel amdgpu lines).** Rules
+  replayed on DC2's session first (`sim.py` reproduces DC2's 799 / 8,334 / 6,095 / 2,343): weighting the
+  eviction by distance from the end helps at 11K but loses on the mean of edits 1–120K (5,153 against
+  4,952); keeping the ends of the last two prompts and a checkpoint at the end of the system message gives
+  4,541 and takes the rewrite and the compaction cases to 0, so that is built: `Session::pin` / `keep`
+  (eviction never takes them), `Session::set_header` (the server passes the prompt's second
+  `<|im_start|>`; a prompt chunk ends there and its checkpoint is kept). Session gates 9 of 9. Replayed
+  (same blocks as DC2): a rewrite after a 512-token reply re-reads **1 token instead of 1,696–3,637**, no
+  park, TTFT 15–42 ms instead of 0.71–1.21 s at 65–245K; edits 1.1K / 11K / 52.8K before the end +818 /
+  **+5,899** / **+4,674** (DC2: +818 / +8,331 / +6,057). The replayed compaction now restarts at the header
+  (4,893: +5,642 tokens; DC2 found 8,192 still there, +2,343, because this replay keeps the task text in
+  the compacted prompt) — in G2c's real compaction nothing below 8,192 survived and it restarted at 0.
+- [x] DC10 **Shelf / park.** One shelf place for a sequence longer than the ring; its first handover allocates
   2.9 GiB of host blocks (0.5 s, T5); every `cache_prompt: false` request — all bench tools — parks prompts and
   can push a live agent sequence off; a failed park loses the sequence (`spec/resume.rs:74-75`). Bar (DC2 C, D):
   a park that drops a sequence or costs ≥ 0.2 s after the first → keep the spare blocks; benchmarks never
   against the serving instance (route rule).
-- [ ] DC11 **O(prompt) host work before every first token.** `shortlist_add` loops over the whole prompt, not
+  **Closed 2026-12-10 with DC2: not met.** 27 parks, none refused or lost; swap 9–79 ms, 425 ms at the first
+  handover of host blocks (128K, the blocks allocated). Not in the bar, seen on the way: every
+  request that cuts the live sequence back by ≥ 1,024 tokens parks it, and at 128–247K the start then costs
+  81–169 ms with the prefix copied back — also when nothing ever resumes the parked sequence (D's
+  compaction, B's and A's rewrites).
+- [x] DC11 **O(prompt) host work before every first token.** `shortlist_add` loops over the whole prompt, not
   the new tokens, with a linear `dirty.contains` over ≤ 8,192 slots and BAR writes (`spec/generate.rs:42-45`,
   `decode/shortlist.rs:88-113`); the suffix index is rebuilt over the whole prompt and joined before the first
   round (*est.* ≈ 28 ms at 250K). Records hint ≤ 7 ms at 128K. Bar: `pre_ms` or the TTFT floor a(D) (DC2)
   ≥ 10 ms at 250K → only the new tokens, an incremental index.
-- [ ] DC12 **`Fence fallback timer expired on ring comp_1.x`** during deep prefills: the tool-calling set's
+  **DC2: bar met by the suffix index alone.** `pre_ms.suffix_join` on requests with ≤ 1 new token (rewrites,
+  a return from the shelf): 8–10 ms at 65K, 19 ms at 128K, 30–34 ms at 200–247K, 70–75 % of their 41–44 ms
+  TTFT; behind a prefill chunk (≥ 40 new tokens) it is 0. `shortlist` ≤ 0.65 ms and a live `resume`
+  ≤ 0.3 ms at 250K: the shortlist loop stays. The box: the request's suffix index kept with the session and
+  fed only the new tokens.
+  **Built 2026-12-11 (`bench/results/DC11-20261211/`, 0 kernel amdgpu lines).** The session keeps the suffix
+  index of the last prompt (`Session::index_for` / `keep_index`): marks on the index (`SuffixIndex::mark` /
+  `rollback`, an undo log of the overwritten map entries) bring it back exactly to the prompt's state after
+  the generation fed it, and to the previous prompt's state for a resent or rewritten turn; a prompt that
+  extends it is fed only its new tokens on the host thread as before; anything else is built anew. Unit
+  tests: a rolled-back or extended index has the maps of a fresh one. `spec two_turns` passes. Replayed
+  (blocks A and B): `pre_ms.suffix_join` 0.0 ms on every request; a turn resent at 65K / 128K / 200K /
+  247K gets its first token after **8.8 / 9.1–9.5 / 9.6–9.8 / 9.7–9.8 ms** (DC2: 16.7–18.4 / 28.8–29.0 /
+  40.6–42.2 / 41.5–43.8); appends unchanged.
+- [x] DC12 **`Fence fallback timer expired on ring comp_1.x`** during deep prefills: the tool-calling set's
   60K case in both runs (20:14:46, 20:26:40, G1) and G2c's coding session (21:14:48, `G2c-20261209/kernel.log`);
   each can be a ≤ 0.5 s stall, never matched to a submission. Test: DC1 / DC2 trace stamps against
   `journalctl -k -o short-monotonic`. Bar: a line inside a request with a gap ≥ 0.4 s → find the submission,
   split it.
+  **DC1: not reproduced.** No kernel line in 838 s with two cold 250K prefills, two upward 246K fills and
+  three 248K profile passes; no chunk off its neighbours by more than its text explains (the slowest sit at
+  the same positions in both requests). DC2's sessions are the next chance.
+  **Closed 2026-12-10, not reproduced:** DC2 added five servers (≈ 9 min of deep agent traffic, 1,863 traced
+  events) and 13 min of session gates with no kernel line and no marked event. If the line comes back, the servers' `PF_TRACE`
+  stamps place it.
 
 ---
 
@@ -3418,11 +3623,15 @@ Card work of N2, N3 (step 1), N4 and N5: one script and one ask.
 
   Below the limit the recordings are the ones of before. For G3: every one of these servers read
   8.7–9.1 GiB on the GTT counter after one long250k session (3.1 after the first load in N5).
-- [ ] N7 `host` → `card` Why `pf_attn_pair` grows with the depth on the tiered cache (N4 a: 81 → 158 →
+- [x] N7 `host` → `card` Why `pf_attn_pair` grows with the depth on the tiered cache (N4 a: 81 → 158 →
   203 ms per 2,048-token chunk at 123K / 201K / 246K, 34 % of the chunk; at 131072 prefill attention is
   flat with depth, F9). First where: the share of selected cells outside the ring per round at those
   depths, and the kernel's time with those reads ablated; decode's `attn_sparse` lost the same growth
   when the cold blocks got slots (T3: 1,173 → 531 µs). A kernel box from that.
+  **Answered by DC1 (2026-12-10), no separate ablation:** the growth is the reads from host memory.
+  Over 17 chunks with 0–68 % of the selected cells cold, `pf_attn_pair` = 44.4 ms + 25.3 ms per GB of
+  cold cells read per pair of columns (r = 0.997); the cold share follows the text (7–26 % in adjacent
+  chunks at 203–207K). The kernel box is DC3.
 
 ## J — Outside research note of 2026-12-10 (6): GDN fusions, indexer exactness, Sieve, routing prediction
 
@@ -3993,3 +4202,10 @@ operating point. Seven ideas from the records; two needed card runs, both closed
 | 2026-12-10 | Decode windows score with `attn_score_win` beyond the shallow limit of the tiered cache (the 262144 route past ≈ 104K tokens; `ATTN_SCORE_WIN=0` = the form before) | N6: bit for bit at 200K / 248K; long250k +1.94 %, copy / long unchanged through the endpoint; at every depth it cost copy 0.6 % |
 | 2026-12-10 | DFlash2 reopened as a second draft source beside MTP (section DF); the decision of 2026-12-08 to drop it is lifted for Unsloth's GGUF drafters | user: optimise DFlash2 for this engine "without losing the gains we got from MTP", measure every step. MTP stays the default per round; DFlash2 serves only if it is ≥ MTP on every workload, DF3 can end the section |
 | 2026-12-10 | Section DF ends at DF3: DFlash2 is not built on the GPU; MTP + suffix drafter stay the only draft sources | measured on the engine's own output: 1.1–2.0 of 7 proposals confirmed (0.35–0.59 inside tool calls), the same as llama.cpp's CPU drafter; no policy projects above MTP at a reachable draft cost (`bench/DFLASH2-FINDINGS.md`). Reopen only for new drafter weights or a temperature-0 default |
+| 2026-12-10 | DC1 measured: DC3 (cold K/V cells read once per chunk) becomes the deep-prefill kernel box; DC6 and N7 closed; DC4 waits for DC3; DC2 is next | DC1: `pf_attn_pair` = 44.4 ms + 25.3 ms per GB read from host memory (r = 0.997), the cold part 17–37 % of a 2,048-token chunk at 205K and 23–27 % at 246K; the served marginal prefill falls from 4,888 tok/s at 96–112K to 2,111 at 240–256K; the 4th decode column is not dearer at 246K (−5.2 %); slots save 5.0 % of a window at 246K and cost nothing after a prefill |
+| 2026-12-10 | DC2 measured: DC9 (checkpoints at the header and the previous pins) and DC11 (the suffix index kept with the session) stay open as boxes behind DC3; DC7, DC8, DC10 and DC12 closed without a change | DC2 on a replayed agent session: a change 11K before the end of 202K re-reads 19.3K tokens (+8.3K), a rewrite after a reply 1.7–3.6K instead of 1; a request with ≤ 1 new token waits 30–34 ms for the suffix index at 200–247K; flips 0.16–0.53 ms, parks 9–79 ms (425 ms at the first handover); slots on agent text no slower; no kernel line; marginal prefill of the session's turns 5,080 tok/s below 64K → 2,510–2,600 at 224–256K |
+| 2026-12-11 | Prefill stages a chunk's cold K/V blocks once per layer (`pf_stage`, the default; `PF_STAGE=0` = off); the gpu crate stops at the first page fault or lost device | DC3: the same bits, long250k cold 3,524–3,566 → 4,526–4,607 tok/s through the endpoint, chunks at 160–246K flat at ≈ 450–465 ms; the first run's address bug had page-faulted the card into a reset, which the guard rail now cuts off at the first fault |
+| 2026-12-11 | DC4 closed without a change | the bar was met after DC3 (11.4 % of a 246K chunk), but neither remedy moves it: queries held across key tiles are bit-identical and no faster (KT 2 +5 … +10 %), a round's score beside the previous top-k −0.4 % ± 1 |
+| 2026-12-11 | Decode and prefill use the one-pass top-k up to 131,072 cells also in the ring forms (`TOPK_ONE=0` = off) | DC5: the same bits and text, round −1.0 … −1.7 % at 110–125K, long128k +1.6 … +1.8 % tok/s through the endpoint |
+| 2026-12-11 | Checkpoint eviction keeps the ends of the last two prompts and the end of the system message | DC9: a rewrite after a reply re-reads 1 token instead of 1.7–3.6K (TTFT 15–42 ms instead of 0.7–1.2 s at depth), edits 11K / 53K back −2.4K / −1.4K tokens; a compaction that keeps more than the system message can restart lower than before |
+| 2026-12-11 | The suffix index is kept with the session and extended (or rolled back to the previous prompt) | DC11: a resent turn at 247K 42 → 10 ms to the first token; the same proposals as a fresh index (unit tests) |

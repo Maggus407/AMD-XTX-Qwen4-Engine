@@ -260,6 +260,7 @@ fn main() {
             .map(|d| d.as_secs()),
     });
     let (eog, special) = (app.eog.clone(), app.tok.special_ids());
+    opt.turn_start = app.tok.token_id("<|im_start|>");
     let worker = std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || engine_worker::run(rx, w, eog, special, opt, loaded))

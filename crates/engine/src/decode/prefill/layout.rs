@@ -149,6 +149,11 @@ pub(super) fn gdn_s(base: u64, t: u64, wbig: u64, split: bool) -> (GdnS, u64) {
     };
     (s, b.0 - base)
 }
+/// Whether chunks at context `ctx` may stage cold cells (TODO DC3): the cache is tiered. Then `sel`
+/// holds every column's selection, not only a round's.
+pub(super) fn staged(ctx: u32) -> bool {
+    crate::attn::kv_hot(ctx, true) < ctx
+}
 pub(super) fn attn_s(base: u64, t: u64, ctx: u32) -> (AttnS, u64) {
     let mut b = Bump(base);
     let rb = ATT_ROUND as u64;
@@ -171,7 +176,7 @@ pub(super) fn attn_s(base: u64, t: u64, ctx: u32) -> (AttnS, u64) {
         q: b.take(t * 4096 * 4),
         iq: b.take(t * 512 * 4),
         score: round,
-        sel: b.take(rb * (TOP_BLOCKS as u64 + 4) * 4),
+        sel: b.take(if staged(ctx) { t } else { rb } * (TOP_BLOCKS as u64 + 4) * 4),
         uni: b.take(pair::UNION_BYTES),
         part: round,
         o: kf,
@@ -266,4 +271,12 @@ pub(super) fn ple_s(base: u64, t: u64) -> (PleS, u64) {
         xs: b.take((t + 9) * 8192 * 4),
     };
     (s, b.0 - base)
+}
+
+impl Prefill {
+    /// The scratch at this context for chunks of `t` tokens (no allocation; `PF_F16` as in this
+    /// process).
+    pub(in crate::decode) fn plan_for(ctx: u32, t: u32) -> PrefillPlan {
+        Self::plan(ctx, t).1
+    }
 }

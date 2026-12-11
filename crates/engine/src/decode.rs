@@ -38,6 +38,7 @@ mod mtp;
 mod shortlist;
 mod step;
 mod tier;
+pub mod trace;
 mod vision;
 mod window;
 
@@ -275,6 +276,11 @@ pub struct Decoder<'g> {
     host: HostTimes,
     /// Expert-overlap telemetry ([`Decoder::set_expert_log`]); `None` = off.
     elog: Option<experts::ExpertLog<'g>>,
+    /// Tiered-cache bookkeeping time and cells, for the submission trace (`PF_TRACE`, TODO DC1).
+    trace: trace::Acc,
+    /// Debug (TODO DC1): every prefill chunk copies each round's selected blocks of the 10 trunk
+    /// attention layers here ([`Decoder::set_pf_sel_dump`]).
+    pf_sel: Option<Buffer>,
 }
 
 /// Host time inside the decoder that [`gpu::HostClock`] does not show (TODO B4). Cumulative over the
@@ -345,6 +351,9 @@ impl<'g> Decoder<'g> {
         }
         g.free(self.wscratch.buffer);
         if let Some(b) = self.snap.take() {
+            g.free(b);
+        }
+        if let Some(b) = self.pf_sel.take() {
             g.free(b);
         }
         for s in self.slots.drain(..) {

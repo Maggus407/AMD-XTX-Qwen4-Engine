@@ -46,10 +46,7 @@ impl Gpu {
                 .device
                 .create_compute_pipelines(vk::PipelineCache::null(), &ci, None);
             self.device.destroy_shader_module(module, None);
-            let pipeline = r.map_err(|(_, e)| Error::Vk {
-                call: "vkCreateComputePipelines",
-                result: e,
-            })?[0];
+            let pipeline = r.map_err(|(_, e)| vk_error("vkCreateComputePipelines", e))?[0];
             Ok(Kernel { pipeline, name })
         }
     }
@@ -109,7 +106,12 @@ impl Gpu {
     }
 
     /// Submits a finished recording and spins until it is done. Returns per-label GPU times if timed.
+    ///
+    /// Fails with [`Error::DeviceLost`], without submitting, once the card is lost to this process
+    /// ([`lost`]); and after the run if anything of this process has page-faulted on the card, which a
+    /// completed fence does not tell.
     pub fn run(&self, c: &Commands<'_>) -> Result<Option<Timings>> {
+        check_lost()?;
         let t0 = std::time::Instant::now();
         let mut t_wait = t0;
         let mut waited = std::time::Duration::ZERO;
@@ -133,12 +135,7 @@ impl Gpu {
                     match self.device.get_fence_status(fence) {
                         Ok(true) => break Ok(()),
                         Ok(false) => std::hint::spin_loop(),
-                        Err(e) => {
-                            break Err(Error::Vk {
-                                call: "vkGetFenceStatus",
-                                result: e,
-                            });
-                        }
+                        Err(e) => break Err(vk_error("vkGetFenceStatus", e)),
                     }
                 };
                 waited = t_wait.elapsed();
@@ -152,6 +149,7 @@ impl Gpu {
             self.clock.set(k);
             w?;
         }
+        self.check_fault()?;
         if !c.timed {
             return Ok(None);
         }
@@ -206,7 +204,9 @@ impl Gpu {
     }
 
     /// Reads `out.len()` bytes from `src` at `offset`.
+    #[track_caller]
     pub fn download(&self, src: &Buffer, offset: u64, out: &mut [u8]) -> Result<()> {
+        src.check("download", offset, out.len() as u64);
         if src.heap.mapped() {
             unsafe {
                 std::ptr::copy_nonoverlapping(

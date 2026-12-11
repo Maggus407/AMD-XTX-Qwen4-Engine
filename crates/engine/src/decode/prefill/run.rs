@@ -84,7 +84,7 @@ impl<'g> Decoder<'g> {
                 if side == 0 {
                     match &l.mixer {
                         Mixer::Gdn(w, st) => self.pf_gdn(&mut r, pf, w, *st, n, nr),
-                        Mixer::Attn(w, c) => self.pf_attn(&mut r, pf, w, c, n, nr, pos0),
+                        Mixer::Attn(w, c) => self.pf_attn(&mut r, pf, w, c, n, nr, pos0, il / 4),
                     }
                 } else {
                     self.pf_moe(&mut r, pf, &l.moe, n);
@@ -158,7 +158,9 @@ impl<'g> Decoder<'g> {
         );
         assert_eq!(ples.len(), toks.len() * 2048);
         assert_eq!(self.awaiting, 0, "accept() the last window first");
+        let (t0, acc0) = (trace::mono(), self.trace);
         self.flush()?;
+        let t_flush = trace::mono();
         self.tier_before(tier::TRUNK, pos, n)?;
         if mtp {
             self.tier_before(tier::MTP, pos, n)?;
@@ -199,10 +201,33 @@ impl<'g> Decoder<'g> {
             });
             e[ples.len() * 4..n as usize * 2048 * 4].fill(0);
         }
-        let run = self
-            .record_prefill(&pf, n, nr, pos, mtp)
-            .and_then(|(cmd, res)| Ok((self.gpu.run(&cmd)?, res)));
+        let t_rec = trace::mono();
+        let rec = self.record_prefill(&pf, n, nr, pos, mtp);
+        let (rec_s, clock) = (trace::mono() - t_rec, self.gpu.clock());
+        let run = rec.and_then(|(cmd, res)| Ok((self.gpu.run(&cmd)?, res)));
         self.pf = Some(pf);
+        if trace::on() {
+            let (c, a) = (self.gpu.clock() - clock, self.trace);
+            let form = match self.kv_hot() {
+                None => "plain",
+                Some(_) if self.k.attn.shallow() => "shallow",
+                Some(_) => "ring",
+            };
+            let f = format!(
+                "pos={pos} n={nr} pad={n} form={form} mtp={} flush={:.2} tier={:.2} refill={} mirror={} \
+                 flip={:.2} rec={:.2} submit={:.2} wait={:.2}",
+                mtp as u8,
+                (t_flush - t0) * 1e3,
+                (a.tier_s - acc0.tier_s) * 1e3,
+                a.refill - acc0.refill,
+                a.mirror - acc0.mirror,
+                (a.flip_s - acc0.flip_s) * 1e3,
+                rec_s * 1e3,
+                c.submit_s * 1e3,
+                c.wait_s * 1e3,
+            );
+            trace::emit("chunk", t0, &f, (trace::mono() - t0 - c.wait_s) * 1e3);
+        }
         let (t, res) = run?;
         self.pf_last = (nr, res);
         if mtp {

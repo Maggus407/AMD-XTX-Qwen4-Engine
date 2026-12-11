@@ -6,11 +6,19 @@
 //! `--prompt` names a file of `bench/workloads/`; `--ctx 262144` profiles the
 //! tiered cache (TODO T3).
 //!
+//! TODO DC1: `--widths 2,3,4` (window columns, default 2,3); `--warmup N` rounds per width before the
+//! measured ones (default 4; ≥ 150 when deep, so the slot cache is filled); `--first N`: the first N
+//! rounds after each depth's prefill at `--first-width` columns (default 3), each with its GPU span —
+//! what a short agent reply sees, before the slots hold anything; `--upward`: no reset between depths
+//! (the default resets and prefills each depth from 0): after a depth's rounds one quiet step, then
+//! prefill from there to the next depth; `--reps 0` skips the ablation.
+//!
 //! Serving setup: 131072 context, Q8_0 K/V, draft shortlist 40,960 + ring 8,192. For each depth the
 //! prompt's first D tokens go through prefill (with MTP cells); then, at widths 2 and 3 columns
 //! (depth 1 and 2), rounds of draft + verify window on the prompt's own next tokens (teacher-forced:
 //! every column is accepted, so the depth moves by at most rounds × 3 tokens per pass):
 //!
+//! 0. (`--first N`) the cold rounds above; then `--warmup` rounds per width;
 //! 1. untimed: wall of the PLE gather, the draft call, the window call and the whole round;
 //! 2. GPU span (timestamps around each submission): GPU time of draft and window; host = wall − GPU
 //!    of the same rounds;
@@ -95,6 +103,44 @@ fn main() {
     let reps: usize = arg(&a, "--reps", "24").parse().unwrap();
     let prompt = arg(&a, "--prompt", "long80k");
     let ctx: u32 = arg(&a, "--ctx", "131072").parse().unwrap();
+    let widths: Vec<usize> = arg(&a, "--widths", "2,3")
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(
+        widths
+            .iter()
+            .all(|w| (2..=engine::decode::MAX_COLS).contains(w))
+    );
+    let warmup: usize = arg(&a, "--warmup", "4").parse().unwrap();
+    let first: usize = arg(&a, "--first", "0").parse().unwrap();
+    let first_width: usize = arg(&a, "--first-width", "3").parse().unwrap();
+    assert!((2..=engine::decode::MAX_COLS).contains(&first_width));
+    let upward = a.iter().any(|x| x == "--upward");
+    assert!(
+        !upward || depths.windows(2).all(|d| d[0] < d[1]),
+        "--upward needs rising depths"
+    );
+    // the ablation's windows run behind the position and are not accepted: the tiered cache would take
+    // the next window ahead of them for a sequence it does not hold and refill the ring from host memory
+    assert!(!upward || reps == 0, "--upward needs --reps 0");
+    // tokens one depth consumes: the cold rounds, per width every round of parts 0–4, the quiet step
+    let per_depth = first * first_width
+        + widths
+            .iter()
+            .map(|w| (warmup + 2 * rounds + 26) * w)
+            .sum::<usize>()
+        + 1;
+    if upward {
+        for d in depths.windows(2) {
+            assert!(
+                d[0] + per_depth <= d[1],
+                "depth {} after {}: {per_depth} tokens apart at least",
+                d[1],
+                d[0]
+            );
+        }
+    }
     let out = arg(
         &a,
         "--out",
@@ -105,7 +151,7 @@ fn main() {
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let text = gguf::locate::prompt(&prompt);
     let ids = tok.encode(&text, true);
-    let need = depths.iter().max().unwrap() + 2 * 4 * rounds + 3 * 4 * rounds + 8;
+    let need = depths.iter().max().unwrap() + per_depth + 8;
     assert!(
         ids.len() >= need,
         "{prompt}: {} tokens, need {need}",
@@ -188,6 +234,10 @@ fn main() {
         json!({
             "runner": "examples/round_profile", "ctx": ctx, "kv": "q8_0", "prompt": prompt,
             "prompt_tokens": ids.len(), "depths": depths, "rounds": rounds, "reps": reps,
+            "widths": widths, "warmup": warmup, "first": first, "first_width": first_width,
+            "upward": upward, "kv_hot": dec.kv_hot(),
+            "env": (["KV_HOT", "KV_SLOTS", "KV_SHALLOW", "ATTN_SCORE_WIN", "PF_F16", "PF_MAX_TOK"]
+                .map(|k| (k, std::env::var(k).ok()))),
             "shortlist": SHORTLIST, "ring": RING, "level": level,
             "bytes_by_class": by_class.iter().map(|(c, b)| json!([c, b])).collect::<Vec<_>>(),
             "dense_window_bytes": dense_window, "draft_bytes": draft_bytes,
@@ -195,23 +245,25 @@ fn main() {
     )
     .unwrap();
 
-    for &depth in &depths {
+    let mut pos = 0usize;
+    for (di, &depth) in depths.iter().enumerate() {
         dec.set_span(false).unwrap();
         dec.set_timed(false).unwrap();
         dec.set_skip("").unwrap();
-        dec.reset().unwrap();
+        if !upward || di == 0 {
+            dec.reset().unwrap();
+            pos = 0;
+        }
         let tp = Instant::now();
-        let mut pos = 0usize;
+        let from = pos;
         while pos < depth {
             let n = (depth - pos).min(engine::decode::pf_max() as usize);
             dec.prefill(&ids[pos..pos + n], pos as u32, &ples(pos, n), true)
                 .unwrap();
             pos += n;
         }
-        println!(
-            "\n## depth {depth}: prefill {:.1} s",
-            tp.elapsed().as_secs_f64()
-        );
+        let prefill_s = tp.elapsed().as_secs_f64();
+        println!("\n## depth {depth}: prefill {from} → {depth} in {prefill_s:.1} s");
         let greedy = SampleParams::greedy();
         // one round at `pos`: draft cols - 1, verify cols, accept all
         let round = |dec: &mut Decoder, pos: &mut usize, cols: usize| {
@@ -234,10 +286,53 @@ fn main() {
             let s = |a: Instant, b: Instant| 1e6 * (b - a).as_secs_f64();
             ([s(t0, t1), s(t1, t2), s(t2, t3), s(t0, t3)], td, tw)
         };
+        // 0. the first rounds after the prefill, each with its GPU span (the first one also records the
+        // commands: its wall is not comparable, its GPU span is)
+        if first > 0 {
+            dec.set_span(true).unwrap();
+            let mut cold = Vec::new();
+            for _ in 0..first {
+                let at = pos;
+                let (t, td, tw) = round(&mut dec, &mut pos, first_width);
+                let (td, tw) = (td.unwrap().total_us, tw.unwrap().total_us);
+                cold.push((at, t[3], td, tw));
+            }
+            dec.set_span(false).unwrap();
+            let med = |r: std::ops::Range<usize>, f: fn(&(usize, f64, f64, f64)) -> f64| {
+                median(
+                    cold[r.start.min(first)..r.end.min(first)]
+                        .iter()
+                        .map(f)
+                        .collect(),
+                )
+            };
+            println!(
+                "first {first} rounds after the prefill, {first_width} columns (median window GPU µs / round wall µs):"
+            );
+            for r in [0..1, 1..8, 8..16, 16..32, 32..64, 64..usize::MAX] {
+                if r.start < first {
+                    println!(
+                        "  rounds {:>3} … {:<3} window {:7.0}  draft {:5.0}  round wall {:7.0}",
+                        r.start + 1,
+                        r.end.min(first),
+                        med(r.clone(), |c| c.3),
+                        med(r.clone(), |c| c.2),
+                        med(r, |c| c.1)
+                    );
+                }
+            }
+            jl.row(json!({
+                "kind": "first", "depth": depth, "cols": first_width,
+                "prefill_from": from, "prefill_s": prefill_s,
+                "rounds": cold.iter().map(|c| json!({"pos": c.0, "round_us": c.1,
+                    "draft_gpu_us": c.2, "window_gpu_us": c.3})).collect::<Vec<_>>(),
+            }))
+            .unwrap();
+        }
         let mut measured = Vec::new();
-        for cols in [2usize, 3] {
-            // warm-up (records the commands)
-            for _ in 0..4 {
+        for &cols in &widths {
+            // warm-up (records the commands; when deep, also fills the slot cache)
+            for _ in 0..warmup {
                 round(&mut dec, &mut pos, cols);
             }
             // 1. untimed wall
@@ -321,7 +416,7 @@ fn main() {
         // position runs cache-warm). Those cells are rewritten with the wrong recurrent state,
         // which only the timing survives; reset follows.
         dec.flush().unwrap();
-        dec.set_span(true).unwrap();
+        dec.set_span(reps > 0).unwrap();
         let skips: Vec<(&str, String)> = std::iter::once("")
             .chain(FAMILIES)
             .map(|f| {
@@ -330,7 +425,11 @@ fn main() {
             })
             .collect();
         let mut ablation = Vec::new();
-        for cols in [2usize, 3] {
+        for &cols in &widths {
+            if reps == 0 {
+                ablation.push(Vec::new());
+                continue;
+            }
             let mut v: Vec<Vec<f64>> = vec![Vec::new(); skips.len()];
             for i in 0..reps {
                 let q = pos - 4 * (i + 1);
@@ -356,16 +455,19 @@ fn main() {
         for ((cols, wall, gd, gw, host, nd, nb, labels, distinct, expert_read, bytes_round), abl) in
             measured.into_iter().zip(ablation)
         {
-            let full = abl[0].1;
+            let full = abl.first().map_or(f64::NAN, |a| a.1);
+            let at = if reps > 0 {
+                format!(" (ablation at positions {} … {})", pos - 4 * reps, pos - 4)
+            } else {
+                String::new()
+            };
             println!(
-                "\n### depth {depth}, {cols} columns (ablation at positions {} … {})\n\
+                "\n### depth {depth}, {cols} columns{at}\n\
                  wall per round {:.0} µs = PLE gather {:.0} + draft call {:.0} + window call {:.0}\n\
                  GPU span: draft {gd:.0} µs, window {gw:.0} µs → host (span-round wall − GPU, same rounds) {host:.0} µs ({:.1} %)\n\
                  window: {nd} dispatches, {nb} barriers\n\
                  bytes per round {:.3} GB (dense {:.3}, experts {:.3} from {:.1} distinct / layer, drafts {:.3}) \
                  → {:.0} GB/s over the round wall, {:.0} GB/s over draft + window GPU",
-                pos - 4 * reps,
-                pos - 4,
                 wall[3],
                 wall[0],
                 wall[1],
@@ -379,8 +481,12 @@ fn main() {
                 bytes_round / wall[3] / 1e3,
                 bytes_round / (gd + gw) / 1e3,
             );
-            println!("ablation (window GPU span, median of {reps} positions): full {full:.0} µs");
-            for (f, us) in &abl[1..] {
+            if reps > 0 {
+                println!(
+                    "ablation (window GPU span, median of {reps} positions): full {full:.0} µs"
+                );
+            }
+            for (f, us) in abl.iter().skip(1) {
                 println!(
                     "  without {f:<8} {us:7.0} µs   family {:7.0} µs  {:5.1} % of the round wall",
                     full - us,
@@ -392,7 +498,8 @@ fn main() {
                 println!("  {l:<34} {us:7.0}  {n}");
             }
             jl.row(json!({
-                "depth": depth, "cols": cols, "ablation_pos": [pos - 4 * reps, pos - 4],
+                "kind": "width", "depth": depth, "cols": cols, "ablation_pos": [pos - 4 * reps, pos - 4],
+                "end_pos": pos,
                 "wall_us": {"ple": wall[0], "draft": wall[1], "window": wall[2], "round": wall[3]},
                 "gpu_us": {"draft": gd, "window": gw},
                 "host_us": host,
@@ -405,6 +512,16 @@ fn main() {
                 "timed_us": labels.iter().map(|(l, us, n)| json!([l, us, n])).collect::<Vec<_>>(),
             }))
             .unwrap();
+        }
+        if upward && di + 1 < depths.len() {
+            // a chunk with MTP cells follows a plain step (as in `spec::generate_in`'s prompt loop)
+            dec.draft(ids[pos], pos as u32, 0).unwrap();
+            dec.step_quiet(ids[pos], pos as u32, &ples(pos, 1)).unwrap();
+            pos += 1;
+            assert!(
+                dec.prefill_ready(pos as u32),
+                "no chunk can follow at {pos}"
+            );
         }
     }
     let p = jl.end(json!({})).unwrap();

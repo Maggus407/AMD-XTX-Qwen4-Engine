@@ -51,6 +51,39 @@ pub struct Stats {
     pub suffix_accepted: usize,
     /// Every round and plain step of the generation phase, with [`Config::round_log`] (TODO B6).
     pub log: Vec<RoundLog>,
+    /// Where the prompt started (TODO DC2).
+    pub resume: Resume,
+    /// Host seconds before the prompt's GPU work and before the first round (TODO DC2): finding the
+    /// start (park, unpark, restore included), adding the prompt to the draft shortlist, and waiting
+    /// for the request's suffix index after the prompt.
+    pub pre_resume_s: f64,
+    pub pre_short_s: f64,
+    pub pre_join_s: f64,
+}
+
+/// Where a request's prompt started ([`Stats::resume`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Resume {
+    /// From the first token: nothing of the decoder's state was kept.
+    #[default]
+    Reset,
+    /// At the end of the live sequence, as it stood.
+    Live,
+    /// At one of the live sequence's checkpoints (also after parking it just now).
+    Checkpoint,
+    /// From a parked sequence, brought back or its prefix copied.
+    Parked,
+}
+
+impl Resume {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Resume::Reset => "reset",
+            Resume::Live => "live",
+            Resume::Checkpoint => "checkpoint",
+            Resume::Parked => "parked",
+        }
+    }
 }
 
 /// Where the drafts of a round came from.

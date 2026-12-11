@@ -101,8 +101,9 @@ impl AttnKernels {
         self.form(1, q8)
     }
 
-    /// [`AttnKernels::record_topk`] for the caches served: while shallow, `attn_topk` over score arrays
-    /// `stride` apart (at most 32,768 blocks are visible then), the same selection as the sliced form.
+    /// [`AttnKernels::record_topk`] for the caches served: while shallow, or while no submission passes
+    /// 131,072 cells (TODO DC5), `attn_topk` over score arrays `stride` apart (at most 32,768 blocks are
+    /// visible then), the same selection as the sliced form.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_topk_tier(
         &self,
@@ -114,7 +115,7 @@ impl AttnKernels {
         stride: u32,
         cols: u32,
     ) {
-        if !self.shallow() {
+        if !self.shallow() && !(self.hot != 0 && self.topk_one) {
             return self.record_topk(r, step, score, sel, nsel, stride, cols);
         }
         let args = TopkArgs {

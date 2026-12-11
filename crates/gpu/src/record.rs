@@ -145,7 +145,11 @@ impl<'g> Recorder<'g> {
         };
     }
 
+    /// Copies `size` bytes; both ranges must lie inside their buffers ([`Buffer::check`]).
+    #[track_caller]
     pub fn copy(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, size: u64) {
+        src.check("copy source", src_off, size);
+        dst.check("copy destination", dst_off, size);
         let region = vk::BufferCopy {
             src_offset: src_off,
             dst_offset: dst_off,
@@ -159,8 +163,11 @@ impl<'g> Recorder<'g> {
         self.after("copy");
     }
 
-    /// Fills `size` bytes (multiple of 4) at `offset` with the 32-bit pattern `value`.
+    /// Fills `size` bytes (multiple of 4) at `offset` with the 32-bit pattern `value`; the range must
+    /// lie inside the buffer ([`Buffer::check`]).
+    #[track_caller]
     pub fn fill(&mut self, dst: &Buffer, offset: u64, size: u64, value: u32) {
+        dst.check("fill", offset, size);
         unsafe {
             self.gpu
                 .device

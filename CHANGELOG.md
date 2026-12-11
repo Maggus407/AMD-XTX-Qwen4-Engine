@@ -13,6 +13,20 @@ what changes for someone who uses the engine.
   columns of a verify window: about 2 % faster at 250K (272 → 277 tok/s), the same output. Shorter
   sequences and smaller contexts are unchanged. `ATTN_SCORE_WIN=0` restores the previous kernel.
 
+- At `--ctx 262144`, prefill past about 130K tokens reads the K/V history it needs from host memory once
+  per chunk and layer instead of once per pair of prompt positions: a cold 250K prompt 28–30 % faster
+  (3,524–3,566 → 4,526–4,607 tok/s, first token after 54–55 s instead of 70–71 s), the same output.
+  `PF_STAGE=0` restores the previous path.
+- At `--ctx 262144`, decode between about 104K and 131K tokens of context is 1–2 % faster (a simpler top-k
+  that selects the same blocks there), the same output. `TOPK_ONE=0` restores the previous form.
+- A conversation keeps state checkpoints at the end of the last two prompts and of the system message: a
+  resent or rewritten last turn starts at once (one token to decode instead of 1.7–3.6K, at 245K 42 ms
+  instead of 1.2 s to the first token), and edits further back re-read fewer tokens.
+- The draft index over the conversation is kept between requests: a resent turn at 250K tokens starts
+  after about 10 ms instead of 40.
+- The engine stops using the card for good, with an error, at the first page fault or lost device instead
+  of submitting more work (which had reset the card once in testing).
+
 - Sessions (an outside audit, five findings):
   - a request that shares only the beginning of a parked conversation (a sub-agent on the same system
     prompt, an edited history) no longer discards the rest of that conversation: going back to it
@@ -24,7 +38,16 @@ what changes for someone who uses the engine.
   - when host memory is too short to park a conversation, the conversations already parked stay;
   - a request that is refused (too long, a bad parameter) no longer empties the tokenizer's cache of
     the conversation before it.
-- `timings` reports `parked`, `unparked` and `swap_ms`.
+- `timings` reports `parked`, `unparked` and `swap_ms`, and where the prompt started and what keeping the
+  conversations cost: `resume` (`live`, `checkpoint`, `parked` or `reset`), `ckpt_n` / `ckpt_ms`,
+  `flip_n` / `flip_ms` / `tier_ms` (the 262144 cache's ring ↔ host bookkeeping), `pre_ms` (`resume`,
+  `shortlist`, `suffix_join`: host time before the prompt's GPU work) and `slot_promotions` (262144 only).
+- `tools/agent-replay.py`: an agent session with scripted turns (Qwen Code's request shape, tool results of a
+  real session's sizes) against the endpoint, from 8K to 250K tokens; `--dry` checks on the host that each
+  request extends the one before.
+- `PF_TRACE=1` (server, tests, examples): one line on stderr per prefill chunk, prompt checkpoint and change
+  of the 262144 cache's kernel form, with the time split into GPU wait and host parts and stamps that match
+  `journalctl -k -o short-monotonic`. Off by default; nothing else changes.
 - DFlash2 (the external block drafter, Unsloth's GGUF files of 2026-12-09) was measured again and is not
   used: on this engine's output it confirms 1.1–2.0 of its 7 proposals per round at temperature 1, and no
   way of mixing it with the built-in MTP drafts comes out ahead (`bench/DFLASH2-FINDINGS.md`). The engine

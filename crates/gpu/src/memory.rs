@@ -153,10 +153,7 @@ impl Gpu {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buf, None);
-                    return Err(Error::Vk {
-                        call: "vkAllocateMemory",
-                        result: e,
-                    });
+                    return Err(vk_error("vkAllocateMemory", e));
                 }
             };
             self.device
@@ -230,6 +227,23 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    /// Panics unless the `size` bytes at `offset` lie inside the buffer; `what` names the operation.
+    /// Every transfer is checked when it is recorded: an offset taken from the wrong base (an address
+    /// that was never one, `addr - buffer.addr` wrapped) would otherwise be a page fault on the card.
+    #[track_caller]
+    pub fn check(&self, what: &str, offset: u64, size: u64) {
+        assert!(
+            offset.checked_add(size).is_some_and(|end| end <= self.size),
+            "{what} out of bounds: {size} B at offset {offset:#x} of a buffer of {} B",
+            self.size
+        );
+    }
+    /// [`Buffer::check`] for a device address that a kernel will be given (push constants are not
+    /// checked anywhere else): the `size` bytes at `addr` must lie inside the buffer.
+    #[track_caller]
+    pub fn check_addr(&self, what: &str, addr: u64, size: u64) {
+        self.check(what, addr.wrapping_sub(self.addr), size);
+    }
     /// Host pointer of a mapped buffer (BAR or host heap).
     pub fn mapped(&self) -> Option<*mut u8> {
         (!self.ptr.is_null()).then_some(self.ptr)
@@ -280,5 +294,64 @@ impl Arena {
         self.buffer
             .size
             .saturating_sub(self.used.next_multiple_of(ALIGN))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A buffer of `size` bytes that only [`Buffer::check`] may look at (no device behind it).
+    fn buffer(size: u64) -> Buffer {
+        Buffer {
+            buf: vk::Buffer::null(),
+            mem: vk::DeviceMemory::null(),
+            size,
+            addr: 0x8000_4000_0000,
+            ptr: std::ptr::null_mut(),
+            heap: Heap::Device,
+        }
+    }
+
+    #[test]
+    fn check_takes_ranges_inside() {
+        let b = buffer(4096);
+        b.check("fill", 0, 4096);
+        b.check("fill", 4092, 4);
+        b.check("copy source", 4096, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "fill out of bounds: 8 B at offset 0xffc of a buffer of 4096 B")]
+    fn check_refuses_the_end() {
+        buffer(4096).check("fill", 4092, 8);
+    }
+
+    /// 2026-12-11: an offset that was never made an address, minus the buffer's address, in a release
+    /// build (no overflow check) — as an offset it is far outside, and offset + size may wrap back inside.
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn check_refuses_a_wrapped_offset() {
+        let b = buffer(1 << 30);
+        b.check("fill", 0x1638_2000u64.wrapping_sub(b.addr), 65536);
+    }
+
+    /// A kernel address below the buffer (an offset that was never made an address) is refused.
+    #[test]
+    #[should_panic(expected = "stage map out of bounds")]
+    fn check_addr_refuses_an_offset() {
+        buffer(1 << 30).check_addr("stage map", 0x1638_2000, 65536);
+    }
+
+    #[test]
+    fn check_addr_takes_addresses_inside() {
+        let b = buffer(1 << 20);
+        b.check_addr("stage", b.addr + 4096, 8192);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn check_refuses_a_sum_that_wraps() {
+        buffer(4096).check("copy destination", u64::MAX - 15, 32);
     }
 }

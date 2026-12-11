@@ -126,7 +126,10 @@ impl<'g> Decoder<'g> {
     }
 
     /// Slot cache (TODO T3): empties the maps of the group's caches — no block has a slot then.
-    fn slots_clear(&self, which: usize) -> Result<()> {
+    /// Their counters of slots given out so far go into [`super::trace::Acc::promoted`] first.
+    fn slots_clear(&mut self, which: usize) -> Result<()> {
+        let hands = self.slot_hand_sums()?;
+        self.trace.promoted[which] += hands[which];
         let c = self.cache_layout();
         let n = self.slotbufs.len();
         let group = if which == TRUNK { 0..n - 1 } else { n - 1..n };
@@ -181,12 +184,25 @@ impl<'g> Decoder<'g> {
         if self.kv_hot == self.ctx {
             return Ok(());
         }
+        let t0 = super::trace::mono();
         // TODO T3: the plain kernels while they are the same bits; a change of form drops the recordings
         let a = &mut self.k.attn;
         let shallow = !a.shallow_off && crate::attn::shallow_next(a.shallow, self.kv_hot, pos + n);
-        if shallow != a.shallow {
+        // TODO DC5: the one-pass top-k up to 131,072 cells (exact there) also in the ring forms
+        let one =
+            a.topk_one_on && crate::attn::shallow_next(a.topk_one, 131072 + HOT_AHEAD, pos + n);
+        if shallow != a.shallow || one != a.topk_one {
             a.shallow = shallow;
+            a.topk_one = one;
             self.rerecord_all()?;
+            let s = super::trace::mono() - t0;
+            self.trace.flips += 1;
+            self.trace.flip_s += s;
+            if super::trace::on() {
+                let to = if shallow { "shallow" } else { "ring" };
+                let f = format!("pos={pos} n={n} group={which} to={to}");
+                super::trace::emit("flip", t0, &f, s * 1e3);
+            }
         }
         if self.kv_slots != 0 {
             // A slot holds a block of the sequence it was filled on. Blocks get slots only when they are
@@ -204,12 +220,50 @@ impl<'g> Decoder<'g> {
         let (refill, mirror) = t.before(self.kv_hot, pos, n);
         if let Some((from, to)) = refill {
             self.tier_copy(which, from, to, false)?;
+            self.trace.refill += u64::from(to - from);
         }
         if let Some((from, to)) = mirror {
             self.tier_copy(which, from, to, true)?;
+            self.trace.mirror += u64::from(to - from);
         }
         self.tier[which] = t;
+        self.trace.tier_s += super::trace::mono() - t0;
         Ok(())
+    }
+
+    /// The tiered cache's bookkeeping summed over the decoder's life (TODO DC1 / DC2): callers take
+    /// the difference of two readings.
+    pub fn tier_acc(&self) -> super::trace::Acc {
+        self.trace
+    }
+
+    /// Blocks promoted into the slot cache over the decoder's life, (trunk caches, MTP cache) (TODO
+    /// DC2): one small submission that reads every cache's counter. Zeros without slots.
+    pub fn slot_promotions(&self) -> Result<[u64; 2]> {
+        let h = self.slot_hand_sums()?;
+        Ok([0, 1].map(|g| self.trace.promoted[g] + h[g]))
+    }
+
+    /// The `hand` counters of the slot blocks (slots given out since the last clear), summed per group.
+    fn slot_hand_sums(&self) -> Result<[u64; 2]> {
+        let n = self.slotbufs.len();
+        if n == 0 {
+            return Ok([0, 0]);
+        }
+        let mut st = self.gpu.buffer(Heap::Host, 4 * n as u64)?;
+        let r = self.gpu.once(|r| {
+            for (i, b) in self.slotbufs.iter().enumerate() {
+                r.copy(b, 0, &st, 4 * i as u64, 4);
+            }
+        });
+        // SAFETY: the copy has finished (`once` waits); a mapped host buffer of 4 n bytes
+        let words: Vec<u64> = unsafe { st.bytes_mut() }
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()) as u64)
+            .collect();
+        self.gpu.free(st);
+        r?;
+        Ok([words[..n - 1].iter().sum(), words[n - 1]])
     }
 
     /// Host memory then holds the cells below `len` of every cache (for [`Decoder::park`]).

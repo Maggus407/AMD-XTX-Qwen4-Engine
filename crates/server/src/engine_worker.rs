@@ -6,7 +6,7 @@
 //! an amdgpu reset, and the workload must not be repeated blindly from a desktop session.
 
 use crate::tower::{self, Tower, VisionOptions};
-use crate::worker::{Failure, GenStats, Job};
+use crate::worker::{Failure, GenStats, Job, SessionTimes};
 use engine::decode::Decoder;
 use engine::sample::{Mt19937, SampleParams};
 use engine::spec::{self, Session};
@@ -35,6 +35,9 @@ pub struct Options {
     pub round_log: Option<std::path::PathBuf>,
     /// Image input (TODO V7): the mmproj file; `None` = text only, nothing of vision is built.
     pub vision: Option<VisionOptions>,
+    /// `<|im_start|>`: a prompt's second one starts the first user turn, where the system message ends
+    /// (TODO DC9: a checkpoint is kept there); `None` = unknown.
+    pub turn_start: Option<u32>,
 }
 
 impl Options {
@@ -51,6 +54,7 @@ impl Options {
             reserve: 1 << 30,
             round_log: None,
             vision: None,
+            turn_start: None,
         }
     }
 }
@@ -208,6 +212,8 @@ fn serve(
             r.is_ok()
         }));
     }
+    // the slot cache's promotion counters after the last request (TODO DC2)
+    let mut promoted_last = [0u64; 2];
     while result.is_ok() {
         let job = match next.take() {
             Some(j) => j,
@@ -279,6 +285,11 @@ fn serve(
             }
         };
         let cells = tower::cells(&req.images, &rows);
+        if let Some(t) = opt.turn_start {
+            let at = req.prompt.iter().enumerate().filter(|e| *e.1 == t).nth(1);
+            session.set_header(at.map_or(0, |e| e.0));
+        }
+        let tier0 = dec.tier_acc();
         let r = spec::generate_in(
             w,
             &mut dec,
@@ -314,12 +325,34 @@ fn serve(
                 round_log: round_log.is_some(),
             },
         );
+        // blocks promoted into the slot cache during this request (a failed read leaves it unknown)
+        let promoted = match (dec.kv_hot().is_some(), dec.slot_promotions()) {
+            (true, Ok(p)) => {
+                let d = [0, 1].map(|g| p[g].saturating_sub(promoted_last[g]));
+                promoted_last = p;
+                Some(d)
+            }
+            _ => None,
+        };
+        let tier = dec.tier_acc();
         match r {
             Ok(g) => {
                 let s = &g.stats;
                 if let Some(f) = round_log.as_mut() {
                     write_rounds(f, &req.prompt, seed, &g);
                 }
+                let session = SessionTimes {
+                    resume: s.resume.as_str(),
+                    ckpt_n: s.ckpts,
+                    ckpt_s: s.ckpt_s,
+                    flip_n: tier.flips - tier0.flips,
+                    flip_s: tier.flip_s - tier0.flip_s,
+                    tier_s: tier.tier_s - tier0.tier_s,
+                    pre_resume_s: s.pre_resume_s,
+                    pre_short_s: s.pre_short_s,
+                    pre_join_s: s.pre_join_s,
+                    slot_promotions: promoted,
+                };
                 sink.finish(Ok(GenStats {
                     prompt_n: req.prompt.len() - s.reused,
                     cache_n: s.reused,
@@ -341,6 +374,7 @@ fn serve(
                     parked: s.parked || cold_parked,
                     unparked: s.unparked,
                     swap_s: s.swap_s + cold_park_s,
+                    session,
                 }));
                 load_s = 0.0;
             }

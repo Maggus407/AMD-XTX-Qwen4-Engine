@@ -26,7 +26,7 @@ mod images;
 pub use images::ImageCells;
 mod resume;
 pub use generate::*;
-use resume::resume;
+use resume::begin;
 mod timeline;
 pub use timeline::Timeline;
 mod stats;

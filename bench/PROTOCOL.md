@@ -83,6 +83,27 @@ requires zero cached tokens and the expected rendered count for each request in 
   GDN recurrence, and sparse attention phases around 19.5K and 126K using the profile's kernel labels.
   Keep per-dispatch GPU timings separate from untimed wall time because timestamps affect scheduling.
 
+## Deep context (262144, TODO DC1)
+
+- `PF_TRACE=1` (server, tests, examples): one `pf_trace` line on stderr per prefill chunk, per state
+  checkpoint and per change of the tiered cache's kernel form. Its `CLOCK_MONOTONIC` stamps line up with
+  `journalctl -k -o short-monotonic`; a chunk line splits the wall into the window commit, ring ↔ host
+  copies, re-recording, recording, submit and the GPU wait (fields: `crates/engine/src/decode/trace.rs`).
+- `prefill_profile` at `PF_CTX=262144`: `PF_RECALL=src` adds one chunk after the last sampled one whose
+  tokens are the prompt's from `src` on (an early file read again: the most a chunk finds in host memory);
+  `PF_SEL_OUT=dir` adds an untimed pass that writes the sampled chunks' selections in
+  `examples/sel_trace.rs`'s format. Set `PF_F16=1`: in-process runs are otherwise split, not the served
+  format.
+- `round_profile --widths 2,3,4 --warmup 150 --first 64 --upward --reps 0`: one prefill that climbs
+  through the depths (no reset), 150 warm-up rounds per width so the slot cache is full, and the first 64
+  rounds after each prefill with their GPU span (what a short agent reply sees). `bench/results/DC1-20261210/`
+  has the script and its summary.
+- `tools/agent-replay.py --block A|B|C|D` (TODO DC2): one agent session with scripted turns on a fresh
+  server — appends to the live sequence at 64K / 128K / 200K / 245K (A), decode probes (B), edit → original
+  pairs at 200K (C), a compaction at 222K (D). The same tokens on every build (`max_tokens` 1 except the
+  decode probes); every append-only request must report `cache_n` = the previous prompt. Run `--dry` first
+  (no chat request, the model stays unloaded). `bench/results/DC2-20261210/` has the card script.
+
 For larger-chunk candidates, run the server with `PF_MAX_TOK=2048` and use the same `long` protocol
 and five seeds. The allocator checks the device budget at load. Compare against 1,024 on the same
 build to isolate chunk size from other changes. The default stays at 1,024. To test the candidate's

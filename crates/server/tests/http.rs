@@ -156,6 +156,7 @@ fn rig_with(
                 parked: false,
                 unparked: true,
                 swap_s: 0.002,
+                session: Default::default(),
             }));
         }
     });

@@ -372,6 +372,19 @@ fn prefill_profile() {
     let last = *wall_samples.last().unwrap();
     assert!(last < ctx / cn && last * cn + cn.next_multiple_of(64) <= ctx);
     let n = (last + 1) * cn;
+    // TODO DC1: `PF_RECALL=src` — after the last sampled chunk, one more at the next position whose tokens
+    // are the prompt's from `src` on (an agent reading an early file again: the most it can find cold);
+    // `PF_SEL_OUT=dir` — a third pass that writes the sampled chunks' selections to `dir/sel-<pos>.bin`
+    // in `examples/sel_trace.rs`'s format (per token u32 position, per trunk attention layer u32 n and
+    // n u32 block ids), not timed: the dump adds a copy per round and layer.
+    let recall: Option<usize> = std::env::var("PF_RECALL").ok().map(|v| v.parse().unwrap());
+    if let Some(src) = recall {
+        assert!(src + cn <= n && n + cn + cn.next_multiple_of(64) <= ctx);
+    }
+    let sel_out = std::env::var_os("PF_SEL_OUT").map(|d| benchrun::repo().join(d));
+    if let Some(d) = &sel_out {
+        std::fs::create_dir_all(d).unwrap();
+    }
     let prompt = std::env::var_os("PF_PROMPT").map_or_else(
         || gguf::locate::prompt_path("long"),
         |path| benchrun::repo().join(path),
@@ -406,6 +419,11 @@ fn prefill_profile() {
                 "scratch_bytes": Decoder::prefill_plan_bytes(ctx as u32),
                 "wall_sample_depths": wall_samples.iter().map(|ch| ch * cn).collect::<Vec<_>>(),
                 "gpu_sample_depths": gpu_samples.iter().map(|ch| ch * cn).collect::<Vec<_>>(),
+                "recall_src": recall,
+                "sel_out": sel_out,
+                "kv_hot": std::env::var("KV_HOT").ok(),
+                "kv_slots": std::env::var("KV_SLOTS").ok(),
+                "kv_shallow": std::env::var("KV_SHALLOW").ok(),
                 "prefill_env": prefill_env,
                 "binary_sha256": std::env::current_exe().ok().and_then(|p| benchrun::sha256_file(&p)),
             }),
@@ -426,26 +444,51 @@ fn prefill_profile() {
         )?;
         dec.prefill_alloc()?;
         dec.prefill(&c.ids[..cn], 0, &c.ples(0, cn), mtp == 1)?;
-        for (profile, samples) in [("wall", &wall_samples), ("gpu", &gpu_samples)] {
+        let mut passes = vec![("wall", &wall_samples), ("gpu", &gpu_samples)];
+        if sel_out.is_some() {
+            passes.push(("sel", &gpu_samples));
+        }
+        for (profile, samples) in passes {
             dec.reset()?;
-            for ch in 0..=*samples.last().unwrap() {
-                let sampled = samples.binary_search(&ch).is_ok();
+            let top = *samples.last().unwrap();
+            for ch in 0..=top + recall.is_some() as usize {
+                // the recall chunk: at the next position, with the tokens from `src` on
+                let src = if ch > top { recall.unwrap() } else { cn * ch };
+                let sampled = ch > top || samples.binary_search(&ch).is_ok();
                 dec.set_timed(profile == "gpu" && sampled)?;
+                dec.set_pf_sel_dump(profile == "sel" && sampled)?;
                 let pos = cn * ch;
                 let t0 = std::time::Instant::now();
-                let ples = c.ples(pos, cn);
+                let ples = c.ples(src, cn);
                 let ple_ms = t0.elapsed().as_secs_f64() * 1e3;
                 let t0 = std::time::Instant::now();
-                let tm = dec.prefill(&c.ids[pos..pos + cn], pos as u32, &ples, mtp == 1)?;
+                let tm = dec.prefill(&c.ids[src..src + cn], pos as u32, &ples, mtp == 1)?;
                 let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
                 if !sampled {
+                    continue;
+                }
+                if profile == "sel" {
+                    let path = sel_out.as_ref().unwrap().join(format!("sel-{pos}.bin"));
+                    let mut b = Vec::new();
+                    for (i, layers) in dec.pf_sel()?.iter().enumerate() {
+                        b.extend((pos as u32 + i as u32).to_le_bytes());
+                        for blocks in layers {
+                            b.extend((blocks.len() as u32).to_le_bytes());
+                            b.extend(blocks.iter().flat_map(|x| x.to_le_bytes()));
+                        }
+                    }
+                    std::fs::write(&path, b).unwrap();
+                    println!(
+                        "selections of the chunk at {pos} (tokens from {src}) → {}",
+                        path.display()
+                    );
                     continue;
                 }
                 let mut kernels = Vec::new();
                 if let Some(tm) = &tm {
                     kernels = tm.by_label();
                     println!(
-                        "timestamped chunk at {pos}: GPU {:.1} ms, per kernel:",
+                        "timestamped chunk at {pos} (tokens from {src}): GPU {:.1} ms, per kernel:",
                         tm.total_us / 1e3
                     );
                     if let Ok(name) = std::env::var("PF_EACH") {
@@ -462,8 +505,13 @@ fn prefill_profile() {
                     }
                 } else {
                     println!(
-                        "chunk at {pos:>6}: {wall_ms:.1} ms = {:.0} tok/s (+ PLE gather {ple_ms:.1} ms)",
+                        "chunk at {pos:>6}: {wall_ms:.1} ms = {:.0} tok/s (+ PLE gather {ple_ms:.1} ms){}",
                         cn as f64 * 1e3 / wall_ms,
+                        if ch > top {
+                            format!(", recall of the tokens from {src}")
+                        } else {
+                            String::new()
+                        },
                     );
                 }
                 if let Some(log) = &mut log {
@@ -479,6 +527,7 @@ fn prefill_profile() {
                     log.row(json!({
                         "profile": profile,
                         "populated_tokens": pos,
+                        "recall_src": (ch > top).then_some(src),
                         "prompt_n": cn,
                         "wall_ms": wall_ms,
                         "ple_ms": ple_ms,
@@ -501,6 +550,74 @@ fn prefill_profile() {
             .unwrap();
     }
     result.unwrap();
+}
+
+/// TODO DC3: a deep chunk on a tiered cache reads its cold cells from the stage `pf_stage` filled — the
+/// bytes of host memory — so every chunk's outputs are the same bits with the stage off and on. Rows of
+/// `h_nextn` (every 64th column and the last of each chunk) are hashed per chunk; run once as it is and once
+/// with `PF_STAGE_SLOTS=600`, where blocks find no slot and are read from host memory as before.
+/// `KV_HOT=8192 KV_Q8=1 PF_F16=1 PF_MAX_TOK=2048 cargo test -p engine --release --test prefill
+///  prefill_stage_same_bits -- --ignored --nocapture`
+#[test]
+#[ignore = "needs the GPU"]
+fn prefill_stage_same_bits() {
+    let env = |n: &str, d: usize| std::env::var(n).ok().map_or(d, |v| v.parse().unwrap());
+    let ctx = env("PF_CTX", 65536);
+    let cn = engine::decode::pf_max() as usize;
+    let model = benchrun::default_model();
+    let prompt = gguf::locate::prompt_path("long");
+    let n = 18432usize.min(ctx - cn) / cn * cn;
+    let c = setup_from(n, &model, &prompt);
+    let kv_q8 = std::env::var("KV_Q8").is_ok_and(|v| v == "1");
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &c.w.model, 1 << 30).unwrap();
+    let mut dec = Decoder::with_kv(
+        &g,
+        &dw,
+        ctx as u32,
+        c.w.cfg.rms_eps,
+        c.w.cfg.rope_freq_base as f32,
+        false,
+        kv_q8,
+    )
+    .unwrap();
+    let hot = dec
+        .kv_hot()
+        .expect("a tiered cache: set KV_HOT below the context");
+    let mut runs: Vec<Vec<u64>> = Vec::new();
+    for on in [false, true] {
+        dec.set_pf_stage(on).unwrap();
+        dec.reset().unwrap();
+        let mut hashes = Vec::new();
+        for pos in (0..n).step_by(cn) {
+            dec.prefill(&c.ids[pos..pos + cn], pos as u32, &c.ples(pos, cn), true)
+                .unwrap();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for col in (0..cn).step_by(64).chain([cn - 1]) {
+                for v in dec.prefill_residual(col as u32).unwrap() {
+                    std::hash::Hash::hash(&v.to_bits(), &mut h);
+                }
+            }
+            let stage = dec.pf_stage_count().unwrap();
+            println!(
+                "stage {}: chunk at {pos:>6}: hash {:016x}, (slots, blocks claimed by the last layer) {stage:?}",
+                if on { "on " } else { "off" },
+                std::hash::Hasher::finish(&h)
+            );
+            hashes.push(std::hash::Hasher::finish(&h));
+        }
+        runs.push(hashes);
+    }
+    let claimed = dec.pf_stage_count().unwrap().map_or(0, |s| s.1);
+    let same = runs[0].iter().zip(&runs[1]).filter(|(a, b)| a == b).count();
+    println!(
+        "ring {hot}, {} chunks of {cn}: {same} the same bits with the stage on and off; last chunk's last layer claimed {claimed} blocks",
+        runs[0].len()
+    );
+    dec.destroy();
+    dw.free(&g);
+    assert!(claimed > 0, "nothing was staged");
+    assert_eq!(runs[0], runs[1]);
 }
 
 /// MTP cache after prefill (TODO 7.1): the chunk writes the MTP block's cells of its positions; the drafts

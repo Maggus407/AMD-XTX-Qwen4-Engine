@@ -10,6 +10,9 @@
 //! - Before allocating, the caller checks [`Gpu::budget`] (`VK_EXT_memory_budget`).
 //! - Commands are recorded once ([`Recorder`]) and may be replayed; optional timestamps after every
 //!   dispatch give a per-kernel time breakdown.
+//! - A page fault on the card or a lost device ends the process's use of it ([`lost`]): every later run,
+//!   upload and [`Gpu::new`] fails with [`Error::DeviceLost`]. Transfers are checked against their buffers
+//!   when they are recorded.
 
 use ash::vk;
 use std::ffi::CStr;
@@ -21,8 +24,11 @@ pub mod kernels {
     include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 }
 
+mod error;
 mod memory;
 mod pick;
+pub use error::{Error, Result, lost};
+use error::{FAULT_EXT, VkCtx, check_lost, vk_error};
 pub use memory::*;
 pub use pick::{DeviceInfo, devices, select_device};
 mod exec;
@@ -30,72 +36,6 @@ mod staging;
 pub use staging::*;
 mod record;
 pub use record::*;
-
-// ---------------------------------------------------------------------------------------------
-// Errors
-
-#[derive(Debug)]
-pub enum Error {
-    /// A Vulkan call failed.
-    Vk {
-        call: &'static str,
-        result: vk::Result,
-    },
-    /// The Vulkan loader could not be opened.
-    Loader(String),
-    /// No device to open: none of the RDNA3 chips, or none the selector names.
-    NoDevice(String),
-    /// The device lacks an extension the engine needs.
-    Missing(String),
-    /// The device has no compute-only queue family.
-    NoComputeQueue,
-    /// No memory type with the wanted properties.
-    NoMemoryType(Heap),
-    /// An allocation would exceed the heap's budget.
-    OutOfBudget { heap: Heap, need: u64, free: u64 },
-    /// An arena allocation did not fit.
-    ArenaFull { need: u64, left: u64 },
-    /// Invalid SPIR-V bytes.
-    Shader(String),
-    /// Reading the data of an upload failed.
-    Io(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Vk { call, result } => write!(f, "{call} failed: {result:?}"),
-            Error::Loader(e) => write!(f, "cannot load the Vulkan loader: {e}"),
-            Error::NoDevice(why) | Error::Missing(why) => write!(f, "{why}"),
-            Error::NoComputeQueue => write!(f, "no compute-only queue family"),
-            Error::NoMemoryType(h) => write!(f, "no memory type for heap {h:?}"),
-            Error::OutOfBudget { heap, need, free } => write!(
-                f,
-                "heap {heap:?}: need {:.3} GiB, only {:.3} GiB free in the budget",
-                gib(*need),
-                gib(*free)
-            ),
-            Error::ArenaFull { need, left } => {
-                write!(f, "arena full: need {need} B, {left} B left")
-            }
-            Error::Shader(e) => write!(f, "bad shader: {e}"),
-            Error::Io(e) => write!(f, "io: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-trait VkCtx<T> {
-    fn ctx(self, call: &'static str) -> Result<T>;
-}
-impl<T> VkCtx<T> for std::result::Result<T, vk::Result> {
-    fn ctx(self, call: &'static str) -> Result<T> {
-        self.map_err(|result| Error::Vk { call, result })
-    }
-}
 
 pub fn gib(b: u64) -> f64 {
     b as f64 / (1u64 << 30) as f64
@@ -168,6 +108,8 @@ pub struct Gpu {
     clock: std::cell::Cell<HostClock>,
     /// Bytes held per heap ([`Gpu::held`], TODO B9).
     held: std::cell::Cell<[Held; 3]>,
+    /// `VK_EXT_device_fault`, if the device has it: [`Gpu::run`] asks it for page faults of this process.
+    fault: Option<ash::ext::device_fault::Device>,
     _single_thread: PhantomData<*const ()>,
 }
 
@@ -209,6 +151,7 @@ impl std::ops::AddAssign for HostClock {
 impl Gpu {
     /// Opens the RDNA3 card (developed on the RX 7900 XTX) with a compute-only queue.
     pub fn new() -> Result<Gpu> {
+        check_lost()?;
         unsafe {
             let entry = ash::Entry::load().map_err(|e| Error::Loader(e.to_string()))?;
             let app = vk::ApplicationInfo::default()
@@ -259,6 +202,10 @@ impl Gpu {
             if priority {
                 exts.push(c"VK_EXT_memory_priority".as_ptr());
             }
+            let fault = has(FAULT_EXT);
+            if fault {
+                exts.push(FAULT_EXT.as_ptr());
+            }
 
             let prio = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default()
@@ -293,6 +240,7 @@ impl Gpu {
                 vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
             let mut fcm =
                 vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+            let mut ffault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
             let mut dci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qci)
                 .enabled_extension_names(&exts)
@@ -304,6 +252,9 @@ impl Gpu {
                 dci = dci.push_next(&mut fprio);
             }
             dci = dci.push_next(&mut fcm);
+            if fault {
+                dci = dci.push_next(&mut ffault);
+            }
             let device = instance
                 .create_device(pdev, &dci, None)
                 .ctx("vkCreateDevice")?;
@@ -344,6 +295,7 @@ impl Gpu {
                 })
             };
             let memory_types = [find(Heap::Device), find(Heap::Bar), find(Heap::Host)];
+            let fault = fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
             Ok(Gpu {
                 _entry: entry,
                 instance,
@@ -362,6 +314,7 @@ impl Gpu {
                 sysfs,
                 clock: Default::default(),
                 held: Default::default(),
+                fault,
                 _single_thread: PhantomData,
             })
         }

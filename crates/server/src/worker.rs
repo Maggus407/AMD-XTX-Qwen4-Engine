@@ -101,6 +101,31 @@ pub struct GenStats {
     pub parked: bool,
     pub unparked: bool,
     pub swap_s: f64,
+    /// Where the prompt started and what the session bookkeeping cost.
+    pub session: SessionTimes,
+}
+
+/// Where a request's prompt started and what keeping the sessions cost it (TODO DC2).
+#[derive(Default, Clone, Debug)]
+pub struct SessionTimes {
+    /// "live", "checkpoint", "parked" or "reset" (`engine::spec::Resume`); empty when unknown.
+    pub resume: &'static str,
+    /// State checkpoints taken (prompt, generation, before a park) and their seconds.
+    pub ckpt_n: usize,
+    pub ckpt_s: f64,
+    /// Tiered cache: changes of kernel form, their seconds, and the seconds of all ring ↔ host
+    /// bookkeeping (copies, slot-map clears, the changes of form).
+    pub flip_n: u64,
+    pub flip_s: f64,
+    pub tier_s: f64,
+    /// Host seconds before the prompt's GPU work: finding the start (park, unpark, restore
+    /// included), the draft shortlist, the wait for the suffix index after the prompt.
+    pub pre_resume_s: f64,
+    pub pre_short_s: f64,
+    pub pre_join_s: f64,
+    /// Blocks promoted into the slot cache during the request (trunk caches, MTP cache); `None`
+    /// without a slot cache.
+    pub slot_promotions: Option<[u64; 2]>,
 }
 
 #[derive(Debug, Clone)]

@@ -32,23 +32,12 @@ pub fn generate_in(
     let mut first_logits = None;
     let np = prompt.len();
     // TODO C2 / C3 / C7: request-local suffix index, built over the prompt beside the prompt's GPU work
-    let index = cfg.suffix.map(|_| {
-        let p = prompt.to_vec();
-        std::thread::spawn(move || suffix::SuffixIndex::over(p))
-    });
+    let index = cfg.suffix.map(|_| sess.index_for(prompt));
     let plan = images::Plan::new(prompt, cfg.images);
-    let mut start = resume(dec, sess, &mut st, plan.ident(prompt), spec, cfg.park)?;
+    let start = begin(dec, sess, &mut st, prompt, &plan, spec, &cfg)?;
+    // TODO DC9: checkpoints that eviction keeps, and the end of the system message (a chunk ends there)
+    let (keep, hdr) = sess.keep(np - 1, cfg.ckpt_every);
     let ch = Chunks::new(np, dec.ctx as usize);
-    // image cells that no chunk reaches from this start: the prompt is decoded from its beginning
-    if start > 0 && cfg.prefill && (ch.end(start)..np - 1).any(|c| plan.is_image(c)) {
-        dec.reset()?;
-        (start, st.reused) = (0, 0);
-    }
-    plan.place(dec, start, np, cfg.prefill);
-    // whatever is in the context is likely to be produced again: make it draftable
-    for &t in prompt {
-        dec.shortlist_add(t);
-    }
     // No prediction is read from a prompt token but the last: no LM head, no sampler. Whole groups of
     // MAX_COLS tokens go through one quiet window (TODO 7.1: every weight read once per group, columns
     // bit-identical to steps); the rest, and always the last of them, through quiet steps, which leave
@@ -84,7 +73,9 @@ pub fn generate_in(
         // Prefill chunks first (TODO 7.1), of any size (7.7). A chunk with MTP cells needs the hidden
         // row of the position before it: after a window (a resumed sequence) one quiet step comes first.
         let left = np - 1 - pos;
-        let chunk = ch.at(pos);
+        let chunk = ch
+            .at(pos)
+            .min(if pos < hdr { hdr - pos } else { usize::MAX });
         let fits = cfg.prefill && dec.prefill_fits(pos as u32, chunk as u32);
         let (rows, want_chunk) = plan.chunk(pos, chunk, fits, ch.min(pos, chunk));
         if want_chunk && (!spec || dec.prefill_ready(pos as u32)) {
@@ -102,8 +93,8 @@ pub fn generate_in(
             r?;
             ahead = v.map(|v| (next.0, next.1, v));
             pos += chunk;
-            if plan.due(cfg.ckpt_every, pos, last_ck, np) {
-                checkpoint(dec, &mut st, pos, None, np - 1)?;
+            if plan.due(cfg.ckpt_every, pos, last_ck, np) || (pos == hdr && hdr < np - 1) {
+                checkpoint(dec, &mut st, pos, None, &keep)?;
                 last_ck = pos;
             }
             continue;
@@ -124,17 +115,20 @@ pub fn generate_in(
             pos += 1;
         }
         if plan.due(cfg.ckpt_every, pos, last_ck, np) {
-            checkpoint(dec, &mut st, pos, spec.then(|| prompt[pos]), np - 1)?;
+            checkpoint(dec, &mut st, pos, spec.then(|| prompt[pos]), &keep)?;
             last_ck = pos;
         }
     }
     // The next request's history will differ from this sequence somewhere after the prompt: keep the
     // state of this point (unless the request resumed exactly here from a checkpoint).
     if dec.checkpoint_at(np as u32 - 1) != Some(np as u32 - 1) {
-        checkpoint(dec, &mut st, np - 1, spec.then(|| prompt[np - 1]), np - 1)?;
+        checkpoint(dec, &mut st, np - 1, spec.then(|| prompt[np - 1]), &keep)?;
     }
     // committed tokens are fed before each proposal; the region starts where the prompt ends
+    let t_join = Instant::now();
     let mut index = index.map_or_else(Default::default, |h| h.join().unwrap());
+    index.mark();
+    st.pre_join_s = t_join.elapsed().as_secs_f64();
     let mut region = cfg.suffix.map_or(suffix::Region::Answer, |p| {
         p.track(suffix::Region::Answer, prompt)
     });
@@ -166,7 +160,7 @@ pub fn generate_in(
         // ... and somewhere inside the answer: keep points there too
         if cfg.ckpt_gen > 0 && pos0 - last_ck >= cfg.ckpt_gen {
             let t = Instant::now();
-            checkpoint(dec, &mut st, pos0, spec.then_some(id_last), np - 1)?;
+            checkpoint(dec, &mut st, pos0, spec.then_some(id_last), &keep)?;
             tl.ckpt_s += t.elapsed().as_secs_f64();
             last_ck = pos0;
         }
@@ -389,6 +383,8 @@ pub fn generate_in(
     plan.mark(&mut sess.seq);
     sess.spec = spec;
     sess.np = np;
+    sess.pin(np - 1);
+    sess.keep_index(cfg.suffix.map(|_| index));
     Ok(Generated {
         tokens: seq[np..].to_vec(),
         eog,

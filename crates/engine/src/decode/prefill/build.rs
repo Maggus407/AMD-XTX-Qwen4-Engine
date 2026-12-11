@@ -36,7 +36,7 @@ impl PrefillPlan {
 
 impl Prefill {
     /// Offsets of every piece inside the scratch for chunks of up to `t` tokens, and its regions.
-    fn plan(ctx: u32, t: u32) -> (Addrs, PrefillPlan) {
+    pub(super) fn plan(ctx: u32, t: u32) -> (Addrs, PrefillPlan) {
         let tk = t;
         let t = t as u64;
         // GEMM operands in two f16 parts (near-f32 accuracy, 3× the products): the serving mode (decision
@@ -109,6 +109,7 @@ impl Prefill {
             mixed16_lo: partials + mixed_f32 + mixed_tiles,
             hc,
             dsum,
+            stage: pair::Stage::in_family(fam, fam_bytes, attn_s(0, t, ctx).1, ctx),
         };
         // merge repeated names, first-seen order
         let mut merged: Vec<(&'static str, u64)> = Vec::new();
@@ -127,12 +128,6 @@ impl Prefill {
                 families,
             },
         )
-    }
-
-    /// The scratch at this context for chunks of `t` tokens (no allocation; `PF_F16` as in this
-    /// process).
-    pub(in crate::decode) fn plan_for(ctx: u32, t: u32) -> PrefillPlan {
-        Self::plan(ctx, t).1
     }
 
     /// `hot`: the ring of a tiered K/V cache ([`AttnCache::spec_hot`]), 0 otherwise.
@@ -171,6 +166,7 @@ impl Prefill {
         ] {
             *x += o;
         }
+        a.stage = a.stage.map(|st| st.at(o));
         let k = |n: &'static str, s: &[u8]| gpu.kernel(n, s, 32, &[]);
         let gemm = Gemm::new(gpu, dense_split())?;
         gemm.correction
@@ -341,6 +337,7 @@ impl Prefill {
             a,
             img: None,
             img_on: false,
+            stage_on: !std::env::var("PF_STAGE").is_ok_and(|v| v == "0"),
         })
     }
 

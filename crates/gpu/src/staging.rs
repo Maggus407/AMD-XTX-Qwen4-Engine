@@ -78,7 +78,8 @@ impl Staging {
         len: u64,
         mut fill: impl FnMut(u64, &mut [u8]) -> Result<()>,
     ) -> Result<()> {
-        assert!(offset + len <= dst.size, "upload out of bounds");
+        dst.check("upload", offset, len);
+        check_lost()?;
         let mut at = 0;
         while at < len {
             let n = (len - at).min(self.chunk);
@@ -134,10 +135,12 @@ impl Staging {
         Ok(())
     }
 
-    /// Waits until every queued copy has landed.
+    /// Waits until every queued copy has landed. Fails with [`Error::DeviceLost`] if the process has
+    /// page-faulted on the card ([`lost`]).
     pub fn flush(&mut self, gpu: &Gpu) -> Result<()> {
         self.wait(gpu, 0)?;
-        self.wait(gpu, 1)
+        self.wait(gpu, 1)?;
+        gpu.check_fault()
     }
 
     pub fn destroy(mut self, gpu: &Gpu) {

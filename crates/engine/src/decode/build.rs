@@ -368,6 +368,8 @@ impl<'g> Decoder<'g> {
             slot_free: Vec::new(),
             pf: None,
             pf_last: (0, 0),
+            trace: Default::default(),
+            pf_sel: None,
         };
         {
             // greedy parameters for the drafts (llama.cpp drafts with the top-1 candidate)

@@ -36,14 +36,23 @@ layout(push_constant, scalar) uniform P {
     uint cols;     // columns of the round; an odd count leaves the last pair with column A only
     uint64_t kh;   // host planes, HOT != 0 only
     uint64_t vh;
+    U32Buf smap;   // stage map of `pf_stage` (TODO DC3): block → stage slot (< slots) or not staged; 0 = none
+    uint64_t sk;   // stage planes, a block as in the host planes
+    uint64_t sv;
+    uint slots;
+    uint pad;
 } p;
 // Tiered cache (TODO T2), as in attn_sparse.comp: 0 = every cell at kc / vc; otherwise those are rings of
-// HOT cells and a cell more than HOT − 2048 positions behind column 0 is read from kh / vh.
+// HOT cells and a cell more than HOT − 2048 positions behind column 0 is read from kh / vh — or from the
+// stage, when `pf_stage` gave its block a slot (the same bytes).
 layout(constant_id = 1) const uint HOT = 0;
-uint64_t cell_at(uint64_t card, uint64_t host, uint cell, uint j) {
+uint64_t cell_at(uint64_t card, uint64_t host, uint64_t stage, uint cell, uint j) {
     if (HOT != 0u) {
-        if (cell + HOT < p.step.v[0] + 2048u) card = host;
-        else cell = cell % HOT;
+        if (cell + HOT < p.step.v[0] + 2048u) {
+            uint s = p.slots != 0u ? p.smap.v[cell >> 2] : 0xFFFFFFFFu;
+            if (s < p.slots) return stage + uint64_t(((s * 4u + (cell & 3u)) * 2u + j) * 272u);
+            card = host;
+        } else cell = cell % HOT;
     }
     return card + uint64_t(cell * 2u + j) * 272ul;
 }
@@ -124,7 +133,7 @@ void main() {
     {
         uint cell = cells[w * 16u + (l >> 1)];
         bool ok = cell != NONE;
-        uint64_t addr = ok ? cell_at(p.kc, p.kh, cell, j) : uint64_t(0);
+        uint64_t addr = ok ? cell_at(p.kc, p.kh, p.sk, cell, j) : uint64_t(0);
         ACC acc = ACC(0.0);
         for (uint ks = 0u; ks < 16u; ks++) {
             vals8(addr, ok, 2u * ks + (l & 1u), w * 256u + (l >> 1) * 16u + 8u * (l & 1u));
@@ -174,7 +183,7 @@ void main() {
         for (uint ct = 0u; ct < 8u; ct++) {
             uint cell = cells[ct * 16u + (l >> 1)];
             bool ok = cell != NONE;
-            uint64_t addr = ok ? cell_at(p.vc, p.vh, cell, j) : uint64_t(0);
+            uint64_t addr = ok ? cell_at(p.vc, p.vh, p.sv, cell, j) : uint64_t(0);
             MA am;
             coopMatLoad(am, eb, ct * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint dtl = 0u; dtl < 2u; dtl++) {

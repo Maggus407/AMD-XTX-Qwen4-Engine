@@ -44,6 +44,11 @@ pub struct AttnKernels {
     pub shallow: bool,
     /// `KV_SHALLOW=0`: the ring forms at every depth.
     pub shallow_off: bool,
+    /// Tiered caches (TODO DC5): the one-pass top-k while the submission ends at or below 131,072 cells,
+    /// where it selects what the sliced form selects; set by `Decoder::tier_before`. `topk_one_on`:
+    /// `TOPK_ONE=0` = the sliced form whenever the ring forms are recorded.
+    pub topk_one: bool,
+    pub topk_one_on: bool,
     /// Sequences with images (TODO V6, [`AttnKernels::set_mrope`]): address of the positions `u32
     /// [cell][4]` = (t, y, x, -) that `attn_prep` rotates by; 0 = the cell index (text, the kernels as built
     /// without it).
@@ -141,6 +146,8 @@ impl AttnKernels {
             ring: None,
             shallow: false,
             shallow_off: false,
+            topk_one: false,
+            topk_one_on: !std::env::var("TOPK_ONE").is_ok_and(|v| v == "0"),
             mpos: 0,
         })
     }

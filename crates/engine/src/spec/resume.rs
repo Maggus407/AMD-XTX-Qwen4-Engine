@@ -62,7 +62,7 @@ pub(super) fn resume(
             st,
             sess.fed,
             sess.spec.then(|| sess.seq[sess.fed]),
-            r_live,
+            &[r_live],
         )?;
         let keep = best.map(|(_, used)| used);
         if dec.checkpoint_at(fed) == Some(fed) && sess.make_room(dec, park, fed, keep, stays) {
@@ -136,5 +136,43 @@ pub(super) fn resume(
     }
     sess.clear();
     st.reused = start;
+    st.resume = match () {
+        _ if start == 0 => Resume::Reset,
+        _ if st.unparked => Resume::Parked,
+        _ if at_end => Resume::Live,
+        _ => Resume::Checkpoint,
+    };
+    Ok(start)
+}
+
+/// The start of [`generate_in`]: [`resume`], a reset when an image cell lies where no chunk
+/// reaches from that start, the image cells placed, and the prompt added to the draft shortlist,
+/// each timed into `st` (TODO DC2). Returns the first position to decode.
+pub(super) fn begin(
+    dec: &mut Decoder,
+    sess: &mut Session,
+    st: &mut Stats,
+    prompt: &[u32],
+    plan: &images::Plan<'_>,
+    spec: bool,
+    cfg: &Config<'_>,
+) -> Result<usize> {
+    let (park, prefill) = (cfg.park, cfg.prefill);
+    let (np, t) = (prompt.len(), Instant::now());
+    let mut start = resume(dec, sess, st, plan.ident(prompt), spec, park)?;
+    let ch = Chunks::new(np, dec.ctx as usize);
+    // image cells that no chunk reaches from this start: the prompt is decoded from its beginning
+    if start > 0 && prefill && (ch.end(start)..np - 1).any(|c| plan.is_image(c)) {
+        dec.reset()?;
+        (start, st.reused, st.resume) = (0, 0, Resume::Reset);
+    }
+    st.pre_resume_s = t.elapsed().as_secs_f64();
+    plan.place(dec, start, np, prefill);
+    let t = Instant::now();
+    // whatever is in the context is likely to be produced again: make it draftable
+    for &tok in prompt {
+        dec.shortlist_add(tok);
+    }
+    st.pre_short_s = t.elapsed().as_secs_f64();
     Ok(start)
 }

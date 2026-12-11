@@ -22,6 +22,8 @@ struct ChatSink {
 
 impl Sink for ChatSink {
     fn tokens(&mut self, toks: &[u32]) -> bool {
+        let live = &self.app.metrics.live_tokens;
+        live.fetch_add(toks.len() as u64, Ordering::Relaxed);
         let d = self.text.push(&self.app.bytes(toks));
         if !d.is_empty() && self.tx.send(Msg::Delta(d)).is_err() {
             return false;
@@ -110,6 +112,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         spans,
         ..
     } = prep;
+    let prompt_len = ids.len();
     // the request is accepted: its spans are the tokenizer cache of the next one
     if let Some(s) = spans {
         s.commit();
@@ -136,6 +139,16 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
             max_tokens: par.max_tokens,
             sampling: par.sampling,
             seed: par.seed,
+            think_budget: par.think_budget.filter(|_| thinking).map(|n| {
+                let end = "</think>";
+                // a model without the token cannot close the block: no budget
+                let end_id = app.tok.token_id(end).unwrap_or(u32::MAX);
+                crate::budget::Budget {
+                    n,
+                    end_id,
+                    forced: app.tok.encode(&format!("\n{end}\n\n"), true),
+                }
+            }),
         },
         sink: Box::new(ChatSink {
             app: app.clone(),
@@ -345,5 +358,8 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         )
     });
     let alive = KeepAlive::new().interval(Duration::from_secs(10));
-    Ok(Sse::new(events).keep_alive(alive).into_response())
+    let mut r = Sse::new(events).keep_alive(alive).into_response();
+    r.headers_mut()
+        .insert(anthropic::PROMPT_HEADER, prompt_len.into());
+    Ok(r)
 }

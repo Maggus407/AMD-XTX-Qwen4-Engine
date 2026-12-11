@@ -102,7 +102,9 @@ The model reasons before it answers: the reasoning comes in `reasoning_content` 
 `"chat_template_kwargs": {"enable_thinking": false}` in the request skips the reasoning.
 
 Endpoints: `/v1/chat/completions` (streaming and tool calls), `/v1/models`, `/tokenize`,
-`/apply-template`, `/metrics`. One request at a time. There is no authentication: keep it on
+`/apply-template`, `/metrics`, `/slots`, and Anthropic's `/v1/messages` (with `count_tokens`), which
+Claude Code speaks. `thinking_budget_tokens` caps the reasoning, as in llama-server.
+One request at a time. There is no authentication: keep it on
 `127.0.0.1`.
 
 ## Setup in detail

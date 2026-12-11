@@ -5,6 +5,7 @@
 //! After a GPU error the thread unloads and refuses every later request: a lost device usually means
 //! an amdgpu reset, and the workload must not be repeated blindly from a desktop session.
 
+use crate::rounds::write_rounds;
 use crate::tower::{self, Tower, VisionOptions};
 use crate::worker::{Failure, GenStats, Job};
 use engine::decode::Decoder;
@@ -55,28 +56,68 @@ impl Options {
     }
 }
 
-/// One JSON line per round of `g` (TODO B6): request time (Unix seconds), prompt length, seed, then the
-/// fields of [`spec::RoundLog`]. Write errors are reported once per request and otherwise ignored.
-fn write_rounds(f: &mut impl std::io::Write, prompt: &[u32], seed: u32, g: &spec::Generated) {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64());
-    let r3 = |x: f32| (x as f64 * 1e3).round() / 1e3;
-    let mut r = Ok(());
-    for l in &g.stats.log {
-        let line = serde_json::json!({
-            "t": (t * 1e3).round() / 1e3, "prompt_n": prompt.len(), "seed": seed,
-            "pos": l.pos, "source": l.source.as_str(),
-            "drafted": l.drafted, "verified": l.verified, "accepted": l.accepted,
-            "match_k": l.match_k, "region": l.region.map(|r| r.as_str()),
-            "margins": l.margins.iter().map(|&m| (m as f64 * 1e4).round() / 1e4).collect::<Vec<_>>(),
-            "short_miss": l.short_miss,
-            "draft_ms": r3(l.draft_ms), "verify_ms": r3(l.verify_ms), "round_ms": r3(l.round_ms),
-        });
-        r = r.and_then(|_| writeln!(f, "{line}"));
+/// The session a request runs on, and its checkpoint / parking settings (`cold` unused when
+/// `cache_prompt`).
+fn session_for<'a>(
+    sess: &'a mut Session,
+    dec: &mut Decoder,
+    cache_prompt: bool,
+    cold: &'a mut Session,
+    cold_parked: &mut bool,
+    cold_park_s: &mut f64,
+) -> (&'a mut Session, usize, usize, usize) {
+    if cache_prompt {
+        return (
+            sess,
+            spec::Config::CKPT_EVERY,
+            spec::Config::CKPT_GEN,
+            spec::Config::PARK,
+        );
     }
-    if let Err(e) = r.and_then(|_| f.flush()) {
-        eprintln!("engine: round log: {e}");
+    // This request resets the decoder: park the live sequence first so a later
+    // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
+    let t = Instant::now();
+    *cold_parked = sess.park_live(dec, spec::Config::PARK);
+    *cold_park_s = t.elapsed().as_secs_f64();
+    sess.clear();
+    // a cold session: no checkpoints, no parking
+    (cold, 0, 0, 0)
+}
+
+/// What the sink reports of `g`: `parked` / `park_s` are the cache_prompt reset's.
+#[allow(clippy::too_many_arguments)]
+fn gen_stats(
+    g: &spec::Generated,
+    req: &crate::worker::GenRequest,
+    load_s: f64,
+    t_req: Instant,
+    image_encoded: usize,
+    image_s: f64,
+    parked: bool,
+    park_s: f64,
+) -> GenStats {
+    let s = &g.stats;
+    GenStats {
+        prompt_n: req.prompt.len() - s.reused,
+        cache_n: s.reused,
+        prompt_s: s.prompt_s,
+        predicted_n: g.tokens.len(),
+        predicted_s: s.gen_s,
+        draft_n: s.drafted,
+        draft_n_accepted: s.accepted,
+        eog: g.eog,
+        load_s,
+        first_s: s.first_s,
+        total_s: t_req.elapsed().as_secs_f64(),
+        round_ms: s.round_s.iter().map(|x| x * 1e3).collect(),
+        host_us: s.host.per_round_us(s.gen_s, s.rounds + s.plain_steps),
+        short_miss: s.short_miss,
+        image_n: req.images.len(),
+        image_encoded,
+        image_s,
+        parked: s.parked || parked,
+        unparked: s.unparked,
+        swap_s: s.swap_s + park_s,
     }
 }
 
@@ -173,15 +214,7 @@ fn serve(
     let mut sess = Session::default();
     let mut load_s = t_load.elapsed().as_secs_f64();
     // TODO B6: a log that cannot be opened is reported, not fatal
-    let mut round_log = opt.round_log.as_ref().and_then(|p| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .map_err(|e| eprintln!("engine: round log {}: {e}", p.display()))
-            .ok()
-            .map(std::io::BufWriter::new)
-    });
+    let mut round_log = opt.round_log.as_deref().and_then(crate::rounds::open);
     // While the model sits in VRAM the n-gram table stays in RAM: a row that memory pressure evicted
     // costs 0.4–1.0 ms per token (TODO L7). On its own thread: a cold table is 11.5 GB of reads.
     let mut pin = None;
@@ -237,28 +270,19 @@ fn serve(
                 .map_or(0, |d| d.subsec_nanos() ^ d.as_secs() as u32)
         });
         let mut rng = Mt19937::new(seed);
-        let mut on_tokens = |t: &[u32]| sink.tokens(t);
+        let t_req = std::time::Instant::now();
         // A cold request takes over the decoder. Older parked conversations
         // still own their host buffers and can be resumed by later requests.
         let mut cold = Session::default();
-        let t_req = std::time::Instant::now();
         let (mut cold_parked, mut cold_park_s) = (false, 0.0);
-        let (session, ckpt_every, ckpt_gen, park) = if req.cache_prompt {
-            (
-                &mut sess,
-                spec::Config::CKPT_EVERY,
-                spec::Config::CKPT_GEN,
-                spec::Config::PARK,
-            )
-        } else {
-            // This request resets the decoder: park the live sequence first so a later
-            // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
-            let t = Instant::now();
-            cold_parked = sess.park_live(&mut dec, spec::Config::PARK);
-            cold_park_s = t.elapsed().as_secs_f64();
-            sess.clear();
-            (&mut cold, 0, 0, 0)
-        };
+        let (session, ckpt_every, ckpt_gen, park) = session_for(
+            &mut sess,
+            &mut dec,
+            req.cache_prompt,
+            &mut cold,
+            &mut cold_parked,
+            &mut cold_park_s,
+        );
         // images: embeddings from the tower (or its cache) before the prompt is fed
         let (rows, image_encoded, image_s) = match (&mut tower, req.images.is_empty()) {
             (_, true) => (Vec::new(), 0, 0.0),
@@ -279,69 +303,66 @@ fn serve(
             }
         };
         let cells = tower::cells(&req.images, &rows);
-        let r = spec::generate_in(
-            w,
-            &mut dec,
-            session,
-            &req.prompt,
-            Some(&mut rng),
-            spec::Config {
-                n: req.max_tokens,
-                depth: opt.depth,
-                suffix: opt.suffix,
-                images: &cells,
-                params: SampleParams {
-                    temp: req.sampling.temp,
-                    top_k: req.sampling.top_k,
-                    top_p: req.sampling.top_p,
-                    min_p: req.sampling.min_p,
-                    repeat: req.sampling.repeat,
-                    freq: req.sampling.freq,
-                    present: req.sampling.present,
-                    n_hist: req.sampling.last_n.min(engine::sample::MAX_HIST as u32),
-                    ..SampleParams::bench()
+        let params = SampleParams {
+            temp: req.sampling.temp,
+            top_k: req.sampling.top_k,
+            top_p: req.sampling.top_p,
+            min_p: req.sampling.min_p,
+            repeat: req.sampling.repeat,
+            freq: req.sampling.freq,
+            present: req.sampling.present,
+            n_hist: req.sampling.last_n.min(engine::sample::MAX_HIST as u32),
+            ..SampleParams::bench()
+        };
+        let mut run = |prompt: &[u32], n: usize, on_tokens: &mut dyn FnMut(&[u32]) -> bool| {
+            spec::generate_in(
+                w,
+                &mut dec,
+                session,
+                prompt,
+                Some(&mut rng),
+                spec::Config {
+                    n,
+                    depth: opt.depth,
+                    suffix: opt.suffix,
+                    images: &cells,
+                    params,
+                    eog,
+                    tamper: None,
+                    first_logits: false,
+                    prompt_window: true,
+                    prefill: true,
+                    ckpt_every,
+                    ckpt_gen,
+                    park,
+                    on_tokens: Some(on_tokens),
+                    cancel: Some(&cancel),
+                    round_log: round_log.is_some(),
                 },
-                eog,
-                tamper: None,
-                first_logits: false,
-                prompt_window: true,
-                prefill: true,
-                ckpt_every,
-                ckpt_gen,
-                park,
-                on_tokens: Some(&mut on_tokens),
-                cancel: Some(&cancel),
-                round_log: round_log.is_some(),
-            },
-        );
+            )
+        };
+        let r = match &req.think_budget {
+            Some(b) => {
+                crate::budget::run(&req.prompt, b, req.max_tokens, &cancel, sink.as_mut(), run)
+            }
+            None => run(&req.prompt, req.max_tokens, &mut |t| sink.tokens(t)),
+        };
         match r {
             Ok(g) => {
-                let s = &g.stats;
                 if let Some(f) = round_log.as_mut() {
                     write_rounds(f, &req.prompt, seed, &g);
                 }
-                sink.finish(Ok(GenStats {
-                    prompt_n: req.prompt.len() - s.reused,
-                    cache_n: s.reused,
-                    prompt_s: s.prompt_s,
-                    predicted_n: g.tokens.len(),
-                    predicted_s: s.gen_s,
-                    draft_n: s.drafted,
-                    draft_n_accepted: s.accepted,
-                    eog: g.eog,
+                let (p, c) = (cold_parked, cold_park_s);
+                sink.finish(Ok(gen_stats(
+                    &g,
+                    &req,
                     load_s,
-                    first_s: s.first_s,
-                    total_s: t_req.elapsed().as_secs_f64(),
-                    round_ms: s.round_s.iter().map(|x| x * 1e3).collect(),
-                    host_us: s.host.per_round_us(s.gen_s, s.rounds + s.plain_steps),
-                    short_miss: s.short_miss,
-                    image_n: req.images.len(),
+                    t_req,
                     image_encoded,
                     image_s,
-                    parked: s.parked || cold_parked,
-                    unparked: s.unparked,
-                    swap_s: s.swap_s + cold_park_s,
-                }));
+                    p,
+                    c,
+                )));
                 load_s = 0.0;
             }
             Err(e) => {

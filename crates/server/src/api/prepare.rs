@@ -79,6 +79,7 @@ fn prepare_with(
             .map(template::normalize_tools)
             .filter(|t| !t.is_null()),
     };
+    let msgs = &*with_note(msgs, app.no_tools_note && tools.is_none());
     let cont = continuation(req, msgs)?;
     let continuing = cont.is_some();
     // `<|image_pad|>` typed as text is rendered under a stand-in (`images::Shield`)
@@ -91,7 +92,7 @@ fn prepare_with(
     });
     let (msgs, render_tools) = match &shielded {
         Some((m, t)) => (&m[..], t.as_ref()),
-        None => (&msgs[..], tools.as_ref()),
+        None => (msgs, tools.as_ref()),
     };
     let cont = cont.map(|(part, reasoning, content)| match &shield {
         Some(sh) => (part, sh.text(&reasoning), sh.text(&content)),
@@ -379,8 +380,7 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
             .pointer("/stream_options/include_usage")
             .and_then(Value::as_bool)
             == Some(true),
-        think_budget: crate::budget::parse(req.get("thinking_budget_tokens"))
-            .map_err(ApiError::bad)?,
+        think_budget: think_budget(req, app.reasoning_budget, max_tokens).map_err(ApiError::bad)?,
         json: super::json_mode::wanted(req),
     })
 }

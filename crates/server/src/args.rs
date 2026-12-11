@@ -10,6 +10,7 @@ amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an O
       [--preload] [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
       [--round-log FILE] [--alias NAME] [--temp N] [--top-p N] [--top-k N] [--presence-penalty N]
+      [--reasoning-budget N] [--no-tools-note]
 
 Model and endpoint
   --model FILE         first shard of the model (…-00001-of-00002.gguf; the second lies beside it).
@@ -33,6 +34,12 @@ Model and endpoint
 
 Sampling defaults, for requests that leave the field out (else the model card's values)
   --temp N, --top-p N, --top-k N, --presence-penalty N
+
+Requests (both off by default)
+  --reasoning-budget N thinking budget of a request without \"thinking_budget_tokens\": N tokens, and at
+                       most three quarters of its max_tokens, so that an answer has room
+  --no-tools-note      a request without tools and without a system message gets one that says it has
+                       no tools (else the model now and then makes up tool calls as text)
 
 Generation (the defaults are the measured configuration)
   --kv q8|f16          format of the K/V cache (q8 above a context of 65536, f16 at 65536)
@@ -58,7 +65,8 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 23] = [
+const VALUES: [&str; 24] = [
+    "--reasoning-budget",
     "--model",
     "--host",
     "--port",
@@ -84,7 +92,8 @@ const VALUES: [&str; 23] = [
     "--presence-penalty",
 ];
 /// Options without one.
-const FLAGS: [&str; 5] = [
+const FLAGS: [&str; 6] = [
+    "--no-tools-note",
     "--no-margins",
     "--no-suffix",
     "--preload",

@@ -246,6 +246,13 @@ fn main() {
         }),
         present: number("--presence-penalty"),
     };
+    app.reasoning_budget = arg("--reasoning-budget").map(|s| {
+        s.parse()
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| die("--reasoning-budget: a number of tokens".into()))
+    });
+    app.no_tools_note = a.iter().any(|x| x == "--no-tools-note");
     if let Some(v) = &opt.vision {
         let m = model::gguf::Model::open(&v.mmproj)
             .unwrap_or_else(|e| die(format!("cannot open {}: {e}", v.mmproj.display())));
@@ -261,6 +268,8 @@ fn main() {
         "mmproj": opt.vision.as_ref().map(|v| v.mmproj.display().to_string()),
         "image_tokens": opt.vision.as_ref().map(|_| [image_min, image_max, image_cap]),
         "mtp_block": mtp.name(),
+        "reasoning_budget": app.reasoning_budget,
+        "no_tools_note": app.no_tools_note,
         "kv": if opt.kv_q8 { "q8_0" } else { "f16" },
         "spec_depth": opt.depth.drafts(),
         "margins": opt.depth.margins(),

@@ -67,6 +67,17 @@ what changes for someone who uses the engine.
   measurement: a CPU reference of the drafter with a parity test against llama.cpp
   (`cargo test -p reference --release --test dflash`), `examples/dflash_taps`, `examples/dflash_replay`
   and `tools/dflash-project.py`.
+- Server: Anthropic's `/v1/messages` (with `count_tokens`), which Claude Code speaks, `/slots`, and
+  `thinking_budget_tokens` to cap the reasoning (public PR #4, @FoxesRCool1).
+- Server: `reasoning_effort` is also read inside `chat_template_kwargs` (llama-server's form; it was
+  ignored there), and a non-streaming answer to `response_format` `json_object` / `json_schema` is cut
+  down to the JSON itself, without a code fence or text after it. `--alias NAME` sets the model name in
+  responses; `--temp`, `--top-p`, `--top-k`, `--presence-penalty` set sampling defaults for requests that
+  leave the field out (public PR #5, @FoxesRCool1).
+- Server: `--reasoning-budget N` gives a request without `thinking_budget_tokens` a thinking budget of N
+  tokens, at most three quarters of its `max_tokens`; `--no-tools-note` adds a system message that says
+  there are no tools to a request with neither tools nor a system message. Both off by default (public
+  PR #6, @FoxesRCool1).
 
 ## 0.1.0 (2026-12-10)
 

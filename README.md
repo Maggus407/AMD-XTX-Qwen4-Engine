@@ -108,7 +108,9 @@ non-streaming answer is cut down to the JSON itself: no code fence, nothing afte
 
 Endpoints: `/v1/chat/completions` (streaming and tool calls), `/v1/models`, `/tokenize`,
 `/apply-template`, `/metrics`, `/slots`, and Anthropic's `/v1/messages` (with `count_tokens`), which
-Claude Code speaks. `thinking_budget_tokens` caps the reasoning, as in llama-server.
+Claude Code speaks. `thinking_budget_tokens` caps the reasoning, as in llama-server. `--reasoning-budget N` gives a
+request without one a budget of N tokens, at most three quarters of its `max_tokens`, and `--no-tools-note`
+tells a request that has neither tools nor a system message that it has none.
 One request at a time. There is no authentication: keep it on
 `127.0.0.1`.
 

@@ -36,6 +36,9 @@ use template::ChatTemplate;
 use tokenizer::{TokenType, Tokenizer};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+mod defaults;
+pub use defaults::SamplingOverrides;
+use defaults::*;
 mod images;
 pub use images::VisionApi;
 mod prepare;
@@ -44,8 +47,6 @@ mod prompt_tokens;
 use prompt_tokens::PromptTokens;
 mod anthropic;
 mod chat;
-mod defaults;
-pub use defaults::SamplingOverrides;
 mod effort;
 mod json_mode;
 use chat::*;
@@ -80,6 +81,12 @@ pub struct App {
     pub vision: Option<VisionApi>,
     /// Context cells of the decoder.
     pub ctx: usize,
+    /// `--reasoning-budget`: the thinking budget of a request that sends no `thinking_budget_tokens`
+    /// (`None`: unlimited). Never more than three quarters of `max_tokens`, so an answer has room.
+    pub reasoning_budget: Option<usize>,
+    /// `--no-tools-note`: a request without tools and without a system message gets one that says
+    /// it has no tools.
+    pub no_tools_note: bool,
     pub eog: Vec<u32>,
     /// The model's name in every response: [`MODEL_ID`], or `--alias`.
     pub model_id: String,
@@ -140,6 +147,8 @@ impl App {
             prompt_tokens,
             vision: None,
             ctx,
+            reasoning_budget: None,
+            no_tools_note: false,
             eog,
             model_id: MODEL_ID.into(),
             defaults: SamplingOverrides::default(),

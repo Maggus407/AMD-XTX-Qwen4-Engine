@@ -13,6 +13,8 @@ It exists because a single-purpose engine can be much faster than a general one:
 | Model load, warm / cold page cache | — | 1.5 s / 4.4 s |
 
 Development machine, 131072 context, Q8_0 K/V cache, MTP speculation depth 2, 5-seed medians.
+Time to first token: about 53 s for a cold 250K-token prompt, 45–60 ms for a new turn in a running
+conversation at any depth. A needle-in-a-haystack suite up to 250K tokens found every needle.
 Context sizes: 65536, 131072, or 262144 (the last keeps older K/V history in host memory).
 
 <details>
@@ -36,12 +38,28 @@ Context sizes: 65536, 131072, or 262144 (the last keeps older K/V history in hos
 | 256K (249,978 tokens) | 262144 | 260 tok/s | 1,926 tok/s | 130 s | not measured |
 
 The prefill and time-to-first-token columns were measured with `--prefill split`. With the default
-(`--prefill f16`) and the current kernels, on a 131072 server (2,048-token chunks, cold):
+(`--prefill f16`) and the current kernels (2,048-token chunks, cold):
 
-| Prompt | Prefill | Time to first token |
-| --- | --- | --- |
-| 20K (19,505 tokens) | 5,199–5,244 tok/s | about 3.7 s |
-| 128K (127,998 tokens) | 5,024–5,031 tok/s | about 25 s |
+| Prompt | Server context | Prefill | Time to first token |
+| --- | --- | --- | --- |
+| 20K (19,505 tokens) | 131072 | 5,199–5,244 tok/s | about 3.7 s |
+| 128K (127,998 tokens) | 131072 | 5,024–5,031 tok/s | about 25 s |
+| 256K (249,978 tokens) | 262144 | 4,710–4,712 tok/s | 53 s |
+
+**Time to first token in a running conversation** (`--ctx 262144`, prompt cache on, which is the default)
+
+Only a cold prompt is read in full. A conversation that goes on reads its new tokens:
+
+| Request | Time to first token |
+| --- | --- |
+| A new turn of 15–62 tokens behind 65K tokens of conversation | 44–55 ms |
+| The same behind 250K tokens | 48–59 ms |
+| The last turn sent again, at 250K | about 10 ms |
+| Back to a conversation that another one had displaced, 128K–247K | 81–169 ms |
+| A new conversation on a system prompt already seen (8.2K of 9.8K tokens shared) | 343 ms (about 2 s cold) |
+| First request of the process, 466-token prompt, model already loaded | 139 ms |
+
+The model load (about 1.5 s warm) falls on the first request, or on the server's start with `--preload`.
 
 Decode speed depends on the text, because it sets how many speculated tokens are accepted: that is
 why the 64K prompt decodes faster than the short ones. A 262144 server is as fast as a 131072 one
@@ -324,6 +342,41 @@ cargo test --release -p engine --test load -- --ignored --nocapture
 
 Some parity tests compare against llama.cpp and skip unless a CPU build of it is found
 (`AMD_ENGINE_LLAMA_REF`, see `crates/gguf/src/locate.rs`).
+
+</details>
+
+<details>
+<summary><b>Long-context retrieval</b> (needle in a haystack, up to 250K tokens)</summary>
+
+One line is hidden in a long prompt (a config constant, a function asked for by name, a number in a
+table, a cross-reference) and the model is asked for it: at 4K to 250K tokens, at 5 % to 95 % depth and
+at the end, with similar and contradicting distractors, and placed before, across and after a prefill
+chunk border. Each case runs greedy and with 3 seeds. The engine as served (`--ctx 262144`, the default
+`--prefill f16`, 2,048-token chunks, Q8_0 K/V) beside llama.cpp on the same requests:
+
+| Suite | This engine | llama.cpp (131072) |
+| --- | --- | --- |
+| 54 cases up to 125K × 4 runs | 216 of 216 found | 216 of 216 found |
+| 13 cases at 250K × 4 runs | 52 of 52 found | not run (context too small) |
+| 15 cases with the old "secret passphrase" wording × 4 runs | 58 found, 2 declined | 57 found, 3 declined |
+
+No needle was lost by either engine. "Declined" is the model reading the line and refusing to repeat
+it, because a passphrase in a comment looks like an injected instruction to it; the other wordings drew
+no refusal.
+
+A second check forces the right answer token by token and looks inside (21 cases up to 125K, 18 of them
+also on llama.cpp's CPU build): the needle's blocks are among the 512 that sparse attention selects in
+897 of 900 (answer token, layer) pairs on both engines, short in the same two cases, and the answer's
+log-probability is level (engine minus llama.cpp: +0.15 nats on the mean).
+
+```sh
+# against a running server; 24 cases at 16K / 64K / 125K (--suite full: the 67 cases above, about 30 min)
+python3 -I tools/needle.py --url http://127.0.0.1:8090 --out gate.jsonl --suite gate
+python3 -I tools/needle-report.py gate.jsonl
+```
+
+This is an occasional check, not part of `./check.sh`. Details: `TODO.md` section NR and
+`bench/PROTOCOL.md`.
 
 </details>
 

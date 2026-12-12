@@ -284,7 +284,7 @@ the image cache check and a checksum manifest. It uses its own build directory u
 Transfer only the archive via SSH. Use a fresh directory per build, with a compatible
 CPU, glibc, Vulkan loader and Mesa RADV on the test machine.
 
-Keep the [verified model files](../README.md#setup-in-detail) in one directory across
+Keep the [verified model files](../docs/setup.md#get-the-model) in one directory across
 runs. Extract the bundle and run the following from the extraction directory on an
 idle XTX. Replace the model path. Confirm the selected GPU and check its VRAM use
 before the GPU tests. Stop on failure or a GPU reset.

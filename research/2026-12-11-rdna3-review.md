@@ -238,7 +238,7 @@ an XT. Keep the default at zero even when other processes occupy VRAM.
 ## Hardware checklist
 
 1. Save work, free the card and identify the correct index with `--list-devices`.
-   Follow the [setup precautions](../README.md#setup-in-detail). Stop after a reset.
+   Follow the [setup precautions](../docs/setup.md#before-the-first-run). Stop after a reset.
 2. For each experimental card, set `AMD_ENGINE_DEVICE` to that index and run the upload
    verification on the free card. Substitute 22 for 12 for the 7800 XT example.
 

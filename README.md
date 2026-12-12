@@ -214,6 +214,7 @@ most often needed:
 | `--spec 0…3` | speculation depth with the model's own MTP block (default 2) |
 | `--preload` | load the model into VRAM at start instead of with the first chat request |
 | `--idle-unload SECONDS` | free the card after this long without a request |
+| `--park N`, `--park-budget GIB` | conversations kept in host memory besides the live one, and the memory they may take together (default 3 and 4 GiB). A 100K-token conversation with its checkpoints takes about 2.7 GiB, so with sub-agents beside a long main conversation the budget, not the count, is what pushes the main one out; `--park-budget 16` kept it |
 | `--alias NAME` | the model name in responses (default `amd-engine`), for clients that expect a particular one |
 | `--temp`, `--top-p`, `--top-k`, `--presence-penalty` | sampling defaults for requests that leave the field out (otherwise the model card's values) |
 | `PF_MAX_TOK=2048` (environment) | prompt tokens per prefill chunk (default 1024): faster on long prompts, needs more VRAM |

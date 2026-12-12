@@ -128,6 +128,17 @@ fn main() {
     });
     opt.preload = a.iter().any(|x| x == "--preload");
     opt.round_log = arg("--round-log").map(std::path::PathBuf::from);
+    opt.park = parsed("--park", "3")
+        .parse()
+        .ok()
+        .filter(|n| *n <= 64)
+        .unwrap_or_else(|| die("--park: a number from 0 to 64".into()));
+    opt.park_budget = parsed("--park-budget", "4")
+        .parse::<u64>()
+        .ok()
+        .filter(|g| (1..=1024).contains(g))
+        .unwrap_or_else(|| die("--park-budget: GiB, 1 to 1024".into()))
+        << 30;
     let format = parsed("--prefill", "f16");
     engine::decode::set_prefill_format(
         engine::decode::PrefillFormat::parse(&format)
@@ -283,6 +294,8 @@ fn main() {
         "prefill_expert_correction": std::env::var("PF_EXPERT_CORRECTION").as_deref().unwrap_or("both"),
         "idle_unload_s": opt.idle.map(|d| d.as_secs()),
         "round_log": opt.round_log.as_ref().map(|p| p.display().to_string()),
+        "park": opt.park,
+        "park_budget_bytes": opt.park_budget,
         "binary": exe.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "binary_mtime": exe
             .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())

@@ -6,27 +6,24 @@ use engine::spec::{self, Session};
 use std::time::Instant;
 
 /// The session a request runs on, and its checkpoint / parking settings (`cold` unused when
-/// `cache_prompt`).
+/// `cache_prompt`); `park` = parked sequences kept besides the live one.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn session_for<'a>(
     sess: &'a mut Session,
     dec: &mut Decoder,
+    park: usize,
     cache_prompt: bool,
     cold: &'a mut Session,
     cold_parked: &mut bool,
     cold_park_s: &mut f64,
 ) -> (&'a mut Session, usize, usize, usize) {
     if cache_prompt {
-        return (
-            sess,
-            spec::Config::CKPT_EVERY,
-            spec::Config::CKPT_GEN,
-            spec::Config::PARK,
-        );
+        return (sess, spec::Config::CKPT_EVERY, spec::Config::CKPT_GEN, park);
     }
     // This request resets the decoder: park the live sequence first so a later
     // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
     let t = Instant::now();
-    *cold_parked = sess.park_live(dec, spec::Config::PARK);
+    *cold_parked = sess.park_live(dec, park);
     *cold_park_s = t.elapsed().as_secs_f64();
     sess.clear();
     // a cold session: no checkpoints, no parking

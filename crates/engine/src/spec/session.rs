@@ -45,6 +45,8 @@ pub struct Session {
     pub(super) headers: Vec<usize>,
     /// The suffix index of the last prompt (TODO DC11), for the next request to extend.
     pub(super) index: Option<suffix::SuffixIndex>,
+    /// The shelf's byte budget; `None` = [`Config::PARK_BUDGET`].
+    pub(super) budget: Option<u64>,
 }
 
 /// A sequence in host memory.
@@ -70,12 +72,19 @@ impl Shelved {
 /// 12.7 KB per token; a prefill chunk decodes about 2,400 tokens per second).
 pub(super) const SWAP_MIN: usize = 1024;
 
-// Includes parked token IDs, checkpoint buffers and the packed attention caches (of a handed-over
-// sequence the pooled keys); not the host blocks of a handed-over sequence, of which the shelf
-// holds one set.
-const PARK_BUDGET: u64 = 4 << 30;
-
 impl Session {
+    /// Sets the shelf's byte budget ([`Config::PARK_BUDGET`] unless set). It counts parked token IDs,
+    /// checkpoint buffers and the packed attention caches (of a handed-over sequence the pooled keys);
+    /// not the host blocks of a handed-over sequence, of which the shelf holds one set. Host memory is
+    /// checked besides ([`Decoder::park_fits`]): a budget above what is free does not park more.
+    pub fn set_park_budget(&mut self, bytes: u64) {
+        self.budget = Some(bytes);
+    }
+
+    fn park_budget(&self) -> u64 {
+        self.budget.unwrap_or(Config::PARK_BUDGET)
+    }
+
     /// Makes room on the shelf for the first `len` positions of the live sequence, which
     /// [`Decoder::park_for`] is about to move there: the least recently used sequences go until
     /// the count (`limit`) and the byte budget hold. `keep` = a parked sequence this request
@@ -101,7 +110,8 @@ impl Session {
                 handed: s.p.handed(),
             })
             .collect();
-        let Some(gone) = victims(&shelf, limit, bytes, keep, stays, handed) else {
+        let budget = self.park_budget();
+        let Some(gone) = victims(&shelf, limit, budget, bytes, keep, stays, handed) else {
             return false;
         };
         let kept = self.shelf.iter().find(|s| Some(s.used) == keep);
@@ -229,19 +239,20 @@ struct Entry {
 }
 
 /// The shelf entries (ascending indices) that go so that a sequence of `bytes` (handed over:
-/// `handed`) can be parked within `limit` sequences and the byte budget — the least recently used
+/// `handed`) can be parked within `limit` sequences and `budget` bytes — the least recently used
 /// first, never the one used at `keep` — or `None` if no choice of them makes room. `stays`: the
 /// kept sequence remains on the shelf (otherwise it is about to leave and does not count).
 fn victims(
     shelf: &[Entry],
     limit: usize,
+    budget: u64,
     bytes: u64,
     keep: Option<u64>,
     stays: bool,
     handed: bool,
 ) -> Option<Vec<usize>> {
     let kept = shelf.iter().position(|s| Some(s.used) == keep);
-    if bytes + kept.map_or(0, |i| shelf[i].bytes) > PARK_BUDGET {
+    if bytes + kept.map_or(0, |i| shelf[i].bytes) > budget {
         return None;
     }
     let mut gone = Vec::new();
@@ -257,7 +268,7 @@ fn victims(
     loop {
         let left = (0..shelf.len()).filter(|i| !gone.contains(i));
         let held: u64 = left.clone().map(|i| shelf[i].bytes).sum();
-        if held + bytes <= PARK_BUDGET && left.clone().count() < cap {
+        if held + bytes <= budget && left.clone().count() < cap {
             break;
         }
         let i = left
@@ -310,6 +321,8 @@ pub(super) fn checkpoint(
 mod tests {
     use super::*;
 
+    const B: u64 = Config::PARK_BUDGET;
+
     fn e(gib: u64, used: u64, handed: bool) -> Entry {
         Entry {
             bytes: gib << 30,
@@ -323,50 +336,63 @@ mod tests {
         let shelf = [e(1, 1, false), e(1, 2, false), e(1, 3, false)];
         // full shelf: the least recently used goes
         assert_eq!(
-            victims(&shelf, 3, 1 << 30, None, false, false),
+            victims(&shelf, 3, B, 1 << 30, None, false, false),
             Some(vec![0])
         );
         // the sequence that comes back whole leaves the shelf: nothing has to go for the count
         assert_eq!(
-            victims(&shelf, 3, 1 << 30, Some(1), false, false),
+            victims(&shelf, 3, B, 1 << 30, Some(1), false, false),
             Some(vec![])
         );
         // it stays (only a prefix is copied back): another one goes, never the kept one
         assert_eq!(
-            victims(&shelf, 3, 1 << 30, Some(1), true, false),
+            victims(&shelf, 3, B, 1 << 30, Some(1), true, false),
             Some(vec![1])
         );
         assert_eq!(
-            victims(&shelf, 3, 1 << 30, Some(3), true, false),
+            victims(&shelf, 3, B, 1 << 30, Some(3), true, false),
             Some(vec![0])
         );
         // the byte budget (4 GiB): two go for 3 GiB, the kept one is not among them
         assert_eq!(
-            victims(&shelf, 3, 3 << 30, Some(2), true, false),
+            victims(&shelf, 3, B, 3 << 30, Some(2), true, false),
             Some(vec![0, 2])
         );
-        // no room beside the kept one: nothing goes
-        assert_eq!(victims(&shelf, 3, 4 << 30, Some(2), true, false), None);
-        assert_eq!(victims(&shelf[..1], 1, 1 << 30, Some(1), true, false), None);
+        // a larger budget (--park-budget): only the count makes one go
         assert_eq!(
-            victims(&shelf[..1], 1, 1 << 30, Some(1), false, false),
+            victims(&shelf, 3, 8 << 30, 3 << 30, Some(2), true, false),
+            Some(vec![0])
+        );
+        // no room beside the kept one: nothing goes
+        assert_eq!(victims(&shelf, 3, B, 4 << 30, Some(2), true, false), None);
+        // a smaller one: everything goes for a sequence of the whole budget
+        assert_eq!(
+            victims(&shelf, 3, 2 << 30, 2 << 30, None, false, false),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(
+            victims(&shelf[..1], 1, B, 1 << 30, Some(1), true, false),
+            None
+        );
+        assert_eq!(
+            victims(&shelf[..1], 1, B, 1 << 30, Some(1), false, false),
             Some(vec![])
         );
         // handed over: an older handed-over sequence goes whatever the count ...
         let shelf = [e(0, 1, true), e(1, 2, false)];
         assert_eq!(
-            victims(&shelf, 3, 1 << 20, None, false, true),
+            victims(&shelf, 3, B, 1 << 20, None, false, true),
             Some(vec![0])
         );
         // ... unless it is the one that comes back (it gives its blocks) — and two cannot stay
         assert_eq!(
-            victims(&shelf, 3, 1 << 20, Some(1), false, true),
+            victims(&shelf, 3, B, 1 << 20, Some(1), false, true),
             Some(vec![])
         );
-        assert_eq!(victims(&shelf, 3, 1 << 20, Some(1), true, true), None);
+        assert_eq!(victims(&shelf, 3, B, 1 << 20, Some(1), true, true), None);
         // a copied live sequence beside a handed-over one that stays
         assert_eq!(
-            victims(&shelf, 3, 1 << 20, Some(1), true, false),
+            victims(&shelf, 3, B, 1 << 20, Some(1), true, false),
             Some(vec![])
         );
     }

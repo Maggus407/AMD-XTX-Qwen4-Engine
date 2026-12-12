@@ -129,6 +129,7 @@ fn serve(
         }
     }
     let mut sess = Session::default();
+    sess.set_park_budget(opt.park_budget);
     let mut load_s = t_load.elapsed().as_secs_f64();
     let waited = next.is_some();
     // TODO B6: a log that cannot be opened is reported, not fatal
@@ -202,6 +203,7 @@ fn serve(
         let (session, ckpt_every, ckpt_gen, park) = session_for(
             &mut sess,
             &mut dec,
+            opt.park,
             req.cache_prompt,
             &mut cold,
             &mut cold_parked,

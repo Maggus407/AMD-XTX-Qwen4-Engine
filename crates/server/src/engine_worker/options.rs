@@ -23,6 +23,10 @@ pub struct Options {
     pub preload: bool,
     /// Bytes that must stay free in each heap on top of the weights when loading.
     pub reserve: u64,
+    /// Conversations kept in host memory besides the live one, and their byte budget
+    /// ([`spec::Config::PARK`], [`spec::Config::PARK_BUDGET`]; `--park`, `--park-budget`).
+    pub park: usize,
+    pub park_budget: u64,
     /// Append one JSON line per generation round to this file (TODO B6); `None` = off.
     pub round_log: Option<std::path::PathBuf>,
     /// Image input (TODO V7): the mmproj file; `None` = text only, nothing of vision is built.
@@ -46,6 +50,8 @@ impl Options {
             idle: None,
             preload: false,
             reserve: 1 << 30,
+            park: spec::Config::PARK,
+            park_budget: spec::Config::PARK_BUDGET,
             round_log: None,
             vision: None,
             turn_start: None,

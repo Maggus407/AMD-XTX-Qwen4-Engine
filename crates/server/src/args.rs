@@ -10,7 +10,7 @@ amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an O
       [--preload] [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
       [--round-log FILE] [--alias NAME] [--temp N] [--top-p N] [--top-k N] [--presence-penalty N]
-      [--reasoning-budget N] [--no-tools-note]
+      [--reasoning-budget N] [--no-tools-note] [--park 3] [--park-budget 4]
 
 Model and endpoint
   --model FILE         first shard of the model (…-00001-of-00002.gguf; the second lies beside it).
@@ -52,6 +52,13 @@ Generation (the defaults are the measured configuration)
   --prefill FORMAT     number format of the prompt pass: f16, dense or split (f16)
   --round-log FILE     append one JSON line per generation round to FILE
 
+Conversations in host memory (a request that leaves the live conversation parks it there; one that
+returns to it gets it back for the cost of a copy instead of reading its prompt again)
+  --park N             conversations kept besides the live one, 0 to 64 (3)
+  --park-budget GIB    host memory they may take together, in GiB, 1 to 1024 (4): a parked conversation
+                       takes 12.7 KB per token plus up to 24 checkpoints of 66 MB. Free host memory is
+                       checked besides, so a budget above it parks no more than fits
+
   -h, --help           this text
   --version            the version
 
@@ -65,8 +72,10 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 24] = [
+const VALUES: [&str; 26] = [
     "--reasoning-budget",
+    "--park",
+    "--park-budget",
     "--model",
     "--host",
     "--port",

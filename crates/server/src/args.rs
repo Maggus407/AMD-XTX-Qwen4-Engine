@@ -4,13 +4,13 @@
 pub const USAGE: &str = "\
 amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an OpenAI-compatible endpoint
 
-  amd-engine-server [--model FILE] [--host 127.0.0.1] [--port 8090] [--ctx 131072]
+  amd-engine-server [--model FILE] [--host 127.0.0.1] [--port 8090] [--ctx 131072] [--seqs 1]
       [--device INDEX|NAME] [--host-expert-layers N] [--list-devices]
       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
       [--preload] [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
       [--round-log FILE] [--alias NAME] [--temp N] [--top-p N] [--top-k N] [--presence-penalty N]
-      [--reasoning-budget N] [--no-tools-note]
+      [--reasoning-budget N] [--no-tools-note] [--park 3] [--park-budget 4] [--host-cache-budget GIB]
 
 Model and endpoint
   --model FILE         first shard of the model (…-00001-of-00002.gguf; the second lies beside it).
@@ -20,6 +20,12 @@ Model and endpoint
   --port N             port to listen on (8090)
   --ctx N              context in tokens: 65536, 131072 or 262144 (131072); 16384 and 32768
                        leave more VRAM to the desktop and have not been measured yet
+  --seqs N             conversations kept on the card side by side, 1 or 2 (1). With 2 a request
+                       that continues either of them starts without a copy, and two requests are
+                       served at once (a long answer and the request behind it share the card;
+                       a third request waits). They share the card memory of one: at --ctx 262144
+                       each keeps 262144 tokens with a smaller part of them on the card, below
+                       that each has half of --ctx
   --device INDEX|NAME  the card to open, by its index in --list-devices or a part of its name.
                        Default: the RDNA3 Radeon card with the most VRAM. Any other card is
                        opened as asked and is unverified
@@ -30,6 +36,12 @@ Model and endpoint
   --image-min-tokens N, --image-max-tokens N
                        tokens per image, 8 to 4096 (1024 both)
   --vision-reserve MIB VRAM to keep free when the projector's weights go on the card (256)
+  --park N             conversations parked in host memory, 0 to 64 (3). Zero disables parking.
+  --park-budget GIB    shared budget for parked conversations, 1 to 1024 GiB (4).
+                       Free host memory can further limit parking.
+  --host-cache-budget GIB  cap all host KV and checkpoint buffers, including resident and spare
+                       planes, 1 to 1024 GiB. By default only heap headroom limits these buffers.
+                       Model pages, token IDs and other process memory are separate.
   --preload            load the model into VRAM at start instead of with the first chat request
   --idle-unload SEC    free the card after SEC seconds without a request
   --alias NAME         the model name in responses (amd-engine)
@@ -67,8 +79,12 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 25] = [
+const VALUES: [&str; 29] = [
+    "--park",
+    "--park-budget",
+    "--host-cache-budget",
     "--host-expert-layers",
+    "--seqs",
     "--reasoning-budget",
     "--model",
     "--host",
@@ -154,12 +170,46 @@ pub fn check_prefill_chunk() -> Result<(), String> {
     }
 }
 
+/// Validate against the mandatory resident planes before opening the model or device.
+pub fn host_cache_budget(gib: &str, resident: u64) -> Result<u64, String> {
+    let n = gib
+        .parse::<u64>()
+        .ok()
+        .filter(|v| (1..=1024).contains(v))
+        .ok_or("--host-cache-budget: GiB, 1 to 1024")?
+        << 30;
+    if n < resident {
+        return Err(format!(
+            "--host-cache-budget {gib} GiB cannot fit the resident KV planes ({} MiB required before checkpoints)",
+            resident.div_ceil(1 << 20)
+        ));
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn host_cache_limits() {
+        assert_eq!(check(&args("--host-cache-budget 8")), Ok(Early::Serve));
+        assert!(check(&args("--host-cache-budget")).is_err());
+        for v in ["0", "-1", "1.5", "junk", "1025", "18446744073709551615"] {
+            assert!(host_cache_budget(v, 0).is_err());
+        }
+        let planes = 5984 << 20;
+        assert!(
+            host_cache_budget("5", planes)
+                .unwrap_err()
+                .contains("5984 MiB")
+        );
+        assert_eq!(host_cache_budget("6", planes), Ok(6 << 30));
+        assert_eq!(host_cache_budget("1024", 0), Ok(1 << 40));
     }
 
     #[test]

@@ -1,6 +1,6 @@
-# XTX kernel sweeps
+# Radeon kernel sweeps
 
-The tuner measures the Qwen4-35B-A3B UD-IQ4_XS two-shard model on a RADV RX 7900 XTX.
+The tuner measures the Qwen4-35B-A3B UD-IQ4_XS two-shard model on RADV. The default target is the RX 7900 XTX.
 It never edits clocks, writes runtime settings or changes a server. Nothing in the engine reads a results file.
 
 ## Run
@@ -19,8 +19,8 @@ python3 -m unittest discover -s tools/tune
 
 The same command resumes completed jobs. Use a fresh directory for independent measurements.
 See [manifest.tsv](manifest.tsv) for family names. `windows` interleaves distinct K5, K5b, K6,
-K10 and Z1 settings. The default plan
-lists 34 jobs. It skips GEMM follow-ups if no form wins twice and adds two tests for each
+K10 and Z1 settings. Use `--only ma` for the separate split-sequence control. The default plan
+lists 36 jobs. It skips GEMM follow-ups if no form wins twice and adds two tests for each
 window finalist. A dry run only reads the plan.
 
 ## Decode window GDN sweep
@@ -96,11 +96,11 @@ use a fresh test server per setting. The two overrides exist in tuning builds on
 
 ## Testing the Q8 chunk-boundary fix
 
-The engine feature `independent-prefill` replaces paired Q8 attention with one ordered
-selection per query. It is experimental and off by default. It changes the floating-point
-grouping after sparse selection begins, so compare accuracy and performance separately.
-The original pair shader and the original GDN shader compile to their prior SPIR-V bytes
-on the tested compiler.
+The default Q8 path pairs dense queries. From the first round that can select
+fewer blocks than are visible, every query reads its own ordered selection.
+The tuner records this as `dense-pairs`. Older `paired` runs used unions for
+sparse queries too. The `independent-prefill` feature disables pairing even
+for dense queries and provides a control for the transition.
 
 Use `--independent` on both the build and run commands for this variant. The runner
 checks that the mode matches the archive and records it in the measurement key.
@@ -113,9 +113,9 @@ tools/tune.sh --cloud --independent --bin bin --only pad,deep,prefill-profile --
 ```
 
 `pad` compares a 2,048 + 256 split with irregular subchunks. `deep` holds the first 2,048
-tokens fixed and splits the last 256 at position 2,149. Both compare sampled residuals and
-the logits and two draft tokens at each of 16 following positions. The default paired build
-failed these checks on the rented XTX. A failure remains visible in the report.
+tokens fixed and splits the last 256 at position 2,149. Both compare all 2,304 residuals and
+the logits and two draft tokens at each of 16 following positions. The earlier all-paired build
+failed these checks on both the XTX and R9700. A failure remains visible in the report.
 
 `--only gdn` runs the GDN workgroup sweep. The test binary substitutes 32, 64, 256 and
 512 threads in turn for 128. Each workgroup size keeps wave32 and eight rows per wave.
@@ -123,7 +123,20 @@ The tuner checks complete residual bytes in warmup, then measures eight alternat
 rounds in each of two processes. `needs-bits` requires separate padding tests with a
 candidate build before promotion. The serving shader and grid stay fixed.
 
-## Automatic clocks on a rented XTX
+## Expert sorting in prefill
+
+`--only sort` tests 256, 512 and 1,024 threads per workgroup against the original
+single-group sort. Each expert gets one, two or four threads. They count
+contiguous ranges of complete 16-slot blocks, then prefix those counts in
+input order. The test checks both slot maps, padding and the expert work list
+against a CPU sort for 32 inputs per layout. It compares all 2,048 residual
+rows byte for byte before timing eight alternating rounds in two processes.
+A 1% gain in both processes qualifies a layout for further padding and
+endpoint checks. For those checks, set `PF_SORT_WG=1024` (or 256 or 512)
+on a standalone test or server compiled with `engine/kernel-tuning`. Leave
+it unset for the control. Normal serving builds always use the original sort.
+
+## Automatic clocks on a rented Radeon
 
 Build the archive on a trusted machine. The archive contains stripped release test binaries,
 shaders, the tuner and the public long workload. Supply the two model shards separately.
@@ -137,6 +150,11 @@ tar -xzf xtx-tune.tar.gz
 tools/tune.sh --cloud --bin bin --out results
 ```
 
+For the Radeon AI PRO R9700 on card0, use the same cloud bundle and run
+`tools/tune.sh --cloud --gpu r9700 --card card0 --bin bin --out results-r9700`.
+The tuner checks both the Vulkan device name and PCI address. The shader screen
+uses the matching RADV family (GFX1201 for R9700, Navi31 for XTX).
+
 `--cloud` requires automatic clocks. Treat results as diagnostic. Confirm on a local card
 at fixed clocks before proposing any change. Never mix results from different machines.
 Use only your own trusted binaries and results directories. The checksums detect changes
@@ -147,7 +165,7 @@ on resume and do not authenticate a remote host.
 The tuner validates the GPU, available VRAM, driver, pipeline cache UUID, model hashes,
 prompt, kernel tree, test artifacts, scripts and sweep manifest. The model check reuses the
 local digest cache for an unchanged size and modification time. The resource screen uses
-the same shaderstats example as `tools/shaderstats.sh` on RADV's Navi31 null device.
+the same shaderstats example as `tools/shaderstats.sh` on the selected RADV null device.
 It filters spills, scratch and shared memory over 32 KiB before timing. A reference or pack
 rejection stops the run. The card lock coordinates tuners under the same user account.
 

@@ -22,18 +22,11 @@ impl<'g> Decoder<'g> {
         self.kv_hot < self.ctx && len > self.kv_hot
     }
 
-    /// Host bytes [`Decoder::park`] takes for the first `len` positions, without the host blocks
-    /// of a handed-over sequence.
-    pub(crate) fn park_size(&self, len: u32) -> u64 {
+    /// Payload without checkpoints or handed-over planes.
+    pub(crate) fn park_payload(&self, len: u32) -> u64 {
         let (cells, pooled) = self.parked_cache_layout(len);
         let cells = if self.parks_handed(len) { 0 } else { cells };
         (2 * cells + pooled) * self.caches.len() as u64
-            + self
-                .slots
-                .iter()
-                .filter(|s| s.len <= len)
-                .map(|s| s.buf.size)
-                .sum::<u64>()
     }
 
     /// Copies everything the decoder holds of the first `len` positions into host memory (TODO 7.6): the
@@ -56,36 +49,58 @@ impl<'g> Decoder<'g> {
     /// right after it: if both are handed over, the decoder takes `next`'s host blocks at once and
     /// needs no others in between.
     pub fn park_for(&mut self, len: u32, next: Option<&mut Parked>) -> Result<Parked> {
+        self.park_with(len, next, true, |_| Ok(()))
+    }
+
+    /// Reserve the destination before taking the end checkpoint. Only consume a
+    /// donor's planes after the copies succeed. A donor can be the sequence
+    /// returning immediately or a planned eviction whose planes become scratch.
+    pub(crate) fn park_with(
+        &mut self,
+        len: u32,
+        donor: Option<&mut Parked>,
+        returning: bool,
+        checkpoint: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Parked> {
         assert!(len > 0);
-        if self.parks_handed(len) {
-            return self.park_handed(len, next);
-        }
         let c = self.cache_layout();
+        let handed = self.parks_handed(len);
+        let donor = donor.filter(|p| handed && p.holds_host());
+        let fresh = handed && donor.is_none() && self.host_spare.is_empty();
+        let n = self.caches.len();
         let (cells, pooled) = self.parked_cache_layout(len);
-        let n = 2 * cells + pooled;
-        self.gpu
-            .check_budget(Heap::Host, n * self.caches.len() as u64, self.park_keep)?;
-        let mut kv = Vec::new();
-        for _ in &self.caches {
-            match self.gpu.buffer(Heap::Host, n) {
-                Ok(b) => kv.push(b),
-                Err(e) => {
-                    for b in kv {
-                        self.gpu.free(b);
-                    }
-                    return Err(e);
+        let size = if handed { pooled } else { 2 * cells + pooled };
+        let block = if fresh {
+            AttnCache::host_bytes(self.ctx, self.kv_q8)
+        } else {
+            0
+        };
+        let using_spare = handed && donor.is_none() && !fresh;
+        self.cache_room((size + block) * n as u64, self.park_keep, using_spare)?;
+        let mut kv = Vec::with_capacity(n);
+        // Keep the promised spare out of the free pool during the end checkpoint.
+        let mut set = if using_spare {
+            std::mem::take(&mut self.host_spare)
+        } else {
+            Vec::new()
+        };
+        let result = (|| {
+            for _ in 0..n {
+                kv.push(self.cache_buffer(size)?);
+                if fresh {
+                    set.push(self.cache_buffer(block)?);
                 }
             }
-        }
-        // tiered: the cells come from host memory, which is made to hold all of them first
-        let synced = if c.tiered() {
-            self.tier_sync(len)
-        } else {
-            Ok(())
-        };
-        let r = synced.and_then(|_| {
+            checkpoint(self)?;
+            if c.tiered() {
+                self.tier_sync(len)?;
+            }
             self.gpu.once(|r| {
                 for (i, (src, dst)) in self.caches.iter().zip(&kv).enumerate() {
+                    if handed {
+                        r.copy(src, c.pooled(), dst, 0, pooled);
+                        continue;
+                    }
                     if c.tiered() {
                         r.copy(&self.hosts[i], c.hk(), dst, 0, cells);
                         r.copy(&self.hosts[i], c.hv(), dst, cells, cells);
@@ -96,108 +111,43 @@ impl<'g> Decoder<'g> {
                     r.copy(src, c.pooled(), dst, 2 * cells, pooled);
                 }
             })
-        });
-        if let Err(e) = r {
-            for b in kv {
-                self.gpu.free(b);
+        })();
+        if let Err(e) = result {
+            if using_spare {
+                self.host_spare = std::mem::take(&mut set);
+            }
+            for b in kv.into_iter().chain(set) {
+                self.free_cache(b);
             }
             return Err(e);
         }
-        self.checkpoint_trim(len, false);
-        Ok(Parked {
-            len,
-            kv,
-            handed: false,
-            host: Vec::new(),
-            slots: std::mem::take(&mut self.slots),
-        })
-    }
-
-    /// `n` host buffers of `size` bytes, or none.
-    fn host_buffers(&self, size: u64, n: usize) -> Result<Vec<Buffer>> {
-        let mut v = Vec::new();
-        for _ in 0..n {
-            match self.gpu.buffer(Heap::Host, size) {
-                Ok(b) => v.push(b),
-                Err(e) => {
-                    for b in v {
-                        self.gpu.free(b);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Ok(v)
-    }
-
-    /// [`Decoder::park`] by handing the host blocks over.
-    fn park_handed(&mut self, len: u32, next: Option<&mut Parked>) -> Result<Parked> {
-        let c = self.cache_layout();
-        let n = self.caches.len();
-        let (_, pooled) = self.parked_cache_layout(len);
-        // the blocks the decoder goes on with: those of the sequence that comes back, the spare
-        // ones, or new ones
-        let next = next.filter(|p| p.handed && !p.host.is_empty());
-        let fresh = next.is_none() && self.host_spare.is_empty();
-        let block = AttnCache::host_bytes(self.ctx, self.kv_q8);
-        let need = (pooled + if fresh { block } else { 0 }) * n as u64;
-        self.gpu.check_budget(Heap::Host, need, self.park_keep)?;
-        let kv = self.host_buffers(pooled, n)?;
-        let free = |g: &Gpu, v: Vec<Buffer>| v.into_iter().for_each(|b| g.free(b));
-        let mut set = Vec::new();
-        if fresh {
-            match self.host_buffers(block, n) {
-                Ok(s) => set = s,
-                Err(e) => {
-                    free(self.gpu, kv);
-                    return Err(e);
-                }
-            }
-        }
-        let r = self.tier_sync(len).and_then(|_| {
-            self.gpu.once(|r| {
-                for (src, dst) in self.caches.iter().zip(&kv) {
-                    r.copy(src, c.pooled(), dst, 0, pooled);
-                }
-            })
-        });
-        if let Err(e) = r {
-            free(self.gpu, kv);
-            free(self.gpu, set);
-            return Err(e);
-        }
-        let came_back = match next {
-            Some(p) => {
+        let mut host = Vec::new();
+        if handed {
+            if let Some(p) = donor {
                 set = std::mem::take(&mut p.host);
-                Some(p.len)
+                if returning {
+                    self.tier_replaced(p.len);
+                } else {
+                    self.tier_handed();
+                }
+            } else {
+                self.tier_handed();
             }
-            None if !fresh => {
-                set = std::mem::take(&mut self.host_spare);
-                None
-            }
-            None => None,
-        };
-        let host = self.hosts_swap(set);
-        match came_back {
-            // host memory holds the other sequence, as `unpark` will find it
-            Some(l) => self.tier_replaced(l),
-            None => self.tier_handed(),
+            host = self.hosts_swap(set);
         }
         self.checkpoint_trim(len, false);
         let p = Parked {
             len,
             kv,
-            handed: true,
+            handed,
             host,
             slots: std::mem::take(&mut self.slots),
         };
-        match self.rerecord_all() {
-            Ok(()) => Ok(p),
-            Err(e) => {
-                self.unpark_drop(p);
-                Err(e)
-            }
+        if handed && let Err(e) = self.rerecord_all() {
+            self.unpark_drop(p);
+            return Err(e);
         }
+        Ok(p)
     }
 
     /// Puts a parked sequence back in place of the current one, whose checkpoints are dropped. The
@@ -226,7 +176,7 @@ impl<'g> Decoder<'g> {
                     self.host_spare = old;
                 } else {
                     for b in old {
-                        self.gpu.free(b);
+                        self.free_cache(b);
                     }
                 }
                 r = self.rerecord_all();
@@ -315,6 +265,7 @@ impl<'g> Decoder<'g> {
         // the decoder's own checkpoints belong to the sequence that was replaced
         self.checkpoint_trim(0, true);
         self.commit = 0;
+        self.step_first = None;
         self.awaiting = 0;
         self.h_src = HSrc::Lost;
         r?;
@@ -322,27 +273,6 @@ impl<'g> Decoder<'g> {
         self.h_src = s.h_src;
         self.mtp_pos = s.mtp_pos;
         Ok(())
-    }
-
-    /// Whether [`Decoder::park_for`] would find its host memory for the first `len` positions
-    /// once `freed` more bytes are free there — `next`: a handed-over sequence gives its host
-    /// blocks, `spare`: a set of spare host blocks will be at hand. For deciding, before parked
-    /// sequences are released to make room, that the release is not in vain.
-    pub(crate) fn park_fits(&self, len: u32, next: bool, spare: bool, freed: u64) -> bool {
-        let (cells, pooled) = self.parked_cache_layout(len);
-        let per_cache = if self.parks_handed(len) {
-            let fresh = !next && !spare && self.host_spare.is_empty();
-            pooled
-                + if fresh {
-                    AttnCache::host_bytes(self.ctx, self.kv_q8)
-                } else {
-                    0
-                }
-        } else {
-            2 * cells + pooled
-        };
-        let need = per_cache * self.caches.len() as u64 + self.park_keep;
-        (self.gpu.budget(Heap::Host)).is_ok_and(|b| need <= b.free().saturating_add(freed))
     }
 
     /// Test hook: host memory that parking leaves free (default [`HOST_KEEP`]); a value above
@@ -360,10 +290,11 @@ impl<'g> Decoder<'g> {
         }
         self.checkpoint_trim(0, true);
         self.commit = 0;
+        self.step_first = None;
         self.awaiting = 0;
         self.h_src = HSrc::Lost;
         for b in p.kv {
-            self.gpu.free(b);
+            self.free_cache(b);
         }
         self.slots = p.slots;
         // A failed copy can leave a mixture of the two sequences in VRAM.
@@ -376,23 +307,23 @@ impl<'g> Decoder<'g> {
     /// The host blocks of a handed-over sequence become the spare ones if there are none.
     pub fn unpark_drop(&mut self, p: Parked) {
         for b in p.kv {
-            self.gpu.free(b);
+            self.free_cache(b);
         }
         if self.host_spare.is_empty() {
             self.host_spare = p.host;
         } else {
             for b in p.host {
-                self.gpu.free(b);
+                self.free_cache(b);
             }
         }
         self.slot_free.extend(p.slots.into_iter().map(|s| s.buf));
         self.trim_free_slots();
     }
 
-    fn trim_free_slots(&mut self) {
+    pub(in crate::decode) fn trim_free_slots(&mut self) {
         while self.slot_free.len() + self.slots.len() > CKPT_SLOTS {
             let b = self.slot_free.pop().unwrap();
-            self.gpu.free(b);
+            self.free_cache(b);
         }
     }
 }

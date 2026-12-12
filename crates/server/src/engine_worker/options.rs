@@ -5,8 +5,14 @@ use engine::spec;
 use std::time::Duration;
 
 pub struct Options {
-    /// 65536, 131072 or 262144 (tiered K/V cache).
+    /// Cells of a sequence: 65536, 131072 or 262144 (tiered K/V cache) — with several resident
+    /// sequences what each of them has (`engine::decode::seq_room`).
     pub ctx: u32,
+    /// Cells per K/V plane on the card (`ctx`, or the ring of a tiered cache).
+    pub hot: u32,
+    /// Resident sequences (TODO MA2): conversations kept on the card side by side; 1 = one, the
+    /// others wait in host memory.
+    pub seqs: usize,
     /// Q8_0 K/V cells (the serving format at 131072) instead of F16.
     pub kv_q8: bool,
     /// MTP drafts per round (0 = no speculation) and the margin gate of the second draft.
@@ -23,6 +29,11 @@ pub struct Options {
     pub preload: bool,
     /// Bytes that must stay free in each heap on top of the weights when loading.
     pub reserve: u64,
+    /// Number of parked conversations and their shared byte budget.
+    pub park: usize,
+    pub park_budget: u64,
+    /// All host KV and checkpoint buffers, including spares and temporary overlap.
+    pub host_cache_budget: Option<u64>,
     /// Number of trunk blocks with routed experts in host memory.
     pub host_expert_layers: usize,
     /// Append one JSON line per generation round to this file (TODO B6); `None` = off.
@@ -41,6 +52,8 @@ impl Options {
     pub fn serving() -> Options {
         Options {
             ctx: 131072,
+            hot: engine::attn::kv_hot(131072, true),
+            seqs: 1,
             kv_q8: true,
             depth: spec::Depth::SERVING,
             suffix: None,
@@ -48,6 +61,9 @@ impl Options {
             idle: None,
             preload: false,
             reserve: 1 << 30,
+            park: spec::Config::PARK,
+            park_budget: spec::Config::PARK_BUDGET,
+            host_cache_budget: None,
             host_expert_layers: 0,
             round_log: None,
             vision: None,

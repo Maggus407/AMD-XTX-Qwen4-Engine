@@ -16,6 +16,19 @@ impl<'g> Decoder<'g> {
         h_in: u64,
         run: MtpRun,
     ) -> u64 {
+        self.record_mtp_step_on(r, tok, pos, h_in, run, self.mtp.cache)
+    }
+
+    /// [`Decoder::record_mtp_step`] on the MTP cache `cache` (a second sequence's, TODO MA3).
+    pub(super) fn record_mtp_step_on(
+        &self,
+        r: &mut Recorder<'g>,
+        tok: u64,
+        pos: u64,
+        h_in: u64,
+        run: MtpRun,
+        cache: AttnCache,
+    ) -> u64 {
         let (k, s, m) = (&self.k, &self.s, &self.mtp);
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -75,7 +88,7 @@ impl<'g> Decoder<'g> {
                     &k.mv,
                     &m.attn,
                     &s.attn,
-                    &m.cache,
+                    &cache,
                     self.eps,
                     self.rope_base,
                     pos,
@@ -89,7 +102,7 @@ impl<'g> Decoder<'g> {
                     &k.mv,
                     &m.attn,
                     &s.attn,
-                    &m.cache,
+                    &cache,
                     self.eps,
                     self.rope_base,
                     pos,
@@ -103,7 +116,7 @@ impl<'g> Decoder<'g> {
             &k.mv,
             &m.attn,
             &s.attn,
-            &m.cache,
+            &cache,
             self.eps,
             self.rope_base,
             pos,

@@ -244,36 +244,8 @@ pub fn score_win(ctx: u32) -> (bool, bool) {
     }
 }
 
-/// Smallest ring of a tiered cache: the kernels read a cell from host memory once it is `hot` − 2048
-/// positions behind, and a prefill chunk writes up to 1,087 cells ahead of the mirrored ones.
-pub const HOT_MIN: u32 = 4096;
-/// Cells per K/V plane on the card for a context of `ctx` cells: `ctx` (every cell there), or the ring of
-/// a tiered cache (TODO T2). Tiered above 131072: the ring takes what today's cache at 131072 with Q8_0
-/// cells takes less the pooled keys, in steps of 4,096 cells. `KV_HOT=n` (tests): a ring of `n` cells at
-/// any context above `n`.
-pub fn kv_hot(ctx: u32, q8: bool) -> u32 {
-    let hot = match std::env::var("KV_HOT") {
-        Ok(v) => v.parse().expect("KV_HOT: cells"),
-        Err(_) if ctx > 131072 => {
-            // the slot cache (TODO T3) comes out of the same bytes; the ring then in steps of 1,024
-            let slots = kv_slots(ctx, 0);
-            let card = AttnCache::bytes(131072, true)
-                - (ctx as u64 / 4 + 8) * 256
-                - AttnCache::slot_bytes(ctx, q8, slots);
-            let step = if slots == 0 { 4096 } else { 1024 };
-            (card / (2 * AttnCache::cell_bytes(q8)) / step * step) as u32
-        }
-        Err(_) => ctx,
-    };
-    if hot >= ctx {
-        return ctx;
-    }
-    assert!(
-        hot >= HOT_MIN && hot.is_multiple_of(1024),
-        "ring of {hot} cells"
-    );
-    hot
-}
+mod room;
+pub use room::{HOT_MIN, kv_hot, seq_room, seq_slots};
 
 /// Cells a kernel may find written beyond the position of its column 0 (window columns, a padded chunk);
 /// the kernels' constant.

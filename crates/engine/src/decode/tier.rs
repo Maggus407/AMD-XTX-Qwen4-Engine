@@ -74,7 +74,7 @@ impl Tier {
 
     /// The ring → host copy after which host memory holds the cells below `len` (those of them the
     /// ring has: the others were never written).
-    fn sync(&mut self, len: u32) -> Cells {
+    pub(super) fn sync(&mut self, len: u32) -> Cells {
         let r = (self.m.max(self.lo), len.min(self.hi));
         self.m = self.m.max(len);
         (r.0 < r.1).then_some(r)
@@ -144,6 +144,19 @@ impl<'g> Decoder<'g> {
     /// Copies the K and V cells `from .. to` (at most a ring) of the group's caches between ring and
     /// host memory.
     fn tier_copy(&self, which: usize, from: u32, to: u32, to_host: bool) -> Result<()> {
+        self.tier_copy_on(&self.caches, &self.hosts, which, from, to, to_host)
+    }
+
+    /// [`Decoder::tier_copy`] on the caches and host blocks of any resident sequence.
+    pub(super) fn tier_copy_on(
+        &self,
+        caches: &[Buffer],
+        hosts: &[Buffer],
+        which: usize,
+        from: u32,
+        to: u32,
+        to_host: bool,
+    ) -> Result<()> {
         if from >= to {
             return Ok(());
         }
@@ -158,11 +171,11 @@ impl<'g> Decoder<'g> {
             pieces.push((at, n));
             at += n;
         }
-        let n = self.caches.len();
+        let n = caches.len();
         let group = if which == TRUNK { 0..n - 1 } else { n - 1..n };
         self.gpu.once(|r| {
             for i in group {
-                let (card, host) = (&self.caches[i], &self.hosts[i]);
+                let (card, host) = (&caches[i], &hosts[i]);
                 for (co, ho) in [(c.k(), c.hk()), (c.v(), c.hv())] {
                     for &(at, n) in &pieces {
                         let (a, b) = (co + u64::from(at % hot) * cell, ho + u64::from(at) * cell);
@@ -331,8 +344,8 @@ impl<'g> Decoder<'g> {
 
     /// Releases the spare host blocks.
     pub fn host_spare_drop(&mut self) {
-        for b in self.host_spare.drain(..) {
-            self.gpu.free(b);
+        for b in std::mem::take(&mut self.host_spare) {
+            self.free_cache(b);
         }
     }
 }

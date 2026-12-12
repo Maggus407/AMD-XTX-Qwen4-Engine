@@ -80,10 +80,10 @@ impl Gpu {
     /// Fails with [`Error::OutOfBudget`] unless `need + reserve` bytes are free in `heap`.
     pub fn check_budget(&self, heap: Heap, need: u64, reserve: u64) -> Result<()> {
         let b = self.budget(heap)?;
-        if need + reserve > b.free() {
+        if need.saturating_add(reserve) > b.free() {
             return Err(Error::OutOfBudget {
                 heap,
-                need: need + reserve,
+                need: need.saturating_add(reserve),
                 free: b.free(),
             });
         }

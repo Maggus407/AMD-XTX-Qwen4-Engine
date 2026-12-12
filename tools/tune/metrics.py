@@ -307,13 +307,21 @@ def chunk_pairs(texts, prefix):
 
 
 def gdns(texts):
-    sizes = [set(re.findall(r"\bGDN (\d+) ", t)) for t in texts]
+    return workgroups(texts, "GDN", "pf_gdn_delta")
+
+
+def sorts(texts):
+    return workgroups(texts, "SORT", "pf_moe_sort")
+
+
+def workgroups(texts, label, kernel):
+    sizes = [set(re.findall(rf"\b{label} (\d+) ", t)) for t in texts]
     if not sizes[0] or sizes[0] != sizes[1]:
-        raise ValueError("inconsistent GDN sizes")
+        raise ValueError(f"inconsistent {label} sizes")
     for wg in sorted(sizes[0], key=int):
-        pairs = chunk_pairs(texts, "GDN " + wg)
+        pairs = chunk_pairs(texts, label + " " + wg)
         status = "needs-bits" if all(b <= 0.99 * a for a, b in pairs) else "keep"
-        yield summarize("prefill", "pf_gdn_delta-2048", "wg" + wg, pairs, status)
+        yield summarize("prefill", kernel + "-2048", "wg" + wg, pairs, status)
 
 
 def chunk(texts, form, pad):

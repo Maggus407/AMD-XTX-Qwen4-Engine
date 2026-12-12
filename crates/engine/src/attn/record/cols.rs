@@ -44,15 +44,50 @@ impl AttnKernels {
         out: u64,
         cols: u32,
     ) {
+        let seq = AttnSeq {
+            cache,
+            step,
+            c0: 0,
+            cols,
+            mpos: self.mpos,
+        };
+        self.record_cols_seqs(r, mv, w, s, &[seq], eps, rope_base, x, out, cols)
+    }
+
+    /// [`AttnKernels::record_cols`] for a window whose `cols` columns belong to several sequences (TODO
+    /// MA1): the projections, the merge of the partials and the output mat-vec once over all columns;
+    /// cache append, scores, top-k, promotion and the sparse attention once per sequence on its columns
+    /// `c0 .. c0 + cols`, with its cache and its step header (word 0 = the position of its first
+    /// column). One sequence over all columns records exactly `record_cols`'s dispatches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_cols_seqs(
+        &self,
+        r: &mut Recorder<'_>,
+        mv: &MatVec,
+        w: &AttnW,
+        s: &AttnScratch,
+        seqs: &[AttnSeq<'_>],
+        eps: f32,
+        rope_base: f32,
+        x: u64,
+        out: u64,
+        cols: u32,
+    ) {
         use crate::matvec::Batch;
         assert!((1..=4).contains(&cols), "1..=4 columns");
-        assert_eq!(cache.ctx % 256, 0);
-        assert_eq!(
-            cache.spec_hot(),
-            self.hot,
-            "kernels built for another ring size"
-        );
-        let blocks = cache.ctx / 4;
+        assert_eq!(seqs.iter().map(|q| q.cols).sum::<u32>(), cols);
+        let ctx = seqs[0].cache.ctx;
+        for q in seqs {
+            // the columns' score arrays lie `ctx / 4` floats apart in the scratch
+            assert_eq!(q.cache.ctx, ctx, "caches of one size");
+            assert_eq!(q.cache.ctx % 256, 0);
+            assert_eq!(
+                q.cache.spec_hot(),
+                self.hot,
+                "kernels built for another ring size"
+            );
+        }
+        let blocks = ctx / 4;
         let proj = |r: &mut Recorder<'_>, m: &Mat, rows: u32, y: u64| {
             mv.record_batch(
                 r,
@@ -73,75 +108,110 @@ impl AttnKernels {
         proj(r, &w.ik, 128, s.ikf);
         proj(r, &w.iq, 512, s.iqf);
         r.barrier();
-        r.dispatch(
-            self.prep_k(cache.q8),
-            [23, cols, 1],
-            &PrepArgs {
-                step: step + STEP_POS,
-                qf: s.qf,
-                kf: s.kf,
-                vf: s.vf,
-                ikf: s.ikf,
-                iqf: s.iqf,
-                qn: w.q_norm,
-                kn: w.k_norm,
-                iqn: w.iq_norm,
-                ikn: w.ik_norm,
-                q: s.q,
-                iq: s.iq,
-                kc: cache.k(),
-                vc: cache.v(),
-                ring: cache.ring(),
-                pooled: cache.pooled(),
-                eps,
-                rope_scale,
-                mpos: self.mpos,
-            },
-        );
+        // the sequences' dispatches of one stage touch disjoint memory: no barrier between them
+        for q in seqs {
+            let (c0, cache) = (q.c0 as u64, q.cache);
+            r.dispatch(
+                self.prep_k(cache.q8),
+                [23, q.cols, 1],
+                &PrepArgs {
+                    step: q.step + STEP_POS,
+                    qf: s.qf + c0 * 8192 * 4,
+                    kf: s.kf + c0 * 512 * 4,
+                    vf: s.vf + c0 * 512 * 4,
+                    ikf: s.ikf + c0 * 128 * 4,
+                    iqf: s.iqf + c0 * 512 * 4,
+                    qn: w.q_norm,
+                    kn: w.k_norm,
+                    iqn: w.iq_norm,
+                    ikn: w.ik_norm,
+                    q: s.q + c0 * 4096 * 4,
+                    iq: s.iq + c0 * 512 * 4,
+                    kc: cache.k(),
+                    vc: cache.v(),
+                    ring: cache.ring(),
+                    pooled: cache.pooled(),
+                    eps,
+                    rope_scale,
+                    mpos: q.mpos,
+                },
+            );
+        }
         r.barrier();
         let scan = if self.shallow() {
             blocks.min(32768)
         } else {
             blocks
         };
-        let (iq, sc) = (s.iq, s.score);
-        let st = step + STEP_POS;
-        self.record_score_grid(
-            r,
-            st,
-            iq,
-            cache.pooled(),
-            sc,
-            blocks,
-            scan,
-            cols,
-            self.win_score || (self.win_deep && self.hot != 0 && !self.shallow()),
-        );
+        // a sequence's selection: `TOP_BLOCKS + 4` words per column
+        let sel_at = |c0: u64| c0 * (TOP_BLOCKS as u64 + 4) * 4;
+        let score_at = |c0: u64| c0 * blocks as u64 * 4;
+        for q in seqs {
+            let c0 = q.c0 as u64;
+            self.record_score_grid(
+                r,
+                q.step + STEP_POS,
+                s.iq + c0 * 512 * 4,
+                q.cache.pooled(),
+                s.score + score_at(c0),
+                blocks,
+                scan,
+                q.cols,
+                self.win_score || (self.win_deep && self.hot != 0 && !self.shallow()),
+            );
+        }
         r.barrier();
-        self.record_topk_tier(r, step + STEP_POS, s.score, s.sel, s.nsel(), blocks, cols);
+        if let [q] = seqs {
+            self.record_topk_tier(r, q.step + STEP_POS, s.score, s.sel, s.nsel(), blocks, cols);
+        } else {
+            // the sliced top-k has a barrier of its own: one sequence after the other
+            for (i, q) in seqs.iter().enumerate() {
+                let c0 = q.c0 as u64;
+                if i > 0 && !self.shallow() && !(self.hot != 0 && self.topk_one) && blocks > 32768 {
+                    r.barrier();
+                }
+                self.record_topk_tier(
+                    r,
+                    q.step + STEP_POS,
+                    s.score + score_at(c0),
+                    s.sel + sel_at(c0),
+                    s.nsel() + sel_at(c0),
+                    blocks,
+                    q.cols,
+                );
+            }
+        }
         r.barrier();
         // slot cache (TODO T3): the selected cold blocks get their slots before they are read
-        let deep_slots = cache.slots != 0 && !self.shallow();
-        if deep_slots {
-            self.record_promote(r, st, s.sel, s.nsel(), cache, cols);
+        let deep_slots = |cache: &AttnCache| cache.slots != 0 && !self.shallow();
+        if seqs.iter().any(|q| deep_slots(q.cache)) {
+            for q in seqs {
+                let c0 = q.c0 as u64;
+                let (st, sel, nsel) =
+                    (q.step + STEP_POS, s.sel + sel_at(c0), s.nsel() + sel_at(c0));
+                self.record_promote(r, st, sel, nsel, q.cache, q.cols);
+            }
             r.barrier();
         }
-        self.record_sparse_at(
-            r,
-            st,
-            s.sel,
-            s.nsel(),
-            s.q,
-            (cache.k(), cache.v(), cache.q8),
-            (cache.hk(), cache.hv()),
-            if deep_slots {
-                cache.slot_args()
-            } else {
-                (0, 0, 0)
-            },
-            s.part,
-            cols,
-        );
+        for q in seqs {
+            let (c0, cache) = (q.c0 as u64, q.cache);
+            self.record_sparse_at(
+                r,
+                q.step + STEP_POS,
+                s.sel + sel_at(c0),
+                s.nsel() + sel_at(c0),
+                s.q + c0 * 4096 * 4,
+                (cache.k(), cache.v(), cache.q8),
+                (cache.hk(), cache.hv()),
+                if deep_slots(cache) {
+                    cache.slot_args()
+                } else {
+                    (0, 0, 0)
+                },
+                s.part + c0 * 16 * N_CHUNKS as u64 * PART_FLOATS * 4,
+                q.cols,
+            );
+        }
         r.barrier();
         self.record_combine(r, s.part, s.qf, s.o, cols);
         r.barrier();
@@ -156,4 +226,17 @@ impl AttnKernels {
             &Batch::cols(cols, 4096, 2048),
         );
     }
+}
+
+/// One sequence's share of a verify window (TODO MA1, [`AttnKernels::record_cols_seqs`]): its cache,
+/// its step header (word 0 = the position of its first column) and its columns `c0 .. c0 + cols` of
+/// the window scratch.
+#[derive(Clone, Copy)]
+pub struct AttnSeq<'a> {
+    pub cache: &'a AttnCache,
+    pub step: u64,
+    pub c0: u32,
+    pub cols: u32,
+    /// Its M-RoPE table ([`AttnKernels::mpos`]; 0 for the text forms).
+    pub mpos: u64,
 }

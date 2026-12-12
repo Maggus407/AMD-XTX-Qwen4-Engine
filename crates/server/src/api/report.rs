@@ -2,6 +2,56 @@
 
 use super::*;
 
+fn cache_event(e: &engine::spec::CacheEvent) -> Value {
+    use engine::spec::{CacheEvent, ParkOutcome};
+    match e {
+        CacheEvent::Park(p) => {
+            let result = match p.outcome {
+                ParkOutcome::Skipped => "skipped",
+                ParkOutcome::Refused => "refused",
+                ParkOutcome::Parked => "parked",
+            };
+            json!({
+                "kind": "park", "result": result, "reason": p.reason,
+                "tokens": p.tokens, "handed": p.handed, "requested_bytes": p.requested_bytes,
+                "before_bytes": p.before_bytes, "budget_bytes": p.budget_bytes,
+                "changed_existing": p.changed_existing, "thinned_n": p.thinned,
+            })
+        }
+        CacheEvent::Evict {
+            tokens,
+            handed,
+            reason,
+        } => json!({
+            "kind": "evict", "tokens": tokens, "handed": handed, "reason": reason,
+        }),
+        CacheEvent::Restore {
+            tokens,
+            handed,
+            reused,
+            retained,
+            branch,
+        } => json!({
+            "kind": "restore", "tokens": tokens, "handed": handed, "reused": reused,
+            "retained": retained, "branch": branch,
+        }),
+    }
+}
+
+fn cache_memory(m: engine::spec::CacheMemory) -> Value {
+    let b = m.buffers;
+    json!({
+        "budget_bytes": b.budget_bytes, "total_bytes": b.total_bytes, "peak_bytes": b.peak_bytes,
+        "resident_kv_bytes": b.resident_kv_bytes, "spare_kv_bytes": b.spare_kv_bytes,
+        "active_checkpoint_bytes": b.active_checkpoint_bytes,
+        "free_checkpoint_bytes": b.free_checkpoint_bytes,
+        "parked_payload_bytes": m.parked_payload_bytes, "parked_plane_bytes": m.parked_plane_bytes,
+        "parked_token_bytes": m.parked_token_bytes,
+        "shelf_bytes": m.parked_payload_bytes + m.parked_token_bytes,
+        "reclaimed_bytes": b.reclaimed_bytes, "refusals": b.refusals,
+    })
+}
+
 pub(super) fn timings(s: &GenStats) -> Value {
     let per = |n: usize, secs: f64| {
         let (ms, n) = (secs * 1e3, n as f64);
@@ -13,7 +63,7 @@ pub(super) fn timings(s: &GenStats) -> Value {
     };
     let (pm, ppt, pps) = per(s.prompt_n, s.prompt_s);
     let (gm, gpt, gps) = per(s.predicted_n, s.predicted_s);
-    json!({
+    let mut fields = json!({
         "cache_n": s.cache_n,
         "prefix_n": s.prefix_n,
         "prompt_n": s.prompt_n,
@@ -33,6 +83,9 @@ pub(super) fn timings(s: &GenStats) -> Value {
         "parked": s.parked,
         "unparked": s.unparked,
         "swap_ms": s.swap_s * 1e3,
+        "park_refused": s.session.park_refused,
+        "evicted_n": s.session.evicted_n,
+        "thinned_n": s.session.thinned_n,
         "resume": (!s.session.resume.is_empty()).then_some(s.session.resume),
         "ckpt_n": s.session.ckpt_n,
         "ckpt_ms": s.session.ckpt_s * 1e3,
@@ -45,7 +98,11 @@ pub(super) fn timings(s: &GenStats) -> Value {
             "suffix_join": s.session.pre_join_s * 1e3,
         },
         "slot_promotions": s.session.slot_promotions.map(|[t, m]| json!({"trunk": t, "mtp": m})),
+        "seq": s.session.seq,
+        "switched": s.session.switched,
+        "switch_ms": s.session.switch_s * 1e3,
         "load_ms": s.load_s * 1e3,
+        "queue_ms": s.queue_s * 1e3,
         "ttft_ms": s.first_s * 1e3,
         "total_ms": s.total_s * 1e3,
         "rounds": s.round_ms.len(),
@@ -56,7 +113,10 @@ pub(super) fn timings(s: &GenStats) -> Value {
                 .map(|&(k, us)| (k.to_string(), json!((10.0 * us).round() / 10.0)))
                 .collect::<serde_json::Map<_, _>>()
         }),
-    })
+    });
+    fields["cache_memory"] = s.session.cache_memory.map_or(Value::Null, cache_memory);
+    fields["cache_events"] = Value::Array(s.session.cache_events.iter().map(cache_event).collect());
+    fields
 }
 
 /// min / p10 / median / p90 / max, linear between the closest ranks (numpy's default; the same
@@ -148,10 +208,39 @@ pub(super) fn call_parts_json(id: &str, n: &mut usize, parts: Vec<CallPart>) -> 
     Value::Array(frags)
 }
 
+impl Metrics {
+    /// An abandoned job is an engine failure. A client dropping a queued
+    /// request or cutting a stream short is counted separately.
+    pub(super) fn complete(&self, stats: Option<&GenStats>, disconnected: bool) {
+        if let Some(stats) = stats {
+            if disconnected {
+                self.disconnected.fetch_add(1, Ordering::Relaxed);
+            }
+            self.prompt_tokens
+                .fetch_add(stats.prompt_n as u64, Ordering::Relaxed);
+            self.cached_tokens
+                .fetch_add(stats.cache_n as u64, Ordering::Relaxed);
+            self.predicted_tokens
+                .fetch_add(stats.predicted_n as u64, Ordering::Relaxed);
+            self.prompt_us
+                .fetch_add((stats.prompt_s * 1e6) as u64, Ordering::Relaxed);
+            self.predicted_us
+                .fetch_add((stats.predicted_s * 1e6) as u64, Ordering::Relaxed);
+            self.drafted
+                .fetch_add(stats.draft_n as u64, Ordering::Relaxed);
+            self.accepted
+                .fetch_add(stats.draft_n_accepted as u64, Ordering::Relaxed);
+        } else {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(super) async fn metrics(State(app): State<Arc<App>>) -> String {
     let m = &app.metrics;
     let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    let rows: [(&str, &str, &str, f64); 11] = [
+    let rows = [
         (
             "requests_total",
             "counter",
@@ -163,6 +252,12 @@ pub(super) async fn metrics(State(app): State<Arc<App>>) -> String {
             "counter",
             "Requests that ended in an engine error.",
             g(&m.failures) as f64,
+        ),
+        (
+            "requests_disconnected_total",
+            "counter",
+            "Clients gone at job completion, excluding engine failures.",
+            g(&m.disconnected) as f64,
         ),
         (
             "requests_pending",
@@ -226,4 +321,63 @@ pub(super) async fn metrics(State(app): State<Arc<App>>) -> String {
         );
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::spec::{CacheEvent, CacheMemory, ParkAttempt, ParkOutcome};
+
+    #[test]
+    fn report_parking_reasons_victims_and_consumed_branches() {
+        let mut g = GenStats::default();
+        g.session.cache_events = vec![
+            CacheEvent::Park(ParkAttempt {
+                outcome: ParkOutcome::Refused,
+                reason: "host_cache_budget",
+                tokens: 9000,
+                handed: true,
+                requested_bytes: 4096,
+                before_bytes: 3072,
+                budget_bytes: 8192,
+                ..Default::default()
+            }),
+            CacheEvent::Restore {
+                tokens: 5000,
+                handed: true,
+                reused: 2048,
+                retained: false,
+                branch: true,
+            },
+            CacheEvent::Evict {
+                tokens: 3100,
+                handed: false,
+                reason: "shelf_count",
+            },
+        ];
+        g.session.cache_memory = Some(CacheMemory {
+            parked_payload_bytes: 3000,
+            parked_token_bytes: 72,
+            buffers: engine::decode::HostCacheMemory {
+                budget_bytes: Some(4096),
+                total_bytes: 3000,
+                peak_bytes: 4000,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let t = timings(&g);
+        let events = &t["cache_events"];
+        assert_eq!(events[0]["reason"], "host_cache_budget");
+        assert_eq!(events[0]["result"], "refused");
+        assert_eq!(events[0]["changed_existing"], false);
+        assert_eq!(events[1]["kind"], "restore");
+        assert_eq!(events[1]["branch"], true);
+        assert_eq!(events[1]["retained"], false);
+        assert_eq!(events[2]["tokens"], 3100);
+        let m = &t["cache_memory"];
+        assert_eq!(m["shelf_bytes"], 3072);
+        assert_eq!(m["total_bytes"], 3000);
+        assert_eq!(m["budget_bytes"], 4096);
+    }
 }

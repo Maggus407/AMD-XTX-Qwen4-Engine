@@ -13,6 +13,14 @@
 //!    second conversation on the same system part starts there; a prompt without tools gets no such
 //!    point behind the template's own 13-token system block (TODO TT1).
 //!
+//! 7. `two_agents_alternate` — two conversations that take turns and grow to 49K tokens each never
+//!    start below their own last prompt (TODO MA5: with 24 checkpoints each they passed the shelf's
+//!    byte budget at 47K + 54K and one of them was read again at every turn).
+//!
+//! 8. `two_resident` — a decoder with two resident sequences (TODO MA2): two conversations in turn
+//!    switch without a park or a copy, and a seeded mix of appends, retries, edits, stops, cancels and
+//!    a third conversation gives every request the logits and tokens of its conversation alone.
+//!
 //! Q8_0 cells at 65536 (the served format; `KV_Q8=0` for F16), `KV_HOT=4096 KV_SLOTS=2048` for the
 //! tiered cache. One test per process:
 //! `cargo test -p engine --release --test session_edge <name> -- --ignored --exact --nocapture`
@@ -103,6 +111,26 @@ impl Rig {
         n: usize,
         park: usize,
     ) -> Generated {
+        self.go_until(dec, sess, ids, images, n, park, None)
+    }
+
+    /// [`Rig::go`] that ends the generation after the round in which `stop` tokens are reached.
+    #[allow(clippy::too_many_arguments)]
+    fn go_until(
+        &self,
+        dec: &mut Decoder,
+        sess: &mut Session,
+        ids: &[u32],
+        images: &[ImageCells],
+        n: usize,
+        park: usize,
+        stop: Option<usize>,
+    ) -> Generated {
+        let mut seen = 0;
+        let mut on = |t: &[u32]| {
+            seen += t.len();
+            stop.is_none_or(|s| seen < s)
+        };
         generate_in(
             &self.w,
             dec,
@@ -123,7 +151,7 @@ impl Rig {
                 ckpt_every: self.every.load(Ordering::Relaxed),
                 ckpt_gen: 0,
                 park,
-                on_tokens: None,
+                on_tokens: Some(&mut on),
                 cancel: Some(&self.cancel),
                 round_log: false,
             },
@@ -264,6 +292,15 @@ fn parked_branch() {
     dw.free(&g);
     assert!(c1.stats.parked && b1.stats.unparked);
     assert_eq!(b1.stats.reused, 4096);
+    assert!(matches!(
+        b1.stats.cache_events.last(),
+        Some(engine::spec::CacheEvent::Restore {
+            retained: true,
+            branch: true,
+            reused: 4096,
+            ..
+        })
+    ));
     assert_eq!((sb, sb2), ((0, true), (0, true)), "the branch");
     assert_eq!(sa, (0, true), "the conversation that was parked");
     assert_eq!(a2.stats.reused, n, "the parked conversation lost its rest");
@@ -467,9 +504,33 @@ fn park_refused() {
     r.go(&mut dec, &mut sess, &pa, &[], 8, 1);
     let d1 = r.go(&mut dec, &mut sess, &pd, &[], 8, 1);
     assert!(d1.stats.parked && sess.parked() == 1, "A parked");
-    dec.set_park_keep(u64::MAX / 2);
+    // Neither an impossible payload nor host pressure after planning may cost
+    // A a single checkpoint. A cold refusal must leave D's slots intact too.
+    let before = (sess.parked_bytes(), dec.checkpoints());
+    sess.set_park_budget(1);
+    assert_eq!(
+        sess.park_live(&mut dec, 1).unwrap(),
+        engine::spec::ParkOutcome::Refused
+    );
+    assert_eq!((sess.parked_bytes(), dec.checkpoints()), before);
+    sess.set_park_budget(before.0 + (64 << 20));
+    dec.set_park_keep(u64::MAX);
+    assert_eq!(
+        sess.park_live(&mut dec, 2).unwrap(),
+        engine::spec::ParkOutcome::Refused
+    );
+    assert_eq!((sess.parked_bytes(), dec.checkpoints()), before);
     let c1 = r.go(&mut dec, &mut sess, &pc, &[], 8, 1);
     let left = sess.parked();
+    assert!(c1.stats.park_refused);
+    assert!(
+        matches!(c1.stats.cache_events.as_slice(), [engine::spec::CacheEvent::Park(p)]
+        if p.reason == "host_budget" && !p.changed_existing && p.before_bytes == before.0
+            && p.requested_bytes > 0)
+    );
+    assert_eq!((c1.stats.evicted, c1.stats.thinned), (0, 0));
+    assert_eq!(sess.parked_bytes(), before.0);
+    sess.set_park_budget(Config::PARK_BUDGET);
     dec.set_park_keep(4 << 30);
     let a2 = r.go(&mut dec, &mut sess, &pa, &[], 8, 1);
     sess.destroy(&mut dec);
@@ -698,4 +759,383 @@ fn header_points() {
     assert_eq!(sb, (0, true), "the second conversation");
     assert!(m3[0] < 64 && !held3.iter().any(|&c| (c as usize) < 64));
     assert_eq!(sc, (0, true), "the prompt without a header");
+}
+
+/// TODO MA5. Two agents on one engine: A and B take turns, each prompt 4K tokens more of its text and
+/// a question.
+/// Every turn must start within two chunks of where that conversation's last prompt left its text, and
+/// the last turn of each must give a fresh run's tokens (the logits' bits are printed: chunk ends are
+/// the same in both).
+#[test]
+#[ignore = "needs the GPU"]
+fn two_agents_alternate() {
+    let r = Rig::new();
+    let long: Vec<char> = gguf::locate::prompt("long128k.txt").chars().collect();
+    let text = |from: usize| long[from..from + 225_000].iter().collect::<String>();
+    let full = [r.chat(&text(0)), r.chat(&text(224_000))];
+    let lens: Vec<usize> = (2..=12).map(|t| 4096 * t).collect();
+    assert!(
+        full.iter().all(|f| f.len() > 49_152 + 512),
+        "{:?}",
+        full.map(|f| f.len())
+    );
+    // A turn's prompt: the conversation's text so far and a question. The next one leaves it where
+    // the question starts, at a multiple of the chunk length: every chunk of every turn ends where a
+    // fresh run's chunks end, so the fresh run is the bit-exact reference.
+    let ask = r.ask("Which function above is called most often? One word.");
+    let prompt = |f: &[u32], len: usize| [&f[..len], &ask[..]].concat();
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &r.w.model, 1 << 30).unwrap();
+    let mut dec = r.decoder(&g, &dw, false);
+    let mut sess = Session::default();
+    let mut rows = Vec::new();
+    let mut last = Vec::new();
+    for (t, &len) in lens.iter().enumerate() {
+        for (q, f) in full.iter().enumerate() {
+            let out = r.go(&mut dec, &mut sess, &prompt(f, len), &[], 8, 3);
+            let s = &out.stats;
+            // the checkpoint where the last prompt's text ended may have made room: one before it
+            let want = if t == 0 { 0 } else { lens[t - 1] - 2048 };
+            println!(
+                "two_agents_alternate: {} turn {t:>2} prompt {len:>5} reused {:>5} (want >= {want:>5}) {:<10} parked {:<5} unparked {:<5} \
+                 refused {:<5} evicted {} thinned {:>2} swap {:>5.1} ms, shelf {} MiB",
+                ["A", "B"][q],
+                s.reused,
+                s.resume.as_str(),
+                s.parked,
+                s.unparked,
+                s.park_refused,
+                s.evicted,
+                s.thinned,
+                1e3 * s.swap_s,
+                sess.parked_bytes() >> 20
+            );
+            rows.push((s.reused >= want, s.park_refused, s.evicted));
+            if t + 1 == lens.len() {
+                last.push(out);
+            }
+        }
+    }
+    sess.destroy(&mut dec);
+    let len = *lens.last().unwrap();
+    let fresh: Vec<Generated> = (full.iter())
+        .map(|f| {
+            r.go(
+                &mut dec,
+                &mut Session::default(),
+                &prompt(f, len),
+                &[],
+                8,
+                0,
+            )
+        })
+        .collect();
+    let eq: Vec<((usize, bool), f64)> = (last.iter().zip(&fresh))
+        .map(|(a, b)| (same(a, b), distance(a, b).0))
+        .collect();
+    println!(
+        "two_agents_alternate: the last turns against fresh runs ((logits differing, tokens equal), first-token KL): {eq:?}"
+    );
+    dec.destroy();
+    dw.free(&g);
+    assert!(
+        rows.iter().all(|r| r.0),
+        "a turn started below its conversation's last prompt"
+    );
+    assert!(
+        rows.iter().all(|r| !r.1 && r.2 == 0),
+        "a park was refused or a conversation released"
+    );
+    assert!(eq.iter().all(|e| e.0.1 && e.1 < 1e-3), "{eq:?}");
+}
+
+/// One request of a scripted conversation (`two_resident`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    /// The history so far, the last answer and a new turn.
+    Append,
+    /// The last prompt again.
+    Retry,
+    /// The last turn replaced by another: back to the prompt before it.
+    Edit,
+    /// An append whose generation the client ends after 3 tokens.
+    Stop,
+    /// An append the client gives up before anything of it is decoded.
+    Cancel,
+}
+
+/// A conversation as the client holds it: the prompts sent and what came back.
+struct Talk {
+    /// Its text, in pieces of about 900 tokens: turn `k` asks about piece `k`. (Below 1,024: a
+    /// replaced turn then costs its sequence less than a park is worth, so the edit stays in it.)
+    pieces: Vec<String>,
+    next: usize,
+    prompts: Vec<Vec<u32>>,
+    outs: Vec<Vec<u32>>,
+    /// Its first prompt starts with these tokens (another conversation's first prompt) instead of
+    /// the template's: it branches off that conversation.
+    stem: Option<Vec<u32>>,
+}
+
+impl Talk {
+    fn new(text: &[char], from: usize) -> Talk {
+        let pieces = (0..40)
+            .map(|k| {
+                text[from + 2800 * k..from + 2800 * (k + 1)]
+                    .iter()
+                    .collect()
+            })
+            .collect();
+        Talk {
+            pieces,
+            next: 0,
+            prompts: Vec::new(),
+            outs: Vec::new(),
+            stem: None,
+        }
+    }
+
+    /// The op that can be done now in place of `op` (a conversation starts with an append).
+    fn can(&self, op: Op) -> Op {
+        match (op, self.prompts.len()) {
+            (_, 0) => Op::Append,
+            // long enough: it stays below the 65536 cells of the smallest sequence
+            (_, n) if self.prompts[n - 1].len() > 44_000 => Op::Retry,
+            (Op::Edit, 1) => Op::Retry,
+            // The branch is not edited: its second prompt end lies within 1,024 tokens of the
+            // stem's, where the conversation it branched off is as good a start as its own parked
+            // sequence (`SWAP_MIN`) and it would start earlier than alone.
+            (Op::Edit, _) if self.stem.is_some() => Op::Retry,
+            (op, _) => op,
+        }
+    }
+
+    /// The prompt of `op`.
+    fn prompt(&mut self, r: &Rig, op: Op) -> Vec<u32> {
+        let n = self.prompts.len();
+        let turn = |talk: &mut Talk, base: usize| {
+            let piece = &talk.pieces[talk.next % talk.pieces.len()];
+            talk.next += 1;
+            let mut p = match (base, &talk.stem) {
+                // a first prompt of two pieces: its end lies beyond the 1,024 tokens from which a
+                // start is worth copying
+                (0, None) => {
+                    talk.next += 1;
+                    return r.chat(&[piece.as_str(), talk.pieces[1].as_str()].concat());
+                }
+                (0, Some(stem)) => stem.clone(),
+                _ => talk.prompts[base - 1].clone(),
+            };
+            if base > 0 {
+                p.extend(&talk.outs[base - 1]);
+                p.extend(r.ask(piece));
+            } else {
+                // the branch's first turn: two pieces, so that it ends more than 1,024 tokens
+                // behind the stem and its own sequence is the better start from then on
+                talk.next += 1;
+                p.extend(r.ask(&[piece.as_str(), talk.pieces[1].as_str()].concat()));
+            }
+            p
+        };
+        match op {
+            Op::Retry => self.prompts[n - 1].clone(),
+            Op::Edit => turn(self, n - 1),
+            Op::Append | Op::Stop | Op::Cancel => turn(self, n),
+        }
+    }
+
+    /// Books the answer `out` to `prompt`.
+    fn done(&mut self, op: Op, prompt: Vec<u32>, out: &Generated) {
+        match op {
+            Op::Cancel => return,
+            Op::Retry | Op::Edit => {
+                self.prompts.pop();
+                self.outs.pop();
+            }
+            Op::Append | Op::Stop => {}
+        }
+        self.prompts.push(prompt);
+        self.outs.push(out.tokens.clone());
+    }
+}
+
+/// TODO MA2. A decoder with two resident sequences. (1) A and B take turns over 20 requests, each an
+/// append: no request parks, unparks or copies anything, and from the second turn on each starts at
+/// the end of its conversation. (2) A seeded order (`MA2_SEED`) of appends, retries, edits, early
+/// stops and cancels over A, B and a third conversation C, which starts as a branch of A's first
+/// prompt (its start is copied from A's sequence) and must park one of them. Every request
+/// of both scripts must give the first-token logits (bit for bit) and the tokens of the same requests
+/// of its conversation alone, on the decoder's one sequence; the same number of prompt tokens must
+/// be reused. `MA2_CTX` (131072): the context whose card memory the two share
+/// (`engine::decode::seq_room`).
+#[test]
+#[ignore = "needs the GPU"]
+fn two_resident() {
+    let r = Rig::new();
+    // a checkpoint every four chunks: below the 24 slots at these lengths, so none is given up and
+    // a conversation's checkpoints do not depend on the sequences it lived in
+    r.every.store(4 * pf_max() as usize, Ordering::Relaxed);
+    let long: Vec<char> = gguf::locate::prompt("long250k.txt").chars().collect();
+    let seed: u64 = std::env::var("MA2_SEED").map_or(1, |v| v.parse().unwrap());
+    let total: u32 = std::env::var("MA2_CTX").map_or(131072, |v| v.parse().unwrap());
+    let q8 = !std::env::var("KV_Q8").is_ok_and(|v| v == "0");
+    let (ctx, hot) = engine::decode::seq_room(total, q8, 2);
+    // the scripts: (conversation, op)
+    let turns: Vec<(usize, Op)> = (0..20).map(|i| (i % 2, Op::Append)).collect();
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) % n
+    };
+    let mixed: Vec<(usize, Op)> = (0..44)
+        .map(|i| {
+            // three turns each first: C's branch must not find A's first prompt as all A has, and
+            // A's own prompt ends lie far enough behind the stem that A's sequence, parked, stays
+            // the better start than C's
+            if i < 6 {
+                return (i % 2, Op::Append);
+            }
+            // C comes in at the tenth request, right behind one of A's (B's sequence is then the
+            // one that makes room, and C's start is copied from A's); later one request in five
+            if i == 8 || i == 9 {
+                return (2 * (i - 8), Op::Append);
+            }
+            let q = match rnd(5) {
+                4 if i >= 10 => 2,
+                v => (v % 2) as usize,
+            };
+            let op = match rnd(20) {
+                0..=10 => Op::Append,
+                11..=13 => Op::Retry,
+                14..=16 => Op::Edit,
+                17..=18 => Op::Stop,
+                _ => Op::Cancel,
+            };
+            (q, op)
+        })
+        .collect();
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &r.w.model, 1 << 30).unwrap();
+    let c = &r.w.cfg;
+    let (eps, base) = (c.rms_eps, c.rope_freq_base as f32);
+    // `MA2_VISION=1`: the decoder of a server with image input (a table of positions per sequence)
+    let vis = std::env::var("MA2_VISION").is_ok_and(|v| v == "1");
+    let mut dec = Decoder::with_seqs(&g, &dw, ctx, eps, base, false, q8, hot, vis, 2).unwrap();
+    let rep = dec.memory_report(&dw);
+    for l in rep.lines() {
+        println!("two_resident: {l}");
+    }
+    let class = |c: &str| -> u64 { (rep.rows.iter().filter(|r| r.0 == c).map(|r| r.2)).sum() };
+    assert_eq!(class("K/V caches"), class("K/V caches (other seqs)"));
+    assert_eq!(class("GDN states"), class("GDN states (other seqs)"));
+    println!(
+        "two_resident: 2 sequences of {ctx} cells, {hot} on the card each (of a context of {total}), seed {seed}"
+    );
+    // one request: the op on its conversation through `sess`
+    let run = |dec: &mut Decoder, sess: &mut Session, talk: &mut Talk, op: Op| {
+        let op = talk.can(op);
+        let prompt = talk.prompt(&r, op);
+        r.cancel.store(op == Op::Cancel, Ordering::Relaxed);
+        let stop = (op == Op::Stop).then_some(3);
+        let out = r.go_until(dec, sess, &prompt, &[], 8, 3, stop);
+        r.cancel.store(false, Ordering::Relaxed);
+        let np = prompt.len();
+        if op == Op::Cancel {
+            assert_eq!(out.stats.reused + out.stats.prompt_unread, np);
+        } else {
+            assert_eq!(out.stats.prompt_unread, 0);
+        }
+        talk.done(op, prompt, &out);
+        (op, np, out)
+    };
+    let a_first = Talk::new(&long, 0).prompt(&r, Op::Append);
+    let talks = || {
+        let mut t = [0usize, 280_000, 560_000].map(|from| Talk::new(&long, from));
+        t[2].stem = Some(a_first.clone());
+        t
+    };
+    let mut failed = Vec::new();
+    for (name, script) in [("turns", &turns), ("mixed", &mixed)] {
+        // every conversation alone, on the decoder's one sequence
+        let mut solo: Vec<Option<(Op, usize, Generated)>> = script.iter().map(|_| None).collect();
+        let mut alone = talks();
+        for (q, talk) in alone.iter_mut().enumerate() {
+            let mut sess = Session::default();
+            if talk.stem.is_some() && script.iter().any(|s| s.0 == q) {
+                // what it branches off: A's first request
+                r.go(&mut dec, &mut sess, &a_first, &[], 8, 3);
+            }
+            for (i, &(_, op)) in script.iter().enumerate().filter(|(_, s)| s.0 == q) {
+                solo[i] = Some(run(&mut dec, &mut sess, talk, op));
+            }
+            sess.destroy(&mut dec);
+        }
+        // ... and together
+        let mut sess = Session::for_decoder(&dec);
+        let mut both = talks();
+        let (mut parks, mut forks, mut switches) = (0, 0, 0);
+        for (i, &(q, op)) in script.iter().enumerate() {
+            let (op, np, out) = run(&mut dec, &mut sess, &mut both[q], op);
+            let (sop, snp, sout) = solo[i].as_ref().unwrap();
+            assert_eq!((op, np), (*sop, *snp), "the scripts differ");
+            let (s, a) = (&out.stats, &sout.stats);
+            let eq = match (&out.first_logits, &sout.first_logits) {
+                (Some(_), Some(_)) => same(&out, sout),
+                (None, None) => (0, out.tokens == sout.tokens),
+                _ => (usize::MAX, false),
+            };
+            let kl = match (&out.first_logits, &sout.first_logits) {
+                (Some(_), Some(_)) if eq.0 > 0 => distance(&out, sout).0,
+                _ => 0.0,
+            };
+            parks += s.parked as usize;
+            forks += s.forked as usize;
+            switches += s.switched as usize;
+            println!(
+                "two_resident {name} {i:>2}: {} {:<6} prompt {np:>5} seq {} reused {:>5} (alone {:>5}) {:<10} switch {:>5.2} ms \
+                 parked {:<5} unparked {:<5} fork {:<5} swap {:>5.1} ms, first token {:>6.1} ms (alone {:>6.1}), logits differing {} tokens equal {} KL {kl:.1e}",
+                ["A", "B", "C"][q],
+                format!("{op:?}"),
+                s.seq,
+                s.reused,
+                a.reused,
+                s.resume.as_str(),
+                1e3 * s.switch_s,
+                s.parked,
+                s.unparked,
+                s.forked,
+                1e3 * s.swap_s,
+                1e3 * s.first_s,
+                1e3 * a.first_s,
+                eq.0,
+                eq.1
+            );
+            if eq != (0, true) || s.reused != a.reused {
+                failed.push(format!("{name} {i}: not the conversation alone"));
+            }
+            if name == "turns" {
+                if s.parked || s.unparked || s.forked || s.swap_s != 0.0 {
+                    failed.push(format!("{name} {i}: a park or a copy"));
+                }
+                if i >= 2 && (s.resume.as_str() != "live" || !s.switched) {
+                    failed.push(format!("{name} {i}: not an append after a switch"));
+                }
+            }
+        }
+        println!(
+            "two_resident {name}: {} requests, {switches} switches, {parks} parks, {forks} forks, {} resident, {} parked",
+            script.len(),
+            sess.resident(),
+            sess.parked()
+        );
+        if name == "mixed" && (parks == 0 || forks == 0) {
+            failed.push("mixed: the third conversation parked nobody or copied no start".into());
+        }
+        sess.destroy(&mut dec);
+    }
+    dec.destroy();
+    dw.free(&g);
+    assert!(failed.is_empty(), "{failed:#?}");
 }

@@ -93,6 +93,14 @@ fn main() {
         "f16" => false,
         o => die(format!("--kv {o}: q8 or f16")),
     };
+    // TODO MA2: resident sequences share the card memory of one context
+    opt.seqs = match parsed("--seqs", "1").as_str() {
+        "1" => 1,
+        "2" => 2,
+        o => die(format!("--seqs {o}: 1 or 2")),
+    };
+    let ctx_class = opt.ctx;
+    (opt.ctx, opt.hot) = engine::decode::seq_room(ctx_class, opt.kv_q8, opt.seqs);
     let n: usize = match parsed("--spec", "2").parse() {
         Ok(d) if d <= 3 => d,
         _ => die("--spec: 0 to 3".into()),
@@ -137,6 +145,24 @@ fn main() {
                 .unwrap_or_else(|_| die("--idle-unload: seconds".into())),
         )
     });
+    if let Some(n) = arg("--park") {
+        opt.park = n
+            .parse()
+            .ok()
+            .filter(|n| *n <= 64)
+            .unwrap_or_else(|| die("--park: a number from 0 to 64".into()));
+    }
+    if let Some(gib) = arg("--park-budget") {
+        opt.park_budget = gib
+            .parse::<u64>()
+            .ok()
+            .filter(|g| (1..=1024).contains(g))
+            .unwrap_or_else(|| die("--park-budget: GiB, 1 to 1024".into()))
+            << 30;
+    }
+    let resident = engine::decode::resident_host_bytes(opt.ctx, opt.hot, opt.kv_q8, opt.seqs);
+    opt.host_cache_budget = arg("--host-cache-budget")
+        .map(|gib| args::host_cache_budget(&gib, resident).unwrap_or_else(|e| die(e)));
     opt.preload = a.iter().any(|x| x == "--preload");
     opt.round_log = arg("--round-log").map(std::path::PathBuf::from);
     let format = parsed("--prefill", "f16");
@@ -282,7 +308,10 @@ fn main() {
         "reasoning_budget": app.reasoning_budget,
         "no_tools_note": app.no_tools_note,
         "kv": if opt.kv_q8 { "q8_0" } else { "f16" },
+        "seqs": opt.seqs,
         "host_expert_layers": opt.host_expert_layers,
+        "seq_ctx": opt.ctx,
+        "kv_hot": opt.hot,
         "spec_depth": opt.depth.drafts(),
         "margins": opt.depth.margins(),
         "suffix": opt.suffix.map(|p| p.min_k),
@@ -293,6 +322,10 @@ fn main() {
         "prefill_scratch_bytes": engine::decode::Decoder::prefill_plan_bytes(opt.ctx),
         "prefill_dense_correction": std::env::var("PF_DENSE_CORRECTION").as_deref().unwrap_or("both"),
         "prefill_expert_correction": std::env::var("PF_EXPERT_CORRECTION").as_deref().unwrap_or("both"),
+        "park": opt.park,
+        "park_budget_bytes": opt.park_budget,
+        "host_cache_budget_bytes": opt.host_cache_budget,
+        "resident_host_kv_bytes": resident,
         "idle_unload_s": opt.idle.map(|d| d.as_secs()),
         "round_log": opt.round_log.as_ref().map(|_| true),
         "binary": exe.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()),

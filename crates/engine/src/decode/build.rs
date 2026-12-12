@@ -3,59 +3,12 @@
 use super::*;
 
 impl<'g> Decoder<'g> {
-    /// Allocates all per-sequence memory for `ctx` cells (F16 KV) and records the step.
-    pub fn new(
-        gpu: &'g Gpu,
-        w: &DeviceWeights,
-        ctx: u32,
-        eps: f32,
-        rope_base: f32,
-        timed: bool,
-    ) -> Result<Decoder<'g>> {
-        // Tests: KV_Q8=1 runs any test of the F16 configuration on the Q8_0 cache.
-        let q8 = std::env::var("KV_Q8").is_ok_and(|v| v == "1");
-        Self::with_kv(gpu, w, ctx, eps, rope_base, timed, q8)
-    }
-
-    /// [`Decoder::new`] with the K/V cache format: `kv_q8` = Q8_0 cells (544 B per cell and layer
-    /// instead of 1,024; a number-format change against the F16 parity configuration, TODO A8).
-    pub fn with_kv(
-        gpu: &'g Gpu,
-        w: &DeviceWeights,
-        ctx: u32,
-        eps: f32,
-        rope_base: f32,
-        timed: bool,
-        kv_q8: bool,
-    ) -> Result<Decoder<'g>> {
-        let hot = crate::attn::kv_hot(ctx, kv_q8);
-        Self::with_tier(gpu, w, ctx, eps, rope_base, timed, kv_q8, hot)
-    }
-
-    /// [`Decoder::with_kv`] with the cells per K/V plane on the card: `hot` = `ctx` keeps every cell
-    /// there; less makes the planes rings of `hot` cells with the whole history in host memory (TODO T2;
-    /// [`crate::attn::kv_hot`] is the default).
+    /// [`Decoder::with_vision`] with `seqs` resident sequences (TODO MA2, `decode/seat.rs`): each has
+    /// `ctx` cells with `hot` of them on the card ([`crate::attn::seq_room`] shares out what one
+    /// sequence has), and the decoder works on one at a time ([`Decoder::seq_switch`]). 1 = the
+    /// decoder as it always was.
     #[allow(clippy::too_many_arguments)]
-    pub fn with_tier(
-        gpu: &'g Gpu,
-        w: &DeviceWeights,
-        ctx: u32,
-        eps: f32,
-        rope_base: f32,
-        timed: bool,
-        kv_q8: bool,
-        hot: u32,
-    ) -> Result<Decoder<'g>> {
-        Self::with_vision(gpu, w, ctx, eps, rope_base, timed, kv_q8, hot, false)
-    }
-
-    /// [`Decoder::with_tier`] for sequences with images (TODO V6): with `vision`, attention rotates by
-    /// the positions set with [`Decoder::set_positions`] (4 MiB of BAR memory at 262144 cells) instead of
-    /// the cell index, and prefill chunks take embedding rows ([`Decoder::prefill_cells`]). A text
-    /// sequence gets the same bits either way; without `vision` the kernels are the ones built before
-    /// vision existed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_vision(
+    pub fn with_seqs(
         gpu: &'g Gpu,
         w: &DeviceWeights,
         ctx: u32,
@@ -65,7 +18,9 @@ impl<'g> Decoder<'g> {
         kv_q8: bool,
         hot: u32,
         vision: bool,
+        seqs: usize,
     ) -> Result<Decoder<'g>> {
+        assert!(seqs >= 1, "resident sequences");
         assert!(
             hot == ctx || (hot < ctx && hot >= crate::attn::HOT_MIN && hot.is_multiple_of(1024)),
             "ring of {hot} cells"
@@ -85,12 +40,12 @@ impl<'g> Decoder<'g> {
         } else {
             None
         };
-        let kv_slots = crate::attn::kv_slots(ctx, hot);
+        let kv_slots = crate::attn::seq_slots(ctx, hot, seqs);
         if hot < ctx {
             attn.set_hot(gpu, hot, kv_slots)?;
             gpu.check_budget(
                 Heap::Host,
-                11 * AttnCache::host_bytes(ctx, kv_q8),
+                resident_host_bytes(ctx, hot, kv_q8, seqs),
                 HOST_KEEP,
             )?;
         }
@@ -324,6 +279,9 @@ impl<'g> Decoder<'g> {
             ctx,
             kv_q8,
             kv_hot: hot,
+            host_cache: HostCacheMemory::new(
+                hosts.iter().map(|b| b.size).sum::<u64>() * seqs as u64,
+            ),
             hosts,
             host_spare: Vec::new(),
             park_keep: HOST_KEEP,
@@ -370,6 +328,13 @@ impl<'g> Decoder<'g> {
             pf_last: (0, 0),
             trace: Default::default(),
             pf_sel: None,
+            split: None,
+            seats: Vec::new(),
+            homes: Vec::new(),
+            seat: 0,
+            pair: None,
+            pair_idle: Vec::new(),
+            step_first: None,
         };
         {
             // greedy parameters for the drafts (llama.cpp drafts with the top-1 candidate)
@@ -384,6 +349,10 @@ impl<'g> Decoder<'g> {
         let wb = &d.wscratch.buffer;
         gpu.once(|r| r.fill(wb, 0, wb.size, 0))?;
         d.reset()?;
+        if let Err(e) = d.seats_alloc(seqs) {
+            d.destroy();
+            return Err(e);
+        }
         Ok(d)
     }
 }

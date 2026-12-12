@@ -21,15 +21,18 @@ use std::time::Instant;
 
 mod chunks;
 use chunks::{Chunks, chunk_min};
-mod generate;
 mod header;
 mod images;
+mod machine;
 pub use images::ImageCells;
 mod resume;
-pub use generate::*;
+mod route;
+pub use machine::*;
 use resume::begin;
 mod timeline;
 pub use timeline::Timeline;
+mod events;
+pub use events::{CacheEvent, CacheMemory, ParkAttempt};
 mod stats;
 pub use stats::*;
 mod depth;
@@ -37,9 +40,10 @@ pub use depth::Depth;
 mod accept;
 pub use accept::{Verdict, column_draws, commit_draws, verdict};
 mod session;
+mod shelf;
 pub mod suffix;
-pub use session::Session;
-use session::{SWAP_MIN, Shelved, checkpoint};
+pub use session::{ParkOutcome, Session};
+use session::{SWAP_MIN, checkpoint};
 use timeline::{Probe, Side};
 
 /// Token ids ranked by frequency in local source code and documentation (`data/draft_vocab.u32`, made by
@@ -80,6 +84,15 @@ fn with_hist(mut p: SampleParams, rnd: f64, seq: &[u32], more: &[u32]) -> Sample
     }
     p.n_hist = n as u32;
     p
+}
+
+fn ple_for(w: &model::Weights, seq: &[u32], cur: u32) -> Vec<f32> {
+    let n = seq.len();
+    let prev = [
+        n.checked_sub(1).map(|i| seq[i]),
+        n.checked_sub(2).map(|i| seq[i]),
+    ];
+    model::ple::embedding(w, &model::ple::rows(&w.cfg, cur, prev))
 }
 
 fn common(a: &[u32], b: &[u32]) -> usize {
@@ -149,6 +162,8 @@ impl Config<'_> {
     pub const CKPT_EVERY: usize = 2048;
     pub const CKPT_GEN: usize = 256;
     pub const PARK: usize = 3;
+    /// Default byte budget for parked conversations, configurable via [`Session::set_park_budget`].
+    pub const PARK_BUDGET: u64 = 4 << 30;
 }
 
 /// Feeds `prompt` from an empty sequence (token by token: there is no prefill path yet) and produces up

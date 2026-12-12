@@ -25,6 +25,8 @@ pub struct Stats {
     pub gpu_s: f64,
     /// Prompt tokens that were not decoded again: the decoder still held their state ([`Session`]).
     pub reused: usize,
+    /// Prompt positions not reached because the request ended before its first prediction.
+    pub prompt_unread: usize,
     /// Prompt tokens shared with the best sequence at hand, live or parked, whether or not a
     /// checkpoint reached that far (TODO TT2): `prefix - reused` were decoded again.
     pub prefix: usize,
@@ -38,6 +40,19 @@ pub struct Stats {
     pub parked: bool,
     pub unparked: bool,
     pub swap_s: f64,
+    /// The live sequence was to be parked and found no room (it is lost); parked sequences released
+    /// for room; checkpoints of parked sequences given up for room (TODO MA5).
+    pub park_refused: bool,
+    pub evicted: usize,
+    pub thinned: usize,
+    pub cache_events: Vec<CacheEvent>,
+    /// Resident sequences (TODO MA2): the one that took the request, whether the decoder changed to
+    /// it for this request and the wall seconds of that; `forked`: the start was copied from another
+    /// resident sequence (its seconds are in `swap_s`).
+    pub seq: usize,
+    pub switched: bool,
+    pub switch_s: f64,
+    pub forked: bool,
     /// Wall seconds of each round (or plain step) of the generation phase, in order (TODO B2): the
     /// per-round latency whose spread the benchmarks report.
     pub round_s: Vec<f32>,
@@ -76,6 +91,8 @@ pub enum Resume {
     Checkpoint,
     /// From a parked sequence, brought back or its prefix copied.
     Parked,
+    /// From the prefix of another resident sequence, copied on the card (TODO MA2).
+    Fork,
 }
 
 impl Resume {
@@ -85,6 +102,7 @@ impl Resume {
             Resume::Live => "live",
             Resume::Checkpoint => "checkpoint",
             Resume::Parked => "parked",
+            Resume::Fork => "fork",
         }
     }
 }

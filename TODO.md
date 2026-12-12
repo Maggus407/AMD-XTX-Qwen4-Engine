@@ -135,7 +135,7 @@ diagnostic mode and a benchmark suite. Checked against the records and the code 
 | Indexer numerics (projections, RoPE, RMSNorm, pooling, top-k) | one `attn_prep` for step, window, prefill and MTP cells (J2, J3: the rotation is contracted, and is not what separates the cache from the oracle); score sums f32, top-k exact with the reference's tie rule (`attn_xp_same_bits`, `attn_wide_same_bits`, to 262,144 blocks). **Open: with `--prefill f16` the indexer query / key projections of every prompt token are single-f16 products (`decode/prefill/attn.rs` `pf_dec` / `pf_mul`), so the haystack's pooled keys are; `pf_attn_score` (split) is "close to `attn_score`, not the same bits"; `pf_attn_pair` rounds queries, cells and softmax weights to f16 with a loose bound as its only test. No test compares the selection with the reference or llama.cpp beyond ≈ 3K tokens** (`attn_vs_reference` 2,600; old 3.10: layer 3 to 9K, residual forced, 6,929 of 6,949 tokens equal); the deep tests are bit-identical self-comparisons or logits | → NR3, NR4 |
 | F16 key cache | the indexer's pooled keys are f16 at every `--kv` (llama.cpp's `-ctk q8_0` stores them Q8_0): already more than the note asks. Main K/V Q8_0 on both; F16 fits at 65536 only (old A8: ≈ 1.1e-2 mean KL) | NR4 at ≤ 60K |
 | MTP on / off, forced rejection, rollback | `spec_equals_plain`, `window_vs_steps`, `cache_append_equals_full`: identical tokens / bits with forced rejections; margins only choose how much is verified | exact by gate; one `--spec 0` row in NR4 |
-| Prefill chunk sizes, needles at chunk borders | `prefill_pad`: any chunking is bit-exact (2,304 tokens); 4,096 and 8,192 do not exist (F8: card memory) | exact by gate at 2.3K; at depth → NR4 |
+| Prefill chunk sizes, needles at chunk borders | Q8 dense pairs + independent sparse queries passed all 2,304 rows across irregular splits on R9700 (KT3). 4,096 and 8,192 exceed card memory (F8) | check quality at depth → NR4 |
 | GDN state over long sequences | `greedy_long_context` (65K against the f64 oracle, argmax); state f32 | no box unless NR3 points there |
 | Top-k budget 768 … 4,096, adaptive budget | `TOP_BLOCKS = 512` is the trained configuration and is in every selection layout; nothing measured | → NR5, only if NR3 shows needles that neither engine selects |
 | Benchmark suite (sizes × depths × kinds × distractors) | G1 / T4 12 of 12, F17 9 / 9 / 8, N5 3 of 3 triple and tail: one haystack, one wording, greedy | → NR1 |
@@ -268,20 +268,381 @@ against speed trade-off comes back as a table before a serving default changes.
   outside the 512 blocks of the layers that carry the answer, on either engine. Single f16 prefill, the
   pair form and the tiered cache stay as served; what NR leaves behind is the suite and the trace, for
   the next change that touches them.
-- [ ] NR6 `host` → `card` An occasional check, not a gate: `--suite gate` on the engine alone in
+- [x] NR6 `host` → `card` An occasional check, not a gate: `--suite gate` on the engine alone in
   `bench/PROTOCOL.md` (`wrong` / `none` fail), and `--test needle`: the forced answer's log-probability of
   three prompts (served form, 131072).
   **Host part done 2026-12-11:** `bench/PROTOCOL.md` "Needle retrieval"; `crates/engine/tests/needle.rs`
   (a constant at 16K / 50 %, 64K / 10 %, 125K / 90 %; by NR3's traces: the digits after the first are
-  first choice and cost < 0.5 nats together, the first digit is among the 8 best). **Open: the test's
-  first run on the card (about a minute) — it compiles and has not run.**
+  first choice and cost < 0.5 nats together, the first digit is among the 8 best). **Passed 2026-12-12** on the R9700 with 2,048-token
+  chunks in 67.72 s. All five digits ranked first at 15,499, 63,498 and 121,971 tokens.
+  The last four cost 0.0002, 0.0001 and 0.0001 nats respectively. See
+  [the test log](bench/results/KT-r9700-20261212/needle.log).
   **Decision 2026-12-11 (user): needle runs are an extra, run now and then — not after every change**
   (NR2 on both engines took 1.5 hours of card time). Neither goes into the checks of a kernel or prefill
   box; a run is offered after a batch of prefill / indexer / K/V changes or before a release.
 
 ---
 
-## XTX kernel tuning and host timing
+## MA — Outside brief of 2026-12-11: several agents at once, a kernel tuner, the host side
+
+The user's task: verify the brief and make one task for each of its three workstreams. The brief (2026-12-11,
+10 pages, not in the repository, written without access to this code) proposes (A) several agent sessions on
+one set of weights with exact shared prefixes and batched rounds, (B) a shader autotuner per kernel family,
+(C) CPU topology, host-memory and transfer work with an optional CPU expert path. Checked the same day
+against the records, the code, the request log and the machine; nothing run on the card, nothing built: the
+boxes below are the tasks, none is started. Do not re-propose the rows marked built, closed or void without a
+new measurement.
+
+| Brief item | What the records, the code and the machine say | Verdict |
+| --- | --- | --- |
+| A1 one set of weights, several sessions | one job at a time, in order (`server/src/worker.rs:3`); the decoder holds one sequence, up to 3 more wait in host memory within 4 GiB plus one handed-over (`spec/session.rs`, `Config::PARK`) | sessions exist, none is resident beside the live one → MA2 |
+| A1 admission formula | the terms, measured: weights 19,222 MiB, caches 1,584 MiB at 131072 (12.7 KB per position), recurrent state and rings 66 MB per sequence (a checkpoint), prefill scratch 340 MiB, 470–657 MiB free. A second sequence on the card comes out of the cache bytes, nothing else is large. `check_budget` refuses before an allocation fails | formula right; no new accounting needed |
+| A2 exact shared prefix, token-id match, checkpoints | built as a copy: longest common token prefix over live and parked sequences (`spec/resume.rs`, TT2 `prefix_n`), `unpark_prefix`, header checkpoints (TT1: a second conversation reuses 8,194 tokens, first token after 343 ms), exact restore (`two_turns`, `slots`, `parked_branch`, `handed_sessions`) | built; stored once it would save 104 MB per sequence on Qwen Code's header → only MA4 |
+| A2 rewrites, cancellation, rejection commit only verified state | DC9, SA1–SA5, L1 / L2, `spec_equals_plain` | built |
+| A3 continuous batching | not built. A window reads the dense weights once for all its columns (`decode/window.rs:6-9`): 5.40 / 6.43 / 7.02 / 8.35 ms at 1 / 2 / 3 / 4 columns (Z1, 4K depth), so ≈ 4.4 ms before the first column and 0.6–1.3 ms per column. Two sequences in one window would share those 4.4 ms | → MA1, MA3 |
+| A3 group rows by expert | measured twice: the shared expert read is 5.5 % slower at 3 columns (K6), +0.1–0.2 ms (K3); every column reads its experts itself | closed; reopen at ≥ 5 columns (C5) |
+| A3 demand | Qwen Code's request log, 2026-12-06 … 12-09: 212 requests, 8 sessions, never two sessions at once; 5 requests waited behind another, all the memory side query of the same session | no workload on record → MA1 makes one |
+| A3 ninfer "661.5 → 1,993.6 tok/s from 1 to 8" | the page as read today gives 1,288.6 / 1,826.2 / 2,754.3 / 4,476.3 (JSONL) and 860.3 / 1,298.5 / 2,051.2 / 3,145.6 (copy-edit) at C = 1 / 2 / 4 / 8 on an RTX 5090: × 1.42–1.51 at two requests. External DFlash2 drafter (K = 7), NVFP4 experts, FP8 K/V, 16,384 context, prefix reuse off; it does not say how rows are batched | the brief's figures are not on the page; × 1.4–1.5 at two is the prior |
+| B1 tuner from templates and specialization constants | `--test mv_shapes` (231 shapes × 1–4 columns), `--test window_ab` (configs interleaved in one process, resolves 5–15 µs), `gemm_forms` (F15), `pack_shape` (F11), `Shapes::from_env`, 83 constants in 34 of 110 kernels, `tools/shaderstats.sh` (VGPRs, spills, shared memory without the card) | built as a workflow (section P's verdict); no single rerun → KT1 |
+| B1 cache winners by device and driver | one card; Mesa 26.3.1 since 2026-12-04, before every sweep, so no winner is stale by a driver change; Mesa main was 0.7–0.9 % slower (L13) | no run-time cache: a default changes by a commit with its gate. The key is recorded in the result file (KT1) |
+| B2 profile first, Amdahl | B8, K1, P2, `window_ab`'s ablation; 3 columns today: routed 1,592 µs, GDN 1,341, attention 1,146, mixers 819, head 533 of 6,694; everything out leaves 105. Kernels that never had a shape knob (`gdn_*_win`, `attn_score`, `attn_topk`, `attn_sparse`'s grid, `moe_route`, sampler) own ≈ 1.0–1.1 ms = 15 % (*est.* from K1 and B8): 10 % off them is 1.5 % of a round | the brief's ≥ 5 % decode gate is out of reach for a shape search; the bar is K6's (0.5 %) → KT2, KT3 |
+| B2 RGA / RGP | RGA needs AMD's own compiler, the code here is ACO's (`shaderstats.sh` with `SHADERSTATS_ASM`, P1); RGP captures are read with `tools/sqtt_read.py walk` | built |
+| C1 topology | 7950X, one NUMA node, two L3 domains (CPUs 0–7 + 16–23, 8–15 + 24–31; sibling of n is n + 16), `amd-pstate-epp` `powersave` / `balance_performance`, idle states of 1 / 18 / 350 µs exit latency, the card's interrupt on CPU 0. One thread owns the GPU and polls the fence without sleeping (`gpu/src/exec.rs:134-140`); it is not pinned (no affinity call in `crates/`) | → HS1 |
+| C1 PLE: page faults, prefetch, overlap, hot-row cache | table locked in RAM (L7, 11.25 GB); decode gather 13–23 µs per round (Q5, closed); prefill gathers the next chunk's rows on a second thread while the GPU runs (`spec/generate.rs:90-95`); host part of a chunk 1.9–2.6 ms of 400–465 (DC1). LoopedQwen's prefetch, as read today, hides "< 160 KB per step" behind layer 0 and gives no timing | hidden already; closed by the brief's own rule |
+| C1 staging ring, transfer queue | `gpu/src/staging.rs`; load on 4 file streams (L13); one compute-only queue by design (the graphics queue stutters the compositor, `research/00`) | built |
+| C1 gate ≥ 10 % TTFT / C2 gate ≥ 5 % round | host is 110–125 µs of a round (B4), since B10 ≈ 65–75, plus ≈ 55 µs that the wait exceeds the GPU's span (27 µs per submission): ≈ 1.5 % of 8 ms. Before the prompt ≤ 0.6 ms (DC2), parse + template + tokenize + queue 3.3–6.4 ms | unreachable on the resident path; HS1 is a 0.5 % box |
+| C2 CPU expert kernels, spill thresholds | every expert is resident at 131072 and 262144; no host path for weights exists (N's B2 row, U) | void |
+| C2 memory hierarchy, park / restore | `PARK_BUDGET`, `check_budget(Heap::Host)`, T5; a switch costs 9–79 ms of swap and a start of 81–169 ms at 128–247K, the first handover 425 ms for 2.9 GiB of new host blocks (DC2, DC10: bar not met for one session). Copy speed against a roof: never measured | → HS2, only if MA1 shows parks on the path |
+
+**Projection behind task A (*est.*, host arithmetic on Z1's and DC2's numbers).** Solo, depth 2: ≈ 2.4–2.5
+tokens per round of ≈ 8.0–8.1 ms = 300–305 tok/s. Two agents, each one committed token and one draft in the
+same 4-column window (`MAX_COLS` stays 4): 2 × 1.8 tokens per 8.35 + 2 × 0.45 + 0.15 ≈ 9.4 ms = **≈ 383 tok/s
+together, ≈ 191 each** — 26–28 % more than serving them in turn, each agent at 64 % of its solo speed. Depth
+2 for both needs 6 columns: a column past the fourth cost 1.9–2.1 ms when C5 measured it (before K6 / K10),
+≈ 331 tok/s on that figure, less than 2 + 2. Unknown until measured: what a window costs when its columns
+belong to two sequences (two K/V caches, two GDN chains).
+
+Card work: one script and one ask per box that has `card`.
+
+**Task A — two agents on one card**
+
+- [x] MA1 `host` → `card` **What two agents cost today, and what a shared window would give.** Nothing
+  below is built before this box has its numbers. **Done 2026-12-11, results below the box's text.**
+  Host: (a) `tools/agent-replay.py --agents N` (block G): N copies of DC2's scripted session with their own
+  seeds and tool results on the same system part, sent at once from N threads, with and without a pause of
+  1–3 s per turn (a tool running); per agent TTFT, wait in the queue, turn time; makespan; parks and their
+  ms. (b) `timings.queue_ms`: the time a job lay in the channel (`GenStats` counts neither the queue nor
+  the load today, `server/src/worker.rs:85-88`). (c) `window_ab AB_SET=ma`, timing only: a 4-column window
+  whose sequence-bound kernels (`gdn_conv_win`, `gdn_delta_win`, `ple_mix_win`, the attention kernels) are
+  recorded as two groups of 2 columns, each with its own state and cache address — the second group on a
+  second set of buffers filled by a copy. The numbers are not checked (columns 2–3 see another history),
+  only the time. (d) Read and write down per window kernel: what binds it to one sequence, with file and
+  line, and whether it takes a first column (`gdn_delta_win` takes state, inputs and outputs as addresses
+  and a column count in its push constants, so two dispatches need no new kernel).
+  Card, one script: block G with 2 and 3 agents on the route's configuration (262144), `AB_SET=ma`.
+  Bar to go on to MA2 / MA3: the split window, with drafts and host, gives ≥ 15 % more tokens per ms for
+  two agents than solo depth-2 rounds in turn. The table goes to the user with the question whether such
+  a workload is wanted — the log has none. Not met: MA2–MA4 closed, the replayer and `queue_ms` stay.
+  **Measured 2026-12-11** (`bench/results/MA1-20261211/`, `run.sh`, tables by `summary.py`; desktop
+  1,064–1,115 MiB, level `high`, 0 kernel amdgpu lines; the first run stopped at `slots_equal_plain`, which
+  the script had started without `KV_SLOTS=2048`, the second went on there).
+  Built: `timings.queue_ms` (`Job::queued`, `GenStats::queue_s`); block G (`tools/replay_agents.py`);
+  `Decoder::split_on` / `window_split` / `accept_split` (`decode/split.rs`, a second sequence as a copy on
+  its own states, stores and caches, header at `STEP_SEQ_B`) over per-sequence forms of the three
+  sequence-bound recorders (`GdnKernels::record_window_seqs`, `PleKernels::record_ple_window_seqs`,
+  `AttnKernels::record_cols_seqs`; one sequence records the dispatches of before). Gates: `window_vs_steps`
+  F16 and `KV_Q8=1`, `tier_equals_plain` (`TIER_Q8_ONLY=1`), `slots_equal_plain`; `window_ab AB_SET=ma`
+  first checks that the second sequence's columns on the same tokens give the first's logits bit for bit
+  (6 splits × 6 windows, commits included) — passed in both processes.
+  (c) GPU µs per window, 65536, Q8_0 cells (the second sequence's F16 caches, 1.4 GiB, found no room),
+  3.2K depth, two processes:
+
+  | columns | one sequence | two sequences | more |
+  | --- | --- | --- | --- |
+  | 2 = 1 + 1 | 6,389 / 6,372 | 6,691 / 6,720 | +315 / +390 |
+  | 3 = 2 + 1 (1 + 2) | 6,943 / 6,962 | 7,251 / 7,277 (7,301 / 7,340) | +299 / +291 (+344 / +364) |
+  | 4 = 2 + 2 (3 + 1) | 8,225 / 8,264 | 8,629 / 8,691 (8,519 / 8,562) | +442 / +427 (+300 / +295) |
+
+  A second sequence costs 0.3–0.44 ms per window (two dispatches of ten sequence-bound kernels in 40
+  layers), 5 % of a 4-column window.
+  (d) What binds a window kernel to one sequence — in every case addresses and one step header, so two
+  dispatches and no new kernel:
+
+  | kernel | bound by | first column |
+  | --- | --- | --- |
+  | `ple_mix_win` (`ple.rs:291`) | conv history `win`, `store`, commit count `step[2]` (`ple_mix_win.comp:36`) | by address, `cols` in the constants |
+  | `gdn_conv_win` (`gdn/record.rs:170`) | conv window in the state, `store.raw`, `step[2]` (`.comp:26`) | by address, `cols` |
+  | `gdn_delta_win` (`gdn/record.rs:190`) | state S, `st_qkv` / `st_ba`, `step[2]` (`.comp:35`) | by address, `cols` |
+  | `gdn_gnorm` (`gdn/record.rs:211`) | only its copy into the store (`.comp:34`) | by address, columns = grid y |
+  | `attn_prep` (`attn/record/cols.rs:114`) | K / V planes, raw-key ring, pooled keys, position `step[0]` (`.comp:95`); workgroup 22 walks all columns of its dispatch (`.comp:127`) | by address, columns = grid y |
+  | `attn_score` / `attn_score_win` (`cols.rs:150`) | pooled keys, `step[0]`; `_win` is built per column count (1 … 4 exist) | by address |
+  | `attn_topk`, sliced forms (`cols.rs:164-172`) | `step[0]` only; the sliced form has a barrier of its own | by address |
+  | `attn_promote`, `attn_sparse` (`cols.rs:191`, `197`) | planes, host planes, slot map, `step[0]` (`attn_sparse.comp:60`, `81`) | by address |
+  | embed, mat-vecs, mixers, router, experts, `attn_combine`, head, sampler | nothing (weights, scratch, per-column parameters) | once over all columns |
+
+  (a) Block G, the route's server (262144), 12 turns per agent to 84–90K tokens, ≤ 128 tokens per reply:
+
+  | agents | makespan s | prompt tokens read | read again | TTFT p50 / p95 s | queue p50 / p95 s | parks / unparks | swap s |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1 | 24.1 | 89,769 | 6 | 1.6 / 2.9 | 0 / 0 | 0 / 0 | 0 |
+  | 2 | 113.9 | 515,139 | 346,404 | 4.2 / 16.5 | 1.8 / 13.2 | 17 / 16 | 1.08 |
+  | 2, pause 1–3 s | 123.5 | 529,403 | 360,995 | 3.5 / 15.8 | 0.4 / 12.2 | 17 / 16 | 1.05 |
+  | 3 | 205.8 | 957,853 | 718,725 | 12.2 / 31.2 | 9.8 / 25.2 | 25 / 26 | 1.41 |
+  | 3, pause 1–3 s | 218.3 | 1,018,555 | 779,307 | 12.4 / 30.6 | 7.1 / 23.1 | 26 / 24 | 1.42 |
+
+  Decode 363–371 tok/s and prefill 4,915–4,996 tok/s in every run. Two agents take 114 s where two solo
+  sessions one after the other take 48: not the switches (19–71 ms each, 1.1 s in all) but one agent's
+  sequence that is no longer parked. From the turn where the two reached 47K + 54K tokens, agent 1's
+  requests report `parked: false`, and every request of agent 0 starts at the system part's checkpoint
+  (`cache_n` 8,194, `resume` checkpoint) and reads 47–82K tokens again. → MA5.
+  **The bar.** Solo rounds on this workload: 3.24 tokens per round of 8.76 ms (2.53 drafts per round, 88 %
+  confirmed — the suffix drafter fills the window on tool calls) = 370 tok/s. Two agents in a 2 + 2
+  window have one draft each: at most 2 × 1.9 tokens per 8.66 + 2 × 0.45 + 0.15 = 9.7 ms ≈ 392 tok/s
+  (*est.*), **+6 %: not met** on agent traffic. On prose at the projection's 2.45 tokens per solo round
+  (306 tok/s) the same window gives 3.6 / 9.7 = 371 tok/s, +21 %. By the box's rule MA3 and MA4 close;
+  MA2's 81–169 ms per switch are 1 % of what MA5 loses. The user's word on the workload is open.
+- [x] MA5 `host` → `card` **Two parked agents lose a sequence at 47K + 54K tokens (found by MA1).** Block G
+  with 2 agents: 346K of 515K prompt tokens are read a second time, 114 s instead of 48; with 3 agents
+  719K of 958K. Not proven why the park is refused; the reading to check first: the shelf's 4 GiB
+  (`PARK_BUDGET`, `spec/session.rs:76`) count each sequence's checkpoints (66 MB each) beside 12.7 KB per
+  position, so two sequences of ≈ 50K with their checkpoints pass it, and `victims` lets the least
+  recently used one go — the other agent's.
+  Host: a line on stderr and `timings` fields for a refused or evicted park (which rule, bytes held and
+  asked); `session_edge two_agents_alternate` — two conversations in turn to 90K each must never start
+  below their own last prompt end. Then by what the log says: checkpoints of a parked sequence thinned to
+  the prompt ends (DC9's three), or a budget by free host memory (`MemAvailable` 52 GiB here) instead of
+  a constant. Card: block G with 2 and 3 agents again.
+  Bar: 2 agents ≤ 2 × the solo makespan + 10 % (≤ 53 s), `reread_n` ≤ 1 % of the prompt tokens, a single
+  session's numbers unchanged, host memory inside the budget's reserve.
+  **Done 2026-12-11** (`bench/results/MA5-20261211/`, 0 kernel amdgpu lines; three earlier starts of the
+  script stopped at the new test's own asserts — text too short, then two bars of mine, `summary-1…3`).
+  The cause was the reading above, one step more exact: `victims` counted the parked sequence that
+  comes back whole — and so leaves the shelf — beside the live one that takes its place: 2.2 + 2.2 GiB
+  (24 checkpoints of 66 MB each beside the cells) > 4 GiB, the park was refused, and that at every turn.
+  Built (`spec/shelf.rs`, split from `session.rs`): the leaving sequence is not counted; while the budget
+  is short, parked sequences give up the checkpoints outside their last prompt ends, the header points
+  and their end (`Decoder::park_thin`, least recently used first, then the live one) before any sequence
+  goes; `timings.park_refused` / `evicted_n` / `thinned_n` and a line on stderr.
+  `session_edge two_agents_alternate` (two conversations in turn to 49K each, 22 turns): every turn starts
+  where its conversation's last text ended, no refusal, nothing released, switches 10–55 ms; the last
+  turns give a fresh run's logits bit for bit. `parked_branch`, `park_refused`, `handed_sessions` pass.
+  (With prompts that end at odd positions the same turns reuse as much but end KL 5e-4 … 1.9e-3 from a
+  fresh run, largest logit difference 1.2 … 2.8, tokens equal — every prompt end is a chunk end a fresh
+  run does not have; prefill is not bit-equal across chunk ends, `header_points`.)
+  Block G, the route's server, against MA1:
+
+  | agents | makespan s (MA1) | prompt tokens read (MA1) | read again | TTFT p50 / p95 s | queue p50 / p95 s | swap s |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 1 | 24.1 (24.1) | 89,769 | 6 | 1.6 / 2.9 | 0 / 0 | 0 |
+  | 2 | **46.0** (113.9) | 168,913 (515,139) | 625 | 3.2 / 4.2 | 1.7 / 2.6 | 1.61 |
+  | 2, pause 1–3 s | 54.5 (123.5) | 168,913 (529,403) | 625 | 2.0 / 4.1 | 0.2 / 2.1 | 1.62 |
+  | 3 | **65.0** (205.8) | 239,576 (957,853) | 946 | 4.5 / 5.9 | 3.3 / 4.5 | 2.39 |
+
+  Bar met: two agents 46.0 s ≤ 53 (2 × solo is 48.3), 0.37 % of the prompt tokens read again, the single
+  session as before (24.14 s, 370 tok/s decode, 4,910 prefill). Prefill with agents 4,620–4,640 tok/s
+  (solo 4,910): the switches' ring refills, not looked into. HS2's condition is met by the numbers —
+  22–34 parks cost 1.6–2.4 s of 46–65 — and its bar (a switch ≥ 20 % sooner) would be worth ≤ 0.7 %.
+- [x] MA2 `host` → `card` **A second resident sequence: a switch without a copy.** `--seqs 2` (default 1 =
+  today's path and bits). Per sequence: the state a checkpoint copies (GDN states, conv windows, PLE
+  history, raw-key rings, sampler history: 66 MB) and half of every attention cache's positions on the
+  card (no VRAM more; on the tiered route each sequence its ring half and one of the two sets of host
+  blocks that exist since T5); its own recordings (step, windows, drafts, prefill — addresses live in the
+  recorded commands, as `rerecord_all` already handles). `spec::Session` per resident sequence; a request
+  goes to the resident sequence with the longest common token prefix, else to the least recently used,
+  which is parked as today. A prompt longer than a sequence's room is refused with today's context error,
+  never shortened. One job at a time still.
+  Tests: `session_edge two_resident` — two conversations in turn over 20 turns: every turn's first logits
+  and tokens bit for bit those of the conversation alone, `parked` false and `swap_ms` 0 throughout; a
+  seeded random order of appends, cut-backs, cancels and a third conversation (which must park) against
+  the solo runs; `memory_report` lists both; `window_vs_steps`, `spec_equals_plain`, `two_turns`, `slots`,
+  `handed_sessions` unchanged at `--seqs 1`.
+  Bar: at `--seqs 1` the same text on 25 / 25 and decode inside the spread; at 2 a switch between two
+  conversations starts like an append (59–68 ms for 61 tokens, DC2) at every depth instead of + 81–169 ms,
+  block G's makespan no worse, device heap free as before.
+  **Done 2026-12-11** (`bench/results/MA2-20261211/`, `run.sh`, tables by `summary.py`; desktop
+  1,060 MiB, level `high`, 0 kernel amdgpu lines; three earlier starts stopped at the new test, `run1/` …
+  `run3/`, see below). Built: `decode/seat.rs` — the decoder's fields describe the sequence it works on,
+  the others wait as a bundle (state blocks, caches, host and slot blocks, vision table, tier
+  bookkeeping with its kernel forms, checkpoints, recordings); `Decoder::seq_switch` settles the one
+  that is left as a checkpoint does and moves the two pieces that live in the shared scratch (PLE
+  history, last hidden row: 328 KB) into its home buffer. `spec/route.rs`: `Session::for_decoder`,
+  `route` before anything else of a request. Server `--seqs 2`; `timings.seq` / `switched` /
+  `switch_ms`, `resume: "fork"`; the memory report has the other sequences' rows.
+  **Room** (`decode::seq_room`): untiered, each sequence has half the cells (131072 → 2 × 65536).
+  At 262144 each keeps 262144 cells in its own host blocks (2 × 2,992 MiB) and the card bytes are
+  shared: rings of 41,984 cells instead of 106,496, 2,048 slots instead of 4,096 — device heap
+  21,369 MiB listed against 21,384, 773 MiB free against 762.
+  **Two departures from the text above.** (1) Routing is "the sequence the request continues, else one
+  it leaves within 1,024 tokens of a checkpoint (a rewritten last turn), else an empty one, else the
+  least recently used" — by longest common prefix a second agent's first request would land on the
+  first agent's sequence (they share the header) and park it, and the second sequence would never be
+  used. (2) `Decoder::seq_fork`: a request that starts elsewhere takes the prefix another resident
+  sequence holds as a copy on the card (cells, pooled keys, that sequence's checkpoint; host block to
+  host block when tiered) — the header reuse of TT1 without a park: 10–11 ms in the test, once per
+  conversation in block G.
+  **Bits.** `session_edge two_resident`, each request against the same requests of its conversation
+  alone on the decoder's one sequence — first-token logits bit for bit, tokens, prompt tokens reused:
+  20 turns of A and B in turn (19 switches, no park, no copy, every turn `live`), then 44 seeded
+  requests (appends, retries, edits, early stops, cancels) over A, B and a third conversation that
+  starts as a branch of A's first prompt (30–34 switches, 9–16 parks, 1 fork). Passed at 2 × 65536
+  (seeds 1, 2), with rings of 4,096 cells and slots (`KV_HOT=4096 KV_SLOTS=2048`), and with the route's
+  rings at 262144 and the vision table. A switch 0.43–0.50 ms (max 0.79). What the three stopped runs
+  found, all in the order of chunks and none in the state: a sequence left behind a window resumed
+  with a prefill chunk where it takes one quiet step alone (`Decoder::step_first`; the same now for a
+  parked sequence that comes back at its end — at `--seqs 1` too: one quiet step more, and the bits of a
+  sequence that never left); the checkpoint a park takes at the sequence's end stayed after the
+  return and a later edit started 8 tokens further than alone (given up on return now); the test's
+  branch sat inside `SWAP_MIN` of the conversation it branched off (test changed, policy as it was).
+  Unchanged at one sequence: `window_vs_steps` (F16, Q8_0), `tier_equals_plain`, `two_turns`, `slots`,
+  `handed_sessions`, `two_agents_alternate` (bit-equal to fresh runs); not run: `spec_equals_plain`
+  (console only).
+  **Bar.** `--seqs 1`, the route's server, copy / long / reason × 5 seeds cold: the same text as
+  `TT-20261211` (the build before MA1) on 15 / 15 — 15, not 25: that run is the text on record —
+  decode 299.9 / 299.9 / 312.3 tok/s against 300.4 / 301.0 / 313.1; `--seqs 2` the same text on 15 / 15,
+  300.0 / 300.2 / 312.0. Two conversations in turn, a turn of 70 new tokens (`switch.py`, 12 turns per
+  depth, time to the first token p50 / max, ms):
+
+  | depth per conversation | `--seqs 1` | of it swap p50 / max | `--seqs 2` | switch |
+  | --- | --- | --- | --- | --- |
+  | 20K | 118.2 / 122.6 | 31.6 / 34.2 | **79.4** / 82.6 | 0.73 |
+  | 60K | 194.8 / 290.1 | 90.3 / 190.2 | **82.0** / 85.8 | 0.82 |
+  | 118K | 142.3 / 165.4 | 12.8 / 41.0 (handed over) | **86.8** / 89.3 | 0.88 |
+
+  No park at `--seqs 2`; the 79–87 ms are the 70 tokens' chunk at that depth (DC2's 59–68 ms were 61
+  tokens; one conversation alone was not run through this driver). Decode in those turns 270 / 268 /
+  246 tok/s against 269 / 277 / 246: the smaller ring costs nothing measurable up to 118K here.
+  Block G on the same build:
+
+  | agents | makespan s, `--seqs 1` → 2 | TTFT p50 / p95 s | parks | swap s | decode tok/s | prefill tok/s |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 1 | 24.40 → 24.74 | 1.56 / 2.97 → 1.61 / 2.98 | 0 | 0 | 369 → 363 | 4,900 → 4,835 |
+  | 2 | 46.13 → **44.83** | 3.20 / 4.25 → 3.12 / 4.16 | 23 → 0 | 1.62 → 0.01 | 371 → 363 | 4,605 → 4,805 |
+  | 2, pause 1–3 s | (MA5: 54.45) → 53.10 | → 1.75 / 3.67 | → 0 | → 0.01 | → 364 | → 4,814 |
+  | 3 | (MA5: 65.03) → 65.27 | → 4.64 / 5.87 | (34) → 34 | (2.39) → 0.85 | → 357 | → 4,687 |
+
+  Met: two agents never park (23 switches of 0.55 ms, one fork), −2.8 % makespan, prefill back at the
+  single session's rate; device heap free as before. The price: one agent alone is 1.4 % slower
+  (decode −1.6 % with a ring of 42K on conversations that end at 90K) and host memory holds 5,984 MiB
+  of K/V history instead of 2,992. Three agents on two sequences park as often as on one (the third
+  takes the least recently used sequence every time) and gain nothing. Open, not built: the route
+  still runs `--seqs 1` (not changed here; Qwen Code's log has never two sessions at once); a branch
+  off a long sequence that is not its last turn (a side query on the main conversation's history)
+  goes to the other sequence and evicts what is there.
+- [x] MA3 `host` → `card` **Rounds of two sequences in one window (2 + 2 columns).** Built 2026-12-11;
+  bar not met (below).
+  (1) `spec::generate_in` becomes a round-stepped machine (`Gen::start`, `Gen::round`) that holds what the
+  loop's locals hold (position, the request's RNG, drafts, chunk plan, statistics, suffix index);
+  `generate_in` is the loop over it — the same bits on every `spec` gate before anything else is added.
+  (2) `Decoder::window2((seq, cols), (seq, cols))` with a recording per column split (1 + 1, 2 + 1, 1 + 2,
+  2 + 2, 3 + 1, 1 + 3): the weight-bound kernels (mat-vecs, mixers, router, shared expert, routed experts,
+  head) once over all columns as today; the sequence-bound ones per sequence over its columns with its
+  addresses and its own commit count; both sequences' draft steps in the submission before it.
+  (3) `engine_worker`: two jobs in decode share rounds at depth 1 each; one job alone runs today's path
+  untouched; a job in prefill alternates its chunks with the other's rounds, chunks capped while it does
+  (a 2,048-token chunk holds the card ≈ 0.45 s; `PF_MAX_TOK` 512 first, measured); a third job waits.
+  Tests: `window2_equals_solo` — for every split, each sequence's logits, written K/V cells and GDN state
+  after the joint window bit for bit those of the same columns run alone; `spec two_agents_equal_solo` —
+  greedy and sampled with a seed per job, forced rejections, one job cancelled mid-round, one ending
+  early, one in prefill: every job's tokens are those of its solo run (acceptance samples the target with
+  the request's RNG, so the depth changes no token); `spec_equals_plain` and `window_vs_steps` unchanged.
+  Bar: block G with 2 agents ≥ 15 % shorter makespan than MA2's serving in turn; a single job the same
+  text on 25 / 25 and no slower than 0.5 %; per-agent p50 / p95 of TTFT and round time in the table; 0
+  kernel amdgpu lines.
+  **Research measurement 2026-12-11 (user: not needed for serving, wanted as research;
+  `bench/results/MA3r-20261211/`, `--test pair_rounds`, 0 kernel amdgpu lines).** Not the serving path:
+  `Decoder::draft_pair` (both sequences' MTP steps in one submission, the second on a copy of the MTP
+  cache) + `window_split`, greedy, fixed depth, no margin gate, no suffix drafter, 65536 Q8_0 cells, 1K
+  prompt + 384 tokens per text, two processes (± 0.5 tok/s). Every arm produced the solo depth-2 tokens.
+
+  | texts | solo d1 / d2 / d3 in turn, tok/s | pair 1 + 1 | pair 2 + 2 | against solo d2 (best solo) |
+  | --- | --- | --- | --- | --- |
+  | copy + long | 278 / 331 / 333 | 291 | 396 | +19.8 % (+19 %) |
+  | reason + novel | 271 / 306 / 293 | 292 | 382 | +25.3 % (+25 %) |
+  | long + long80k | 278 / 326 / 336 | 293 | 400 | +23.0 % (+19 %) |
+
+  A 2 + 2 round takes 9.36–9.50 ms for 3.62–3.74 tokens (solo d2: 7.6–7.8 ms for 2.2–2.8). Together the
+  two get 19–25 % more tokens per second; each of them runs at 58–63 % of its solo speed. Without drafts
+  (1 + 1) the pair is 5–12 % slower than solo d2. Open against serving: the margin gate and the suffix
+  drafter (MA1: 3.24 tokens per solo round on tool calls, where the estimate was ≤ +6 %), sampling,
+  depth. What (1)–(3) above would still have to build is unchanged.
+  **Second run, the same day (`summary-2.txt`): where a 2 + 2 round's 9.4 ms go, and gated columns.**
+  Window 8.60–8.71 ms, both sequences' drafts 0.75–0.77 (0.38 per MTP step), PLE rows 0.01–0.02, the rest
+  ≈ 0.02. A second draft per sequence costs another 0.77 ms: 2 + 2 with two drafted 353–369 tok/s. Gated
+  (a first draft gets its column at a margin ≥ 0.5 or 0.2, a sequence with two sure drafts takes the column
+  the other leaves; 164–204 of ≈ 220 windows stay 2 + 2): 3.62–3.75 tokens per round as before, 356–368
+  tok/s — **the second draft is not paid back; closed.** Within 4 columns the roof is 4 tokens per
+  ≈ 9.4 ms = 425 tok/s, and 2 + 2 is at 3.62–3.74. More needs more agents per window, not more depth:
+  *est.* 4 agents with one draft each in 8 columns ≈ 7.5 tokens per ≈ 15.6 ms ≈ 480 tok/s (C5's column
+  cost past the fourth, 1.9–2.1 ms, would have to come down to the 1.3 of today's fourth).
+  **Built and measured 2026-12-11 on the user's word ("M3 continue")** (`bench/results/MA3-20261211/`,
+  `run.sh`, tables by `summary.py`; desktop 1,074–1,092 MiB, level `high`, 0 kernel amdgpu lines in
+  every run; `summary.txt` in `share-from-first-token/`, `summary-2.txt`, `summary-3.txt` = the three
+  schedules below; `run1/` stopped at an expectation of the new test).
+  (1) `spec/machine.rs` + `machine/`: `Gen::start` / `prompt_step` / `round` (`round_begin`,
+  `round_window`, `round_end`) / `finish`; `generate_in` is the loop over it; hooks (random stream,
+  token callback, tamper) are lent per call. (2) `decode/pair.rs`: `pair_on` / `pair_draft` /
+  `pair_window` / `pair_accept` / `pair_off` over MA2's resident sequences — the second one is used
+  where it waits (its state blocks, caches, commit stores, its PLE history in its home buffer), no copy;
+  both sequences' kernels of a recording take the ring forms unless both are shallow; recordings are
+  kept between pairings. Columns: at most 2 + 2 (one draft each; 3 + 1 is not used). (3)
+  `spec/machine/pair.rs` (`Duo`, `Gen::start_beside`) and `server/src/engine_worker/{jobs,run,held}.rs`:
+  two jobs at once with `--seqs 2`, each with its stream, seed and thinking budget (its second
+  generation included); a third waits; a request with images or `cache_prompt: false` has the card
+  to itself.
+  **Bits.** `--test duo two_agents_equal_solo`: 8 pairs of jobs — greedy, sampled with a seed each,
+  spoiled drafts, one stopped by its callback, one short, a prompt beside rounds, the serving schedule,
+  suffix drafts — every job's tokens and first-token logits (bit for bit) are its own alone: at
+  2 × 65536, with rings of 4,096 cells and slots, with the route's rings. (Not written as specified:
+  `window2_equals_solo` on raw windows; the K/V cells and GDN state are checked only through what
+  the following rounds produce.) On the machine: `two_resident` (2 configurations),
+  `window_vs_steps` (F16, Q8_0), `tier_equals_plain`, `two_turns`, `slots`, `handed_sessions`,
+  `two_agents_alternate` pass; copy / long / reason × 5 seeds cold give `TT-20261211`'s text on 15 / 15
+  at `--seqs 1` and 2 (299.2 / 300.0 / 311.2 tok/s; MA2: 299.9 / 299.9 / 312.3). **Not run:
+  `spec_equals_plain`** (console only) — the loop it tests is the one that was rewritten.
+  **Bar: not met.** Block G, 2 agents, `--seqs 2`, makespan against MA2's serving in turn (44.83 s;
+  `--seqs 1` on this build 46.34 s):
+
+  | schedule | 2 agents | 2 agents, pause 1–3 s | 3 agents | TTFT p50 / p95 s (2 agents) | decode tok/s |
+  | --- | --- | --- | --- | --- | --- |
+  | MA2: in turn | 44.83 | 53.10 | 65.27 | 3.12 / 4.16 | 363 |
+  | the card shared from the first token (prompts chunk by chunk, 12 rounds per chunk) | 46.50 | 61.90 | 65.86 | 2.27 / 4.90 | 96 per job |
+  | first prompt first, an answer below 256 tokens before the prompt behind it | 46.15 | 53.71 | 65.57 | 3.12 / 4.15 | 364 |
+  | … and a second job starts only when the first one's prompt is in (**as built**) | **44.29** | 52.53 | 63.73 | 3.08 / 4.11 | 362 |
+
+  −1.2 % where the bar asks for −15 %: MA1's estimate (≤ +6 % on agent traffic) was the right one.
+  Block G is prompt work (168K prompt tokens in 38–42 s, 3,045 answer tokens in 8.4 s) and its answers
+  already carry 3.2–3.3 tokens per round alone; a shared window gives each job two columns. Sharing
+  the card from the first token made it worse, not better: two requests that overlap both end late
+  (the sum of the request times 82.8 s against 44.7), with pauses the agents fall into step (61.9 s),
+  and a second request that starts beside a prompt finds no header checkpoint yet (7.5K tokens read
+  again). Capped chunks (`DUO_CHUNK=512`) cost prefill speed: 54.98 s. Hence the schedule: of two
+  prompts the first; a short answer before the prompt behind it; from 256 produced tokens on
+  (`Duo::LONG`, `DUO_LONG`) the prompt behind gets a chunk per 12 rounds and the two then share
+  windows.
+  Where it pays — answers long enough to overlap. Two clients at once on warm requests of up to 512
+  tokens (a: copy / long / reason, b: the three qwen workloads, 5 seeds each; the same text as one
+  client on 30 / 30): 42.43 s against 45.14 s for the same 30 requests from one client (**−6.0 %**;
+  shared from the first token −8.0 %, 42.72 / 46.41). In the test, two jobs of 128 tokens that start
+  together: −10 % wall time, prompts included (`pair_rounds` had +19 … +25 % tokens per second on
+  the rounds alone).
+  A single job: block G 24.15–24.33 s at `--seqs 2` (MA2 24.74, `--seqs 1` 24.22), the text as above —
+  inside the 0.5 %. Open: per-agent round times are not in the table (8.9–9.1 ms per round at 3.2–3.3
+  tokens with two agents, 8.8 alone); the second sequence of a pair takes no checkpoint inside its
+  answer while it shares windows; the route still runs `--seqs 1`.
+- [ ] MA4 `host` → `card` Only on MA3's numbers: depth 2 for both (6 columns: `MAX_COLS` and every
+  multi-column kernel, C5) if a 6-column window is measured ≥ 15 % under two 3-column ones; a third
+  resident sequence; the system part stored once (104 MB per sequence on Qwen Code's header) only when a
+  third sequence does not fit otherwise. No build without the measurement that asks for it.
+
+- [x] MA6 **Cache and request lifecycle checks.** See the [audit](research/2026-12-12-multi-agent-cache-audit.md)
+  and [release tests](tools/multiagent/README.md). On the local XTX a third request
+  evicted a 249,978-token parent with one resident slot. With two slots both the
+  parent and a 180,000-token child resumed with one token to decode. Live HTTP
+  bursts drained after 28 disconnects and 18 expected overload responses.
+- [ ] Complete the two-hour soak with one loaded process before promoting two-slot mode.
+  The longest partial run covered 3,752 requests and 761 seconds of active load.
+
+**Task B — the sweeps as one tuner**
 
 - [x] KT1 `host` **`tools/tune.sh`: every sweep in one resumable run, and the map of what has no knob.**
   A manifest (`tools/tune/manifest.tsv`: family, test, environment, adoption rule) over `mv_shapes`,
@@ -304,6 +665,10 @@ against speed trade-off comes back as a table before a serving default changes.
   `high`. Bar, K6's rule: a shape replaces a default when the window is ≥ 0.5 % faster at 3 columns, not
   slower at 1, two processes agree and the bits are the same (`mv_cols`, `window_vs_steps`); prefill: ≥ 1 %
   of a 2,048-token chunk with the same bits (`prefill_pad`). "No default moved" is a result.
+  **R9700 sweep completed 2026-12-12** at automatic clocks. [Results](research/2026-12-12-r9700.md).
+  Of 44 jobs, 40 passed. Four paired Q8 padding checks failed. Five mixer rows, GDN 32×4 and
+  sparse s128x4 together improved all 30 paired decode requests (+4.87–5.02% against the frozen
+  R9700). Prefill was mixed. Keep this experimental. The fixed-clock XTX run remains for release.
 - [ ] KT3 `host` → `card` **Knobs for the kernels that have none**, in KT1's order and only for a kernel
   that owns ≥ 2 % of the window or the chunk (expected first: `gdn_delta_win` 267 µs, `attn_sparse`
   360–378, `attn_score`, `pf_gdn_delta`): threads and rows per workgroup and the wave size as
@@ -314,6 +679,10 @@ against speed trade-off comes back as a table before a serving default changes.
   against 128 in a full chunk. The best setting gained 0.04% across two cloud runs. No change.
   The experimental `independent-prefill` feature passed the Q8 padding cases at irregular
   boundaries and at 2,149. See [measurements](research/2026-12-11-kernel-tuning.md).
+  Q8 update 2026-12-12. A future query moved 78 selected blocks between partial sums
+  at position 2,148. Pair only dense rounds. All nine full split checks passed on R9700.
+  Investigate the increase in mean KL versus single steps (0.0115 → 0.0169 over 128
+  tokens) before release. See [boundary tests](bench/results/Q8-boundary-20261212/README.md).
   Decode update 2026-12-11. All 16 `gdn_delta_win` shapes matched the original.
   At 256×2 the three-column window took 1.68% less time. The cloud server gained
   0.94% on long prompts and lost 0.75% on reasoning. Keep 128×8 as the default.
@@ -341,6 +710,13 @@ against speed trade-off comes back as a table before a serving default changes.
   pipelines did not clear the release gate and was discarded. Added an offline
   `PF_TRACE` reader. Leave the kernel opt-in.
 
+  **R9700 sort trial 2026-12-12.** At 1,024 threads, the expert sort saved 2.09% and 1.82%
+  on 2,048-token chunks. All 32 CPU cases per shape and complete residual bytes matched.
+  Both sorts failed at 2,051 and 2,149 with paired attention and passed with independent
+  attention. Benchmark-only. [Measurements](research/2026-12-12-r9700.md).
+
+**Task C — the host side**
+
 - [x] HS1 `host` → `card` **The ≈ 27 µs per submission.** Candidates: the unpinned polling thread
   migrates; the card's interrupt lands on CPU 0, which may sleep at 18 or 350 µs of exit latency; the
   scheduler's wake-up of the driver's submit thread.
@@ -358,6 +734,19 @@ against speed trade-off comes back as a table before a serving default changes.
   CPU 0 led the stream probe by 0.58 µs. With generation the pooled median round fell
   only 0.031% (7.747 → 7.745 ms), with matched token hashes on all 20 pairs. Keep
   placement benchmark-only. The privileged interrupt and latency tests remain unmeasured.
+- [ ] HS2 `host` → `card` **Park and restore against their roof — only if MA1's block G shows parks on the
+  path.** Bytes per second of the copied park and unpark at 32K / 64K / 100K positions and of the handover,
+  against a plain copy of the same bytes in host memory and against `Staging`'s upload / download rate;
+  the spare host blocks touched at load on the thread that locks the n-gram table (the first handover's
+  425 ms). Below half the roof: the copy on 4 streams as L13's load. Test: `parked_branch`,
+  `handed_sessions`, `park_refused` unchanged, the parked bytes equal by checksum. Bar: a switch between
+  two parked 64K sequences ≥ 20 % sooner, no swap use, `MemAvailable` never under the budget's reserve.
+  Else closed.
+- No box, by the table above: PLE prefetch / lock / hot-row cache (hidden: 13–23 µs per round, 0.5 % of a
+  chunk), CPU expert kernels and spill thresholds (no expert leaves the card), NUMA placement (one node),
+  huge pages (`always` already), a transfer queue beside the compute queue.
+
+---
 
 ## TT — Time to first token (user request 2026-12-11, with an outside note)
 
@@ -4614,3 +5003,9 @@ operating point. Seven ideas from the records; two needed card runs, both closed
 | 2026-12-11 | TT4 (a long cold prompt takes only the checkpoints that stay) not built | replay: 124 → 22 checkpoints at 250K, but the mean edit re-reads 5 % more (5,757 → 6,047 tokens), for 0.27 s of a prompt no recorded session sends |
 | 2026-12-11 | Section NR (needle retrieval, with an outside note): no fix in the engine and no serving default changed; the larger / adaptive top-k budget, F16 K/V and the prefill-format matrix are not built or run | NR2: 0 retrieval losses in 268 requests on the engine (4K … 250K) and 0 in 216 on llama.cpp, the only misses are refusals of the passphrase wording on both (2 against 3 of 60); NR3: the needle's blocks selected in 897 of 900 (step, layer) pairs on both, the secret's log-probability −0.58 … +2.01 nats from llama.cpp's (mean +0.15) |
 | 2026-12-11 | Needle runs are an occasional extra (`bench/PROTOCOL.md`), not a check after every change | user: NR2 took 1.5 hours of card time; "hin und wieder" |
+| 2026-12-11 | Outside brief (several agents, shader autotuner, CPU / host) → section MA: boxes MA1–MA4, KT1–KT3, HS1–HS2; nothing built. Batched rounds for two sequences are the one unbuilt item with a projected gain (≈ +26–28 % aggregate at 2 + 2 columns, *est.*); the tuner exists as a workflow and gets a single rerun; PLE overlap, memory locking and the staging path exist, the CPU expert path is void | checked against B4, B8, B10, K1, K6, C5, Q5, L7, L13, DC1, DC2, T5, Z1, the code, the request log (212 requests, never two sessions at once) and the machine (one NUMA node, the card's interrupt on CPU 0); the brief's ninfer figures are not on the page it cites |
+| 2026-12-11 | MA1 measured: a window over two sequences costs +0.3–0.44 ms (bits checked); two agents on agent traffic would gain ≤ 6 % from shared rounds (bar 15 %), on prose +21 % (*est.*); today two agents take 114 s against 48 because one parked sequence is lost → MA5 before anything else of task A | `bench/results/MA1-20261211/`: `window_ab AB_SET=ma` twice, block G with 1 / 2 / 3 agents; solo rounds carry 3.24 tokens at 88 % confirmed drafts, so the window is already full |
+| 2026-12-11 | Shared rounds measured as research (`pair_rounds`): two sequences at 2 + 2 columns give 382–400 tok/s together against 306–331 solo depth 2 in turn, +19.8 … +25.3 %, the same tokens; nothing of it serves | Research measurement with serving defaults unchanged. `bench/results/MA3r-20261211/`, three text pairs × two processes |
+| 2026-12-11 | MA5: the shelf no longer counts the parked sequence that comes back beside the one that takes its place, and thins checkpoints before it releases a sequence — two agents 113.9 → 46.0 s, three 205.8 → 65.0 s, 0.4 % of the prompt tokens read again | `bench/results/MA5-20261211/`: `two_agents_alternate` bit-equal to fresh runs, block G; the single session unchanged |
+| 2026-12-11 | MA2: `--seqs 2`, two sequences resident on the card memory of one; a turn of 70 tokens in a second conversation starts after 79–87 ms at 20–118K instead of 118–195 ms, two agents 46.1 → 44.8 s without a park; one agent alone 1.4 % slower on the smaller ring; default stays 1 | `bench/results/MA2-20261211/`: `two_resident` bit-equal to each conversation alone in four configurations, the same text on 15 / 15 at `--seqs 1` and 2, block G, `switch.py` |
+| 2026-12-11 | MA3 built on the user's word: two jobs at once at `--seqs 2`, windows shared by two sequences (2 + 2), every job's tokens its own alone. Bar not met: two agents 44.29 s against 44.83 in turn (−1.2 %, bar −15 %); two clients with 512-token answers −6.0 %. Sharing the card from the first token was worse (46.5 s, 61.9 with pauses), so a short answer goes first and only a long one shares | `bench/results/MA3-20261211/`: `duo two_agents_equal_solo` in three configurations, the same text on 15 / 15 and 30 / 30, block G under three schedules; `spec_equals_plain` not run on the rewritten loop |

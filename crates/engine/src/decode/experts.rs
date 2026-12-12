@@ -124,7 +124,7 @@ impl<'g> Decoder<'g> {
     /// Records the logging window command for `cols` columns unless it exists.
     pub(super) fn elog_cmd(&mut self, cols: usize) -> Result<()> {
         if self.elog.as_ref().unwrap().cmd[cols - 1].is_none() {
-            let c = self.record_window(cols as u32, false, true)?;
+            let c = self.record_window(cols as u32, false, true, None)?;
             self.elog.as_mut().unwrap().cmd[cols - 1] = Some(c);
         }
         Ok(())

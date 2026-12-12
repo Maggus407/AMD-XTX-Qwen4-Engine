@@ -11,7 +11,7 @@ publish.workspace = true
 xtx-sparse = []
 # Test-only shape switches used by tools/tune.sh.
 kernel-tuning = []
-# Experimental Q8 prefill. Keep the paired XTX path unchanged in normal builds.
+# Force independent Q8 queries even in dense rounds, for comparison.
 independent-prefill = []
 
 [dependencies]

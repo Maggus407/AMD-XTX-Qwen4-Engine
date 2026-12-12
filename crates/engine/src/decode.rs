@@ -24,9 +24,15 @@ use std::collections::HashMap;
 mod prefill;
 pub use prefill::{PF_MAX, PrefillFormat, PrefillPlan, pf_max, prefill_format, set_prefill_format};
 
+mod cache;
+pub use cache::{HostCacheMemory, resident_host_bytes};
 mod ckpt;
+mod commit;
+mod config;
 mod scratch;
+mod seat;
 pub use ckpt::*;
+pub use config::seq_room;
 mod build;
 mod debug;
 pub use debug::Snapshots;
@@ -37,7 +43,11 @@ mod memory;
 mod mixer;
 pub use memory::MemoryReport;
 mod mtp;
+mod pair;
+pub use pair::DraftAsk;
 mod shortlist;
+mod split;
+pub use split::STEP_SEQ_B;
 mod step;
 mod tier;
 pub mod trace;
@@ -45,33 +55,8 @@ mod vision;
 mod window;
 
 pub const N_LAYER: usize = 40;
-/// Step-buffer layout (bytes).
-pub const STEP_PLE: u64 = 256;
-pub const STEP_PARAMS: u64 = STEP_PLE + 2048 * 4;
-pub const STEP_OUT: u64 = STEP_PARAMS + 512;
-pub const STEP_BYTES: u64 = 128 << 10;
-/// Verify window (TODO 6.3): word 0 = position of column 0, word 2 = columns of the previous window to
-/// commit, words 4.. = the columns' token ids; per column a gathered PLE embedding (f32[2048]), a
-/// [`SampleParams`] and a [`SampleOut`].
-pub const STEP_WIN_TOK: u64 = 16;
-pub const STEP_WIN_PLE: u64 = 65536;
-pub const STEP_WIN_PARAMS: u64 = STEP_WIN_PLE + 4 * 2048 * 4;
-pub const STEP_WIN_PARAMS_STRIDE: u64 = 512;
-pub const STEP_WIN_OUT: u64 = STEP_WIN_PARAMS + 4 * STEP_WIN_PARAMS_STRIDE;
-pub const STEP_WIN_OUT_STRIDE: u64 = 1024;
-/// Most columns of a verify window.
-pub const MAX_COLS: usize = 4;
-/// MTP draft path (TODO 6.1): per MTP step slot i, its position at `STEP_MTP_POS + 16 i` (u32);
-/// the input token of slot i at `STEP_MTP_TOK + 4 i`; greedy sampler parameters; one `SampleOut`
-/// per draft; a host-written hidden row for debugging (f32[8192]).
-pub const STEP_MTP_POS: u64 = 9728;
-pub const STEP_MTP_TOK: u64 = 9984;
-pub const STEP_MTP_PARAMS: u64 = 10240;
-pub const STEP_MTP_OUT: u64 = 10752;
-pub const STEP_MTP_OUT_STRIDE: u64 = 1024;
-pub const STEP_MTP_H: u64 = 16384;
-/// Most draft steps per round.
-pub const MAX_DRAFT: usize = 4;
+mod layout;
+pub use layout::*;
 /// A recorded step: commands, kernel-family sections, and the residual buffer that ends up holding h_nextn.
 type Recorded<'g> = (Commands<'g>, Vec<(&'static str, usize)>, u64);
 
@@ -189,6 +174,7 @@ pub struct Decoder<'g> {
     hosts: Vec<Buffer>,
     /// A second set of host blocks without a sequence (TODO T5, [`Decoder::park`]); mostly empty.
     host_spare: Vec<Buffer>,
+    host_cache: HostCacheMemory,
     /// Host memory that parking leaves free ([`Decoder::set_park_keep`]).
     park_keep: u64,
     /// Tiered cache: what host memory and the rings hold, trunk caches and MTP cache.
@@ -271,6 +257,22 @@ pub struct Decoder<'g> {
     /// Debug (TODO DC1): every prefill chunk copies each round's selected blocks of the 10 trunk
     /// attention layers here ([`Decoder::set_pf_sel_dump`]).
     pf_sel: Option<Buffer>,
+    /// A second sequence for windows over two sequences (TODO MA1, [`Decoder::split_on`]).
+    split: Option<split::Split<'g>>,
+    /// Resident sequences (TODO MA2, `decode/seat.rs`): the ones the decoder is not working on, by
+    /// index (`None` at `seat`, its own); empty when built for one sequence.
+    seats: Vec<Option<seat::Seat<'g>>>,
+    /// Per resident sequence: where its pieces of the shared scratch wait while it is away.
+    homes: Vec<Buffer>,
+    seat: usize,
+    /// The resident sequence that shares windows with the decoder's (TODO MA3, `decode/pair.rs`).
+    pair: Option<pair::Pair<'g>>,
+    /// Pairs that were on, with their recordings, by (the decoder's sequence, the other).
+    pair_idle: Vec<(usize, pair::Pair<'g>)>,
+    /// The sequence was left after a window at this length ([`Decoder::seq_switch`]): alone it
+    /// would go on from the window, where a prompt takes one quiet step before its chunks
+    /// ([`Decoder::prefill_ready`]) — so it does here, and gets the same bits.
+    step_first: Option<u32>,
 }
 
 /// Host time inside the decoder that [`gpu::HostClock`] does not show (TODO B4). Cumulative over the
@@ -334,6 +336,10 @@ impl<'g> Decoder<'g> {
         self.cmd_winq = [None, None, None, None];
         self.cmd_flush = None;
         self.cmd_draft.clear();
+        self.split_off();
+        self.pair = None;
+        self.pair_idle.clear();
+        self.seats_free();
         self.elog_destroy();
         g.free(self.step);
         if let Some(b) = self.mpos.take() {

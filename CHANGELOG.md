@@ -5,6 +5,33 @@ what changes for someone who uses the engine.
 
 ## Unreleased
 
+- Added experimental `--seqs 2` for two resident conversations and overlapping
+  text generation. The default remains one. At `--ctx 262144` each conversation
+  keeps the full context. Smaller contexts are split between the two.
+- Fixed stale pending-request counts after worker loss and preserved the original
+  engine error for queued work held by a preloaded worker. A cancelled prefill
+  counts only the prompt tokens actually decoded. Added
+  `amd_engine_requests_disconnected_total` and [multi-agent release checks](tools/multiagent/README.md).
+
+- A refused park leaves other conversations and their checkpoints intact. A successful
+  park removes only the checkpoints needed after accounting for evictions. System
+  headers and recent prompt ends stay with each conversation across resident switches
+  and restores.
+- Added optional `--host-cache-budget GIB` for host KV and checkpoint buffers.
+  `--park-budget` keeps its existing scope. Chat timings now include `cache_memory`
+  and ordered `cache_events`, including work before a cold request and both stages
+  of a response with a reasoning budget.
+
+- The server stops decoding if a GPU error occurs while parking a conversation, including
+  before a request with `cache_prompt: false`. Insufficient parking space still allows
+  the request to run and sets `timings.park_refused`. Rust callers of `Session::park_live`
+  now receive `gpu::Result<ParkOutcome>` with `Skipped`, `Refused` or `Parked` on success.
+
+- Added `--park` and `--park-budget` to configure how many conversations the server keeps
+  in host memory and how much memory they share. Defaults remain 3 conversations and 4 GiB.
+  Thanks to [@matthewlenz](https://github.com/matthewlenz) for the implementation and
+  multi-agent benchmarks in [PR #9](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine/pull/9).
+
 - Added a [resumable kernel tuner](tools/tune/README.md) and a trace reader for cold
   prefill. The experimental `engine/xtx-sparse` feature stays off by default. In
   [XTX tests](research/2026-12-12-xtx-release.md), it improved decode throughput

@@ -157,7 +157,7 @@ pub fn run(
 /// The result of a budgeted generation from its two runs: prompt and cache are the first run's,
 /// the generated tokens and the times are both runs'.
 pub(crate) fn merge(mut g: spec::Generated, second: spec::Generated) -> spec::Generated {
-    let (s, t) = (&mut g.stats, second.stats);
+    let (s, mut t) = (&mut g.stats, second.stats);
     s.gen_s += t.gen_s;
     s.rounds += t.rounds;
     s.plain_steps += t.plain_steps;
@@ -167,8 +167,7 @@ pub(crate) fn merge(mut g: spec::Generated, second: spec::Generated) -> spec::Ge
     s.suffix_rounds += t.suffix_rounds;
     s.suffix_accepted += t.suffix_accepted;
     // the second run resumes from the first one's sequence: its checkpoints and prefill count too
-    s.ckpts += t.ckpts;
-    s.ckpt_s += t.ckpt_s;
+    s.append_cache(&mut t);
     s.prompt_s += t.prompt_s;
     s.pre_resume_s += t.pre_resume_s;
     s.pre_short_s += t.pre_short_s;

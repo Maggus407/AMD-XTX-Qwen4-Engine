@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two complete cold-prompt bench-endpoint runs on the same XTX setup."""
+"""Compare two complete cold-prompt bench-endpoint runs on the same GPU setup."""
 
 import argparse
 import hashlib
@@ -77,6 +77,9 @@ def read(path, power="high", digest=None, *, with_mmproj=False):
         del config["kv_hot"]
     config.setdefault("no_tools_note", False)
     config.setdefault("reasoning_budget", None)
+    # The first R9700 server used these fixed limits before they became options.
+    config.setdefault("park", 3)
+    config.setdefault("park_budget_bytes", 4 << 30)
     signature = {
         "system": env["system"],
         "workloads": workloads,
@@ -122,7 +125,7 @@ def matched(left, a, right, b):
 
 def cloud_runs(path):
     snapshot = json.loads(path.read_text(encoding="utf-8"))
-    require(snapshot["format"] == "xtx-cloud-v1", "unknown cloud snapshot")
+    require(snapshot["format"] in ("xtx-cloud-v1", "gpu-cloud-v1"), "unknown cloud snapshot")
     runs = snapshot["runs"]
     require(isinstance(runs, dict) and len(runs) >= 2, "need repeated cloud runs")
     results = []

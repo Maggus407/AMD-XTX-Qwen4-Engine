@@ -47,6 +47,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: tests
         run: cargo test --workspace --release --locked
+      - name: Multi-agent release checks (model-free)
+        run: python3 -m unittest discover -s tools/multiagent
 
   style:
     name: format, file length

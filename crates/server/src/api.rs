@@ -60,6 +60,8 @@ pub const MODEL_ID: &str = "amd-engine";
 pub struct Metrics {
     pub requests: AtomicU64,
     pub failures: AtomicU64,
+    /// The client had left when the worker finished the job without an engine error.
+    pub disconnected: AtomicU64,
     /// Queued or running.
     pub pending: AtomicU64,
     pub prompt_tokens: AtomicU64,

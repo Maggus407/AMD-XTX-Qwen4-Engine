@@ -63,8 +63,12 @@ def variants():
     add("delta:base", "gdn_delta_win", 32)
     for name, (wg, rows) in DELTA.items():
         add("delta:" + name, "xp_gdn_delta_win", 32, wg, rows)
+    add("dense-pairs", "pf_attn_pair", 32, 0, 0)
     for hot in (0, 8192):
         add("independent", "pf_attn_independent", 32, 0, hot)
+    add("sort:base", "pf_moe_sort", 32)
+    for wg in (256, 512, 1024):
+        add(f"sort:{wg}", "xp_pf_moe_sort", 32, wg)
     add("gdn:base", "pf_gdn_delta", 32)
     for wg in (32, 64, 256, 512):
         add(f"gdn:{wg}", "xp_pf_gdn_delta", 32, wg)
@@ -174,8 +178,13 @@ def variants():
     return cases
 
 
-def screen(bindir, output):
-    env = dict(os.environ, RADV_FORCE_FAMILY="navi31", RADV_DEBUG="shaderstats,nocache")
+def screen(bindir, output, family="navi31"):
+    env = dict(
+        os.environ,
+        RADV_FORCE_FAMILY=family,
+        AMD_ENGINE_DEVICE="0",
+        RADV_DEBUG="shaderstats,nocache",
+    )
     cases = variants()
     with output.open("w") as f:
         print(
@@ -230,12 +239,15 @@ def filters(output, independent=False):
     if len(rows) != len(variants()):
         raise ValueError("incomplete shader screen")
     bad = {s for r in rows if r["status"] != "ok" for s in r["owners"].split(",")}
-    if independent and "independent" in bad:
+    if not independent and "dense-pairs" in bad:
+        raise ValueError("dense paired prefill shader rejected")
+    if "independent" in bad:
         raise ValueError("independent prefill shader rejected")
     if bad.intersection(
         {
             "pack",
             "gdn:base",
+            "sort:base",
             "delta:base",
             *(f"{family}:base" for family in GRIDS),
             "gemm:1.0.0",
@@ -252,6 +264,7 @@ def filters(output, independent=False):
             for family, shapes in GRIDS.items()
         },
         "GDN_WIN_SHAPES": ",".join(k for k in DELTA if "delta:" + k not in bad),
+        "SORT_WG_SKIP": ",".join(sorted(x[5:] for x in bad if x.startswith("sort:"))),
         "GDN_WG_SKIP": ",".join(sorted(x[4:] for x in bad if x.startswith("gdn:"))),
         "MV_SHAPES_SKIP": ",".join(sorted(x[3:] for x in bad if x.startswith("mv:"))),
         "GF_FORMS": ",".join(f for f in FORMS if "gemm:" + f not in bad),

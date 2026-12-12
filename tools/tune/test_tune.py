@@ -26,10 +26,37 @@ def chunk(delta):
     return "".join(f"CHUNK {i} 1000 {1000 + delta}\n" for i in range(1, 9))
 
 
+class Devices(unittest.TestCase):
+    def test_device_and_screen_match_target(self):
+        for target, model, family in [
+            ("xtx", "AMD Radeon RX 7900 XTX (RADV NAVI31)", "navi31"),
+            ("r9700", "AMD Radeon AI PRO R9700 (RADV GFX1201)", "gfx1201"),
+        ]:
+            info = f"""GPU1:
+deviceName = {model}
+pciDomain = 0
+pciBus = 10
+pciDevice = 0
+pciFunction = 0
+driverVersion = 26
+driverInfo = Mesa
+pipelineCacheUUID = abc
+"""
+            card = Path("0000:0a:00.0")
+            with patch("runner.subprocess.check_output", return_value=info):
+                selected = runner.identify(card, target)
+                self.assertEqual(selected["index"], "1")
+                self.assertEqual(selected["family"], family)
+                with self.assertRaises(ValueError):
+                    runner.identify(Path("0000:0b:00.0"), target)
+                with self.assertRaises(ValueError):
+                    runner.identify(card, "xtx" if target == "r9700" else "r9700")
+
+
 class Decisions(unittest.TestCase):
     def test_plan(self):
         full = list(runner.plan(None))
-        self.assertEqual(len(full), 34)
+        self.assertEqual(len(full), 36)
         self.assertEqual(len({j[0] for j in full}), len(full))
         self.assertEqual(full[-1][3]["PAD_A"], "2048,256")
         self.assertEqual(full[-1][3]["PAD_B"], "2048,101,155")
@@ -39,6 +66,21 @@ class Decisions(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             list(runner.plan({"unknown"}))
+
+    def test_multi_agent_control_is_opt_in(self):
+        self.assertNotIn("ma-1", [j[0] for j in runner.plan(None)])
+        self.assertEqual(
+            list(runner.plan({"ma"})),
+            [
+                (
+                    "ma-1",
+                    "window_ab",
+                    "window_ab",
+                    {"AB_SET": "ma", "KV_Q8": "1"},
+                    "split-control",
+                )
+            ],
+        )
 
     def test_one_setting_must_win_both(self):
         runs = [
@@ -179,6 +221,21 @@ class Decisions(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     flight.filters(path)
 
+    def test_prefill_screen(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(flight, "variants", return_value=[1]),
+        ):
+            path = Path(tmp) / "stats"
+            path.write_text("status\towners\nreject\tindependent\n")
+            for force in (False, True):
+                with self.assertRaises(ValueError):
+                    flight.filters(path, force)
+            path.write_text("status\towners\nreject\tdense-pairs\n")
+            flight.filters(path, True)
+            with self.assertRaises(ValueError):
+                flight.filters(path)
+
     def test_delta_grid(self):
         self.assertEqual(len(flight.DELTA), 16)
         for wg, rows in flight.DELTA.values():
@@ -196,6 +253,17 @@ class Decisions(unittest.TestCase):
             self.assertEqual(result["verdict"], expected)
         with self.assertRaises(ValueError):
             metrics.chunk([chunk(-20), ""], "1.0.2", True)
+
+    def test_sort(self):
+        self.assertEqual([j[0] for j in runner.plan({"sort"})], ["sort-1", "sort-2"])
+        for wg in (256, 512, 1024):
+            self.assertIn(f"sort:{wg}", flight.variants()["xp_pf_moe_sort", 32, wg])
+        a = chunk(-12).replace("CHUNK", "SORT 512")
+        b = chunk(-8).replace("CHUNK", "SORT 512")
+        self.assertEqual(next(metrics.sorts([a, b]))["verdict"], "keep")
+        self.assertEqual(next(metrics.sorts([a, a]))["verdict"], "needs-bits")
+        with self.assertRaises(ValueError):
+            list(metrics.sorts([a, b.replace("SORT 512", "SORT 256")]))
 
     def test_gdn(self):
         a = chunk(-12).replace("CHUNK", "GDN 64")

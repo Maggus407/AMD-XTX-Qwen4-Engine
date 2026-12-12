@@ -36,15 +36,42 @@ pub struct Session {
     /// Length of the last prompt.
     pub(super) np: usize,
     pub(super) shelf: Vec<Shelved>,
+    pub(super) budget: Option<u64>,
     pub(super) clock: u64,
-    /// The ends of the last two prompts (TODO DC9): their checkpoints are where a rewritten turn
-    /// resumes, so eviction keeps them.
-    pub(super) pins: Vec<usize>,
-    /// Where the system part of the next prompt ends ([`Session::set_headers`]), ascending; empty =
-    /// unknown or too short to be worth a checkpoint.
-    pub(super) headers: Vec<usize>,
+    pub(super) marks: Marks,
+    /// Incoming request metadata is independent of the seat chosen during routing.
+    pub(super) next_headers: Option<Vec<usize>>,
     /// The suffix index of the last prompt (TODO DC11), for the next request to extend.
     pub(super) index: Option<suffix::SuffixIndex>,
+    /// The other resident sequences of the decoder (TODO MA2, `route.rs`), by the decoder's index
+    /// (`None` at the live one's); empty = the decoder's one sequence is all there is.
+    pub(super) away: Vec<Option<route::Away>>,
+    /// When the live sequence last took a request (`clock`).
+    pub(super) used: u64,
+    /// A resident sequence the next request must not take: a generation is running on it (TODO
+    /// MA3, [`Gen::start_beside`]).
+    pub(super) pinned: Option<usize>,
+}
+
+/// Checkpoint protection belongs to a conversation, including while it is parked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Marks {
+    /// Ends of the last two distinct prompts.
+    pins: Vec<usize>,
+    /// System and tool boundaries in that conversation.
+    headers: Vec<usize>,
+}
+
+impl Marks {
+    pub(super) fn keep_lens(&self, end: usize) -> Vec<u32> {
+        self.pins
+            .iter()
+            .chain(&self.headers)
+            .chain([&end])
+            .filter(|&&l| l <= end)
+            .map(|&l| l as u32)
+            .collect()
+    }
 }
 
 /// A sequence in host memory.
@@ -57,6 +84,12 @@ pub(super) struct Shelved {
     pub(super) np: usize,
     pub(super) p: Parked,
     pub(super) used: u64,
+    pub(super) marks: Marks,
+    /// It stood behind a verify window when it was parked (TODO MA2, [`Decoder::step_first`]).
+    pub(super) end_win: bool,
+    /// The checkpoint at its end was taken for the park: a sequence that comes back at its end
+    /// gives it up again and has the checkpoints it would have had it never left.
+    pub(super) end_new: bool,
 }
 
 impl Shelved {
@@ -70,53 +103,32 @@ impl Shelved {
 /// 12.7 KB per token; a prefill chunk decodes about 2,400 tokens per second).
 pub(super) const SWAP_MIN: usize = 1024;
 
-// Includes parked token IDs, checkpoint buffers and the packed attention caches (of a handed-over
-// sequence the pooled keys); not the host blocks of a handed-over sequence, of which the shelf
-// holds one set.
-const PARK_BUDGET: u64 = 4 << 30;
+/// Result of attempting to preserve a live conversation before replacing it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParkOutcome {
+    /// Parking is disabled or the live sequence is too short.
+    #[default]
+    Skipped,
+    /// The shelf or host memory had insufficient room.
+    Refused,
+    /// The sequence is on the shelf.
+    Parked,
+}
+
+/// Only an explicit host budget refusal is safe to skip. A failed transfer or
+/// command recording can leave the decoder unusable.
+fn allow_host_refusal<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(gpu::Error::OutOfBudget {
+            heap: gpu::Heap::Host,
+            ..
+        }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 impl Session {
-    /// Makes room on the shelf for the first `len` positions of the live sequence, which
-    /// [`Decoder::park_for`] is about to move there: the least recently used sequences go until
-    /// the count (`limit`) and the byte budget hold. `keep` = a parked sequence this request
-    /// resumes: it is never released, and unless it `stays` (only a prefix of it is copied back)
-    /// it leaves the shelf right after and gives a handed-over live sequence its host blocks.
-    ///
-    /// Returns `false` and releases nothing when the live sequence cannot be parked: the budget
-    /// or the count cannot be met, or host memory would still be short after the releases.
-    pub(super) fn make_room(
-        &mut self,
-        dec: &mut Decoder,
-        limit: usize,
-        len: u32,
-        keep: Option<u64>,
-        stays: bool,
-    ) -> bool {
-        let bytes = dec.park_size(len) + u64::from(len) * 4;
-        let handed = dec.parks_handed(len);
-        let shelf: Vec<Entry> = (self.shelf.iter())
-            .map(|s| Entry {
-                bytes: s.bytes(),
-                used: s.used,
-                handed: s.p.handed(),
-            })
-            .collect();
-        let Some(gone) = victims(&shelf, limit, bytes, keep, stays, handed) else {
-            return false;
-        };
-        let kept = self.shelf.iter().find(|s| Some(s.used) == keep);
-        let next = !stays && kept.is_some_and(|s| s.p.handed() && s.p.holds_host());
-        let spare = gone.iter().any(|&i| self.shelf[i].p.handed());
-        let freed = gone.iter().map(|&i| self.shelf[i].p.kv_bytes()).sum();
-        if !dec.park_fits(len, next, spare, freed) {
-            return false;
-        }
-        for i in gone.into_iter().rev() {
-            dec.unpark_drop(self.shelf.remove(i).p);
-        }
-        true
-    }
-
     /// Where the system part of the next prompt ends: `marks` = the positions of its message starts
     /// that can be such a point, ascending — the server passes the prompt's second `<|im_start|>`
     /// (the template's own system block with the tool list ends there) and the first one that opens
@@ -125,75 +137,141 @@ impl Session {
     /// (TODO DC9, TT1). A mark closer than [`header::MIN`] tokens to the one before (or to the
     /// prompt's start) is left out: the chunk that would end there costs more than the tokens.
     pub fn set_headers(&mut self, marks: &[usize]) {
-        self.headers = header::points(marks, header::min());
+        self.next_headers = Some(header::points(marks, header::min()));
     }
 
     /// The checkpoints eviction keeps for a prompt ending at `pin`, and the header positions (none
     /// when checkpoints are off: `every` = 0).
     pub(super) fn keep(&self, pin: usize, every: usize) -> (Vec<usize>, Vec<usize>) {
         let hdrs = if every > 0 {
-            self.headers.clone()
+            self.marks.headers.clone()
         } else {
             Vec::new()
         };
         let mut k = vec![pin];
         k.extend(&hdrs);
-        k.extend(&self.pins);
+        k.extend(&self.marks.pins);
         (k, hdrs)
     }
 
-    /// A prompt ended at `pin`: one of the two kept prompt ends.
-    pub(super) fn pin(&mut self, pin: usize) {
-        self.pins.push(pin);
-        if self.pins.len() > 2 {
-            self.pins.remove(0);
-        }
-    }
-
-    /// Forgets the live sequence: the next request decodes its whole prompt (or resumes a parked one).
-    pub fn clear(&mut self) {
+    /// The old sequence has supplied its prefix. Keep only the history the new
+    /// request actually shares. Explicit incoming boundaries supersede inherited ones.
+    pub(super) fn begin_prompt(&mut self, start: usize, headers: Option<Vec<usize>>) {
         self.seq.clear();
         self.fed = 0;
         self.np = 0;
+        self.marks.pins.retain(|&l| l <= start);
+        self.marks.headers.retain(|&l| l <= start);
+        if let Some(h) = headers {
+            self.marks.headers = h;
+        }
     }
 
-    /// Moves the live sequence to host memory before a request that resets the decoder
-    /// (`cache_prompt: false`) loses it: a later request sharing its prefix unparks it instead
-    /// of re-prefilling. Returns whether the sequence was parked; the caller must
-    /// [`Session::clear`] either way, because after the reset the bookkeeping no longer matches
-    /// what the decoder holds.
-    pub fn park_live(&mut self, dec: &mut Decoder, limit: usize) -> bool {
-        let fed = self.fed;
-        let mut st = Stats::default();
-        if fed < SWAP_MIN {
-            return false;
+    /// Retrying the same turn must not displace the preceding prompt end.
+    pub(super) fn pin(&mut self, pin: usize) {
+        let pins = &mut self.marks.pins;
+        pins.retain(|&p| p != pin);
+        pins.push(pin);
+        if pins.len() > 2 {
+            pins.remove(0);
+        }
+    }
+
+    /// Forgets the live sequence and its checkpoint protection.
+    pub fn clear(&mut self) {
+        self.next_headers = None;
+        self.begin_prompt(0, None);
+        self.marks = Marks::default();
+    }
+
+    /// Tries to preserve the live sequence before a request with `cache_prompt: false`.
+    /// On any successful outcome, call [`Session::clear`] before resetting the decoder.
+    /// On error, stop serving and destroy the session and decoder.
+    pub fn park_live(&mut self, dec: &mut Decoder, limit: usize) -> Result<ParkOutcome> {
+        self.park_live_with_stats(dec, limit, &mut Stats::default())
+    }
+
+    /// Like [`Session::park_live`], including the work done before a cold request.
+    pub fn park_live_with_stats(
+        &mut self,
+        dec: &mut Decoder,
+        limit: usize,
+        st: &mut Stats,
+    ) -> Result<ParkOutcome> {
+        let start = Instant::now();
+        let outcome = self.park_current(dec, st, limit, None, false, None)?;
+        st.swap_s += start.elapsed().as_secs_f64();
+        Ok(outcome)
+    }
+
+    /// The same parking path for a cold reset and for a switch in [`resume`].
+    /// `keep` identifies the incoming parked sequence. `resume_at` is the checkpoint
+    /// inside the live sequence that the incoming request may still need.
+    pub(super) fn park_current(
+        &mut self,
+        dec: &mut Decoder,
+        st: &mut Stats,
+        limit: usize,
+        keep: Option<u64>,
+        stays: bool,
+        resume_at: Option<usize>,
+    ) -> Result<ParkOutcome> {
+        let fed = self.fed as u32;
+        let mut attempt = ParkAttempt {
+            tokens: self.fed,
+            handed: dec.parks_handed(fed),
+            before_bytes: self.parked_bytes(),
+            budget_bytes: self.budget.unwrap_or(Config::PARK_BUDGET),
+            ..Default::default()
+        };
+        if limit == 0 || self.fed < SWAP_MIN {
+            let reason = if limit == 0 { "disabled" } else { "too_short" };
+            return Ok(attempt.record(st, ParkOutcome::Skipped, reason));
         }
         // A parked sequence resumes at checkpoints only, so give its end one first.
-        let mtp_tok = self.spec.then(|| self.seq[fed]);
-        if checkpoint(dec, &mut st, fed, mtp_tok, &[fed]).is_err() {
-            return false;
+        let mtp_tok = self.spec.then(|| self.seq[self.fed]);
+        let end_win = dec.after_window();
+        let end_new = dec.checkpoint_at(fed) != Some(fed);
+        let mut keep_live = self.marks.keep_lens(self.fed);
+        if let Some(r) = resume_at {
+            keep_live.push(r as u32);
         }
-        if dec.checkpoint_at(fed as u32) != Some(fed as u32) {
-            return false; // no host memory for the end checkpoint
-        }
-        if !self.make_room(dec, limit, fed as u32, None, false) {
-            return false;
-        }
+        let plan = match self.plan_park(dec, limit, keep, stays, &keep_live, &mut attempt) {
+            Ok(p) => p,
+            Err(reason) => return Ok(attempt.record(st, ParkOutcome::Refused, reason)),
+        };
+        // A returning sequence or an eviction can donate its host planes. The
+        // decoder takes them only once its own new payload has been copied.
+        let donor = self.shelf.iter_mut().enumerate().find(|(i, s)| {
+            s.p.holds_host() && ((!stays && Some(s.used) == keep) || plan.gone.contains(i))
+        });
+        let returning = donor.as_ref().is_some_and(|(_, s)| Some(s.used) == keep);
+        let donor = donor.map(|(_, s)| &mut s.p);
+        let refusals = dec.cache_refusals();
+        let result = dec.park_with(fed, donor, returning, |dec| {
+            take_checkpoint(dec, st, self.fed, mtp_tok, plan.replace)
+        });
+        let Some(mut p) = allow_host_refusal(result)? else {
+            let reason = if dec.cache_refusals() > refusals {
+                "host_cache_budget"
+            } else {
+                "host_budget"
+            };
+            return Ok(attempt.record(st, ParkOutcome::Refused, reason));
+        };
+        self.commit_park(dec, st, &mut p, plan, attempt);
         self.clock += 1;
-        match dec.park(fed as u32) {
-            Ok(p) => {
-                self.shelf.push(Shelved {
-                    seq: self.seq[..fed].to_vec(),
-                    spec: self.spec,
-                    np: self.np,
-                    p,
-                    used: self.clock,
-                });
-                true
-            }
-            // No host memory (or another failure): the live sequence is lost as before.
-            Err(_) => false,
-        }
+        self.shelf.push(Shelved {
+            seq: self.seq[..self.fed].to_vec(),
+            spec: self.spec,
+            np: self.np,
+            p,
+            used: self.clock,
+            marks: self.marks.clone(),
+            end_win,
+            end_new,
+        });
+        Ok(ParkOutcome::Parked)
     }
 
     /// Releases the parked sequences. Call it before the decoder is destroyed.
@@ -220,55 +298,6 @@ impl Session {
     }
 }
 
-/// A parked sequence as [`victims`] sees it.
-#[derive(Clone, Copy)]
-struct Entry {
-    bytes: u64,
-    used: u64,
-    handed: bool,
-}
-
-/// The shelf entries (ascending indices) that go so that a sequence of `bytes` (handed over:
-/// `handed`) can be parked within `limit` sequences and the byte budget — the least recently used
-/// first, never the one used at `keep` — or `None` if no choice of them makes room. `stays`: the
-/// kept sequence remains on the shelf (otherwise it is about to leave and does not count).
-fn victims(
-    shelf: &[Entry],
-    limit: usize,
-    bytes: u64,
-    keep: Option<u64>,
-    stays: bool,
-    handed: bool,
-) -> Option<Vec<usize>> {
-    let kept = shelf.iter().position(|s| Some(s.used) == keep);
-    if bytes + kept.map_or(0, |i| shelf[i].bytes) > PARK_BUDGET {
-        return None;
-    }
-    let mut gone = Vec::new();
-    if handed {
-        // One handed-over sequence at most: an older one goes, and its host blocks are the spare
-        // ones the decoder goes on with.
-        if stays && kept.is_some_and(|i| shelf[i].handed) {
-            return None;
-        }
-        gone.extend((0..shelf.len()).filter(|&i| Some(i) != kept && shelf[i].handed));
-    }
-    let cap = limit + usize::from(kept.is_some() && !stays);
-    loop {
-        let left = (0..shelf.len()).filter(|i| !gone.contains(i));
-        let held: u64 = left.clone().map(|i| shelf[i].bytes).sum();
-        if held + bytes <= PARK_BUDGET && left.clone().count() < cap {
-            break;
-        }
-        let i = left
-            .filter(|&i| Some(i) != kept)
-            .min_by_key(|&i| shelf[i].used)?;
-        gone.push(i);
-    }
-    gone.sort_unstable();
-    Some(gone)
-}
-
 /// [`Decoder::checkpoint`] with the bookkeeping; a checkpoint that finds no host memory is skipped.
 /// When the slots are full, the checkpoint whose loss joins the two smallest neighbouring gaps makes
 /// room — but never one in `keep` (the end of this request's prompt, the most likely place for the next
@@ -281,23 +310,30 @@ pub(super) fn checkpoint(
     mtp_tok: Option<u32>,
     keep: &[usize],
 ) -> Result<()> {
+    let l = dec.checkpoints();
+    let mut replace = None;
+    if l.len() >= CKPT_SLOTS && !l.contains(&(len as u32)) {
+        replace = shelf::checkpoint_victim(&l, |p| keep.contains(&(p as usize))).map(|i| l[i]);
+    }
+    allow_host_refusal(take_checkpoint(dec, st, len, mtp_tok, replace))?;
+    Ok(())
+}
+
+fn take_checkpoint(
+    dec: &mut Decoder,
+    st: &mut Stats,
+    len: usize,
+    mtp_tok: Option<u32>,
+    replace: Option<u32>,
+) -> Result<()> {
     let t = Instant::now();
     let t0 = crate::decode::trace::mono();
-    let l = dec.checkpoints();
-    let held = l.len();
-    if l.len() >= CKPT_SLOTS && !l.contains(&(len as u32)) {
-        let gone = (0..l.len() - 1)
-            .filter(|&i| !keep.contains(&(l[i] as usize)))
-            .min_by_key(|&i| l[i + 1] - if i == 0 { 0 } else { l[i - 1] });
-        if let Some(i) = gone {
-            dec.checkpoint_drop(l[i]);
-        }
+    let held = dec.checkpoints().len();
+    if let Some(l) = replace {
+        dec.checkpoint_drop(l);
     }
-    match dec.checkpoint(len as u32, mtp_tok) {
-        Ok(()) => st.ckpts += 1,
-        Err(gpu::Error::OutOfBudget { .. }) => {}
-        Err(e) => return Err(e),
-    }
+    dec.checkpoint(len as u32, mtp_tok)?;
+    st.ckpts += 1;
     st.ckpt_s += t.elapsed().as_secs_f64();
     if crate::decode::trace::on() {
         let ms = 1e3 * t.elapsed().as_secs_f64();
@@ -307,67 +343,4 @@ pub(super) fn checkpoint(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn e(gib: u64, used: u64, handed: bool) -> Entry {
-        Entry {
-            bytes: gib << 30,
-            used,
-            handed,
-        }
-    }
-
-    #[test]
-    fn room() {
-        let shelf = [e(1, 1, false), e(1, 2, false), e(1, 3, false)];
-        // full shelf: the least recently used goes
-        assert_eq!(
-            victims(&shelf, 3, 1 << 30, None, false, false),
-            Some(vec![0])
-        );
-        // the sequence that comes back whole leaves the shelf: nothing has to go for the count
-        assert_eq!(
-            victims(&shelf, 3, 1 << 30, Some(1), false, false),
-            Some(vec![])
-        );
-        // it stays (only a prefix is copied back): another one goes, never the kept one
-        assert_eq!(
-            victims(&shelf, 3, 1 << 30, Some(1), true, false),
-            Some(vec![1])
-        );
-        assert_eq!(
-            victims(&shelf, 3, 1 << 30, Some(3), true, false),
-            Some(vec![0])
-        );
-        // the byte budget (4 GiB): two go for 3 GiB, the kept one is not among them
-        assert_eq!(
-            victims(&shelf, 3, 3 << 30, Some(2), true, false),
-            Some(vec![0, 2])
-        );
-        // no room beside the kept one: nothing goes
-        assert_eq!(victims(&shelf, 3, 4 << 30, Some(2), true, false), None);
-        assert_eq!(victims(&shelf[..1], 1, 1 << 30, Some(1), true, false), None);
-        assert_eq!(
-            victims(&shelf[..1], 1, 1 << 30, Some(1), false, false),
-            Some(vec![])
-        );
-        // handed over: an older handed-over sequence goes whatever the count ...
-        let shelf = [e(0, 1, true), e(1, 2, false)];
-        assert_eq!(
-            victims(&shelf, 3, 1 << 20, None, false, true),
-            Some(vec![0])
-        );
-        // ... unless it is the one that comes back (it gives its blocks) — and two cannot stay
-        assert_eq!(
-            victims(&shelf, 3, 1 << 20, Some(1), false, true),
-            Some(vec![])
-        );
-        assert_eq!(victims(&shelf, 3, 1 << 20, Some(1), true, true), None);
-        // a copied live sequence beside a handed-over one that stays
-        assert_eq!(
-            victims(&shelf, 3, 1 << 20, Some(1), true, false),
-            Some(vec![])
-        );
-    }
-}
+mod tests;

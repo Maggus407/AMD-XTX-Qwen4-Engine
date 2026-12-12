@@ -132,7 +132,7 @@ impl<'g> Decoder<'g> {
         for b in 0..rounds {
             self.pf_select(r, pf, &s, cache, b, nr, pos0, ia, sel_of(b));
             if stage.is_none() {
-                self.pf_attend(r, pf, &s, cache, b, nr, deep, sel_of(b), None);
+                self.pf_attend(r, pf, &s, cache, b, nr, pos0, deep, sel_of(b), None);
             }
         }
         if let Some(st) = stage {
@@ -149,7 +149,7 @@ impl<'g> Decoder<'g> {
             pair.record_stage(r, cache, step, s.sel, nr, st);
             r.barrier();
             for b in 0..rounds {
-                self.pf_attend(r, pf, &s, cache, b, nr, deep, sel_of(b), Some(st));
+                self.pf_attend(r, pf, &s, cache, b, nr, pos0, deep, sel_of(b), Some(st));
             }
         }
         g.record_pack(r, s.o, 4096, 4096, n, s.o16, s.o16_lo);
@@ -233,6 +233,7 @@ impl<'g> Decoder<'g> {
         cache: &AttnCache,
         b: u32,
         nr: u32,
+        pos0: u32,
         deep: bool,
         sel: u64,
         stage: Option<&pair::Stage>,
@@ -244,7 +245,10 @@ impl<'g> Decoder<'g> {
         if let Some(pair) = pf.pair.as_ref().filter(|_| cache.q8) {
             chunks = pair::PARTIALS;
             let q = s.q + c0 * 4096 * 4;
-            pair.record(r, cache, deep, rstep, sel, q, s.uni, s.part, cols, stage);
+            let end = pos0 + b * ATT_ROUND + cols;
+            pair.record(
+                r, cache, deep, rstep, end, sel, q, s.uni, s.part, cols, stage,
+            );
         } else {
             let sparse = if cache.q8 && !pf.attn_f32 {
                 match &pf.attn_q8_ring {

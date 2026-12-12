@@ -6,7 +6,7 @@ use super::*;
 /// sequence, one of its checkpoints, or a parked sequence (which is brought back, or whose prefix
 /// is copied back when the request branches off it early) — and parks the live
 /// sequence first when this request leaves it early and `park` > 0. Returns the number of prompt
-/// tokens whose state is kept (0 = the decoder was reset); `sess` is cleared for the new sequence.
+/// tokens whose state is kept (0 = the decoder was reset). The caller then installs the new marks.
 pub(super) fn resume(
     dec: &mut Decoder,
     sess: &mut Session,
@@ -40,6 +40,11 @@ pub(super) fn resume(
         })
         .max()
         .filter(|&(r, _)| r >= r_live + SWAP_MIN);
+    // ... or another resident sequence (TODO MA2): its prefix is copied on the card and it stays
+    // as it is. A parked sequence that reaches as far comes first: it leaves the shelf for it.
+    let fork = (sess.fork_source(dec, prompt, spec, &mut shared))
+        .filter(|&(r, _)| r >= r_live + SWAP_MIN && best.is_none_or(|(b, _)| r > b));
+    let best = best.filter(|_| fork.is_none());
     st.prefix = shared;
     // A request that leaves the parked sequence before the end of that sequence's own prompt is
     // another branch of it (a sub-agent on the shared system prompt, an edited history): the
@@ -58,75 +63,77 @@ pub(super) fn resume(
     // state. Its end gets a checkpoint first: a parked sequence resumes at checkpoints only.
     let t_swap = Instant::now();
     let leaves = sess.fed > 0 && same + 1 < sess.np && sess.fed >= r_live + SWAP_MIN;
-    if park > 0 && (leaves || (best.is_some() && sess.fed >= SWAP_MIN)) {
-        let fed = sess.fed as u32;
-        checkpoint(
-            dec,
-            st,
-            sess.fed,
-            sess.spec.then(|| sess.seq[sess.fed]),
-            &[r_live],
-        )?;
+    let other = best.is_some() || fork.is_some();
+    if leaves || other {
         let keep = best.map(|(_, used)| used);
-        if dec.checkpoint_at(fed) == Some(fed) && sess.make_room(dec, park, fed, keep, stays) {
-            // the sequence that comes back whole below: a handed-over one gives its host blocks
-            // at once
-            let next = (sess.shelf.iter_mut())
-                .find(|s| Some(s.used) == keep && !stays)
-                .map(|s| &mut s.p);
-            match dec.park_for(fed, next) {
-                Ok(p) => {
-                    sess.clock += 1;
-                    sess.shelf.push(Shelved {
-                        seq: sess.seq[..sess.fed].to_vec(),
-                        spec: sess.spec,
-                        np: sess.np,
-                        p,
-                        used: sess.clock,
-                    });
-                    st.parked = true;
-                }
-                // no host memory: the live sequence is lost as before
-                Err(gpu::Error::OutOfBudget { .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        sess.park_current(dec, st, park, keep, stays, Some(r_live))?;
     }
+    // a parked sequence that comes back at its end goes on as if it had never left
+    let mut back = None;
     let (same, r_live) = match best {
         Some((resume, used)) => {
             let i = sess.shelf.iter().position(|s| s.used == used).unwrap();
+            let s = &sess.shelf[i];
+            st.cache_events.push(CacheEvent::Restore {
+                tokens: s.seq.len(),
+                handed: s.p.handed(),
+                reused: resume,
+                retained: stays,
+                branch: common(prompt, &s.seq) + 1 < s.np,
+            });
             if stays {
                 // used just now: the last to go when room is needed
                 sess.clock += 1;
                 sess.shelf[i].used = sess.clock;
                 dec.unpark_copy(&sess.shelf[i].p, resume as u32)?;
+                sess.marks = sess.shelf[i].marks.clone();
             } else {
                 let s = sess.shelf.remove(i);
+                back = (resume == s.seq.len()).then_some((resume as u32, s.end_win, s.end_new));
                 dec.unpark_prefix(s.p, resume as u32)?;
+                sess.marks = s.marks;
             }
             st.unparked = true;
             (resume, resume)
         }
-        None => (same, r_live),
+        None => match fork {
+            Some((r, from)) => {
+                dec.seq_fork(from, r as u32)?;
+                sess.marks = sess.away[from].as_ref().unwrap().marks.clone();
+                st.forked = true;
+                // its own checkpoint there: a later cut back must not depend on the other sequence
+                checkpoint(dec, st, r, None, &[r])?;
+                (r, r)
+            }
+            None => (same, r_live),
+        },
     };
-    if st.parked || st.unparked {
+    if st.parked || st.park_refused || st.unparked || st.forked {
         st.swap_s = t_swap.elapsed().as_secs_f64();
     }
-    let at_end = !st.unparked && sess.fed > 0 && sess.fed == r_live;
+    let at_end = !st.unparked && !st.forked && sess.fed > 0 && sess.fed == r_live;
     let start = if r_live == 0 {
         dec.reset()?;
         0
     } else {
         // later checkpoints are no prefixes of this prompt (none exist when resuming at the end)
         dec.checkpoint_trim(same as u32, false);
-        if st.unparked && stays {
-            // the copy left the decoder at the parked checkpoint
+        if (st.unparked && stays) || st.forked {
+            // the copy left the decoder at the checkpoint
         } else if st.parked && !st.unparked {
             // the live sequence was parked just now: the decoder still holds its cells, the
             // checkpoints went along with it
             dec.restore_from(&sess.shelf.last().unwrap().p, r_live as u32)?;
         } else if !at_end {
             dec.restore(r_live as u32)?;
+        }
+        if let Some((len, win, new)) = back {
+            if win {
+                dec.step_first(len);
+            }
+            if new {
+                dec.checkpoint_drop(len);
+            }
         }
         r_live
     };
@@ -135,13 +142,13 @@ pub(super) fn resume(
         let i = (0..sess.shelf.len())
             .min_by_key(|&i| sess.shelf[i].used)
             .unwrap();
-        dec.unpark_drop(sess.shelf.remove(i).p);
+        sess.evict(dec, st, i, "shelf_count");
     }
-    sess.clear();
     st.reused = start;
     st.resume = match () {
         _ if start == 0 => Resume::Reset,
         _ if st.unparked => Resume::Parked,
+        _ if st.forked => Resume::Fork,
         _ if at_end => Resume::Live,
         _ => Resume::Checkpoint,
     };
@@ -151,6 +158,7 @@ pub(super) fn resume(
 /// The start of [`generate_in`]: [`resume`], a reset when an image cell lies where no chunk
 /// reaches from that start, the image cells placed, and the prompt added to the draft shortlist,
 /// each timed into `st` (TODO DC2). Returns the first position to decode.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn begin(
     dec: &mut Decoder,
     sess: &mut Session,
@@ -158,9 +166,9 @@ pub(super) fn begin(
     prompt: &[u32],
     plan: &images::Plan<'_>,
     spec: bool,
-    cfg: &Config<'_>,
+    park: usize,
+    prefill: bool,
 ) -> Result<usize> {
-    let (park, prefill) = (cfg.park, cfg.prefill);
     let (np, t) = (prompt.len(), Instant::now());
     let mut start = resume(dec, sess, st, plan.ident(prompt), spec, park)?;
     let ch = Chunks::new(np, dec.ctx as usize);

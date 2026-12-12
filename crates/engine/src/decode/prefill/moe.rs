@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// The alternative stable sort is only available to benchmark builds.
+pub(super) fn sort_kernel(gpu: &Gpu) -> Result<Kernel> {
+    #[cfg(feature = "kernel-tuning")]
+    if let Ok(value) = std::env::var("PF_SORT_WG") {
+        let Ok(wg @ (256 | 512 | 1024)) = value.parse::<u32>() else {
+            return Err(gpu::Error::Shader(
+                "PF_SORT_WG expects 256, 512 or 1024".into(),
+            ));
+        };
+        return gpu.kernel("pf_moe_sort", kernels::XP_PF_MOE_SORT, 32, &[wg]);
+    }
+    gpu.kernel("pf_moe_sort", kernels::PF_MOE_SORT, 32, &[])
+}
+
 /// Push constants of `swiglu_pack16.comp`.
 #[repr(C)]
 #[derive(Clone, Copy)]

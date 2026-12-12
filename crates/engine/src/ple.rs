@@ -60,6 +60,17 @@ pub(crate) struct MixWinArgs {
 }
 unsafe impl Args for MixWinArgs {}
 
+/// One sequence's share of a verify window (TODO MA1, [`PleKernels::record_ple_window_seqs`]): its step
+/// header (word 2 = columns to commit), conv history and store, and its columns `c0 .. c0 + cols`.
+#[derive(Clone, Copy)]
+pub struct PleSeq {
+    pub step: u64,
+    pub win: u64,
+    pub store: u64,
+    pub c0: u32,
+    pub cols: u32,
+}
+
 /// Bytes of the PLE window store: the conv inputs of the last verify window, f32[4][8192].
 pub const STORE_BYTES: u64 = 4 * 8192 * 4;
 
@@ -225,7 +236,34 @@ impl PleKernels {
         res: u64,
         cols: u32,
     ) {
+        let seq = PleSeq {
+            step,
+            win,
+            store,
+            c0: 0,
+            cols,
+        };
+        self.record_ple_window_seqs(r, mv, w, s, eps, &[seq], e, res, cols)
+    }
+
+    /// [`PleKernels::record_ple_window`] for a window whose columns belong to several sequences (TODO
+    /// MA1): the key / value mat-vecs once over all columns, `ple_mix_win` once per sequence on its
+    /// columns with its conv history, its store and its step header.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_ple_window_seqs(
+        &self,
+        r: &mut Recorder<'_>,
+        mv: &MatVec,
+        w: &PleW,
+        s: &PleScratch,
+        eps: f32,
+        seqs: &[PleSeq],
+        e: u64,
+        res: u64,
+        cols: u32,
+    ) {
         use crate::matvec::Batch;
+        assert_eq!(seqs.iter().map(|q| q.cols).sum::<u32>(), cols);
         mv.record_batch(
             r,
             w.key_ty,
@@ -247,24 +285,27 @@ impl PleKernels {
             &Batch::cols(cols, 2048, 2048),
         );
         r.barrier();
-        r.dispatch(
-            &self.mix_win,
-            [4, 1, 1],
-            &MixWinArgs {
-                step,
-                key: s.key,
-                value: s.value,
-                res,
-                nk: w.nk,
-                nq: w.nq,
-                nc: w.nc,
-                cw: w.conv,
-                win,
-                store,
-                eps,
-                cols,
-            },
-        );
+        for q in seqs {
+            let c0 = q.c0 as u64;
+            r.dispatch(
+                &self.mix_win,
+                [4, 1, 1],
+                &MixWinArgs {
+                    step: q.step,
+                    key: s.key + c0 * 8192 * 4,
+                    value: s.value + c0 * 2048 * 4,
+                    res: res + c0 * 8192 * 4,
+                    nk: w.nk,
+                    nq: w.nq,
+                    nc: w.nc,
+                    cw: w.conv,
+                    win: q.win,
+                    store: q.store,
+                    eps,
+                    cols: q.cols,
+                },
+            );
+        }
     }
 
     /// Records only the lazy commit of the PLE conv history (TODO 6.4): the first `step word 2` columns

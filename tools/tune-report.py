@@ -27,6 +27,7 @@ KNOBS = {
     "attn_topk": "test wave / load group",
     "attn_score": "test threads / blocks per wave",
     "gdn_delta_win": "test workgroup size / rows per wave",
+    "pf_moe_sort": "test threads per expert",
     "pf_gdn_delta": "test workgroup size",
     "pack16": "pack16_order",
 }
@@ -82,6 +83,8 @@ def costs(runs, folder):
                 if k in ("attn_sparse", "attn_score", "attn_topk")
                 else "delta"
                 if k == "gdn_delta_win"
+                else "sort"
+                if k == "pf_moe_sort"
                 else "gdn"
                 if k == "pf_gdn_delta"
                 else "pack"
@@ -132,6 +135,7 @@ def report(folder):
     for name, fn in [
         ("pack", metrics.pack),
         ("gdn", metrics.gdns),
+        ("sort", metrics.sorts),
         ("gemm", metrics.gemms),
         ("shapes", metrics.chains),
     ]:
@@ -225,7 +229,8 @@ def compare(paths):
                 r["family"],
                 r["kernel"],
                 r["shape"]
-                if r["kernel"] in ("window-3col", "pf_gdn_delta-2048")
+                if r["kernel"]
+                in ("window-3col", "pf_gdn_delta-2048", "pf_moe_sort-2048")
                 else "",
             ): r
             for r in data

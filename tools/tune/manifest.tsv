@@ -19,9 +19,11 @@ k5	window_ab	window_ab	AB_SET=k5,KV_Q8=1	window-set
 k5b	window_ab	window_ab	AB_SET=k5b,KV_Q8=1	window-set
 k10	window_ab	window_ab	AB_SET=k10,KV_Q8=1	window-set
 z1	window_ab	window_ab	AB_SET=z1,KV_Q8=1	window-set
+ma	window_ab	window_ab	AB_SET=ma,KV_Q8=1	split-control
 cols	matvec	mv_cols	-	bits
 steps	window	window_vs_steps	KV_Q8=1	bits
 gdn	engine	decode::prefill::tune::gdn_ab	KV_Q8=1,PF_F16=1,PF_MAX_TOK=2048	gdn
+sort	engine	decode::prefill::tune::sort_ab	KV_Q8=1,PF_F16=1,PF_MAX_TOK=2048	sort
 pad	prefill	prefill_pad	KV_Q8=1,PF_F16=1,PF_MAX_TOK=2048,PAD_A=2048:256	bits
 deep	prefill	prefill_pad	KV_Q8=1,PF_F16=1,PF_MAX_TOK=2048,PAD_A=2048:256,PAD_B=2048:101:155	bits
 chunk	engine	decode::prefill::tune::chunk_ab	KV_Q8=1,PF_F16=1,PF_MAX_TOK=2048	chunk

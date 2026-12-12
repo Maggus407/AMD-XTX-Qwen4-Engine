@@ -96,6 +96,7 @@ fn rig_with(
             req,
             mut sink,
             cancel,
+            ..
         }) = rx.recv()
         {
             let (mut toks, pace, fail, round) = {
@@ -146,6 +147,7 @@ fn rig_with(
                 draft_n_accepted: 3,
                 eog: n == whole,
                 load_s: 0.0,
+                queue_s: 0.0625,
                 first_s: 0.5,
                 total_s: 0.75,
                 round_ms: vec![5.0, 7.0, 6.0, 9.0, 6.5],
@@ -329,6 +331,7 @@ async fn non_streaming_answer() {
         (t["ttft_ms"].as_f64(), t["total_ms"].as_f64()),
         (Some(500.0), Some(750.0))
     );
+    assert_eq!(t["queue_ms"].as_f64(), Some(62.5));
     assert_eq!(
         (t["draft_n"].as_u64(), t["draft_n_accepted"].as_u64()),
         (Some(4), Some(3))
@@ -934,6 +937,9 @@ async fn disconnect_cancels() {
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     let sc = r.script.lock().unwrap();
     assert_eq!(sc.cut, [true, true, false]);
+    assert_eq!(r.app.metrics.disconnected.load(Ordering::Relaxed), 2);
+    assert_eq!(r.app.metrics.failures.load(Ordering::Relaxed), 0);
+    assert_eq!(r.app.metrics.pending.load(Ordering::Relaxed), 0);
     assert!(
         sc.emitted[0] < 100 && sc.emitted[1] < 100,
         "{:?}",
@@ -1624,4 +1630,79 @@ async fn admission_survives_stream_headers_and_disconnect() {
     assert!(first.cancel.load(Ordering::Relaxed));
     first.sink.finish(Ok(GenStats::default()));
     assert_eq!(post("/v1/messages").await.unwrap().status(), StatusCode::OK);
+}
+
+/// A worker can disappear with a job in hand and several more in its receiver.
+/// Both a disconnected client and a client still reading SSE must stop counting as pending.
+#[tokio::test]
+async fn worker_loss_drains_pending_requests() {
+    let Some(w) = weights() else { return };
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let mut app = App::new(&w.model, 4096, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    app.stream_wait = Duration::ZERO;
+    let app = Arc::new(app);
+    let service = router(app.clone());
+    let post = || {
+        service.clone().oneshot(
+            Request::post("/v1/chat/completions")
+                .body(Body::from(
+                    json!({"messages":user("hi"), "stream":true}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let reading = post().await.unwrap();
+    assert_eq!(reading.status(), StatusCode::OK);
+    let active = rx.try_recv().unwrap();
+    for _ in 1..8 {
+        assert_eq!(post().await.unwrap().status(), StatusCode::OK);
+    }
+    assert_eq!(app.metrics.pending.load(Ordering::Relaxed), 8);
+    drop(rx);
+    drop(active);
+    let body = reading.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("engine thread is gone")
+    );
+    assert_eq!(app.metrics.pending.load(Ordering::Relaxed), 0);
+    assert_eq!(app.metrics.failures.load(Ordering::Relaxed), 8);
+
+    // All permits are available again. A new job reaches the dead channel.
+    let response = post().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("engine thread is gone")
+    );
+    assert_eq!(app.metrics.pending.load(Ordering::Relaxed), 0);
+    assert_eq!(app.metrics.failures.load(Ordering::Relaxed), 9);
+}
+
+/// Filling one conversation must never spend another one's context allowance.
+#[tokio::test]
+async fn last_context_position_and_independent_child() {
+    for ctx in [65536, 131072, 262144] {
+        let Some(r) = rig(ctx, "One two three.") else {
+            return;
+        };
+        let request = |n| json!({"messages":user(&" child".repeat(n)), "max_tokens":4096});
+        let (s, short) = chat(&r, request(1)).await;
+        assert_eq!(s, StatusCode::OK);
+        let overhead = short["usage"]["prompt_tokens"].as_u64().unwrap() as usize - 1;
+        let (s, last) = chat(&r, request(ctx - overhead - 1)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(last["usage"]["prompt_tokens"], ctx - 1);
+        assert_eq!(last["choices"][0]["finish_reason"], "length");
+        let (s, full) = chat(&r, request(ctx - overhead)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(full["error"]["type"], "exceed_context_size_error");
+        let (s, child) = chat(&r, request(2)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(child["usage"]["prompt_tokens"], overhead + 2);
+        assert_eq!(r.script.lock().unwrap().max_tokens, [4096, 1, 4096]);
+    }
 }

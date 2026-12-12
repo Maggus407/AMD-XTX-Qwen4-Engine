@@ -30,7 +30,9 @@
 
 use engine::decode::Decoder;
 use engine::sample::{Mt19937, N_VOCAB, SampleParams};
-use engine::spec::{Config, Depth, DraftSource, Generated, Session, generate, generate_in};
+use engine::spec::{
+    Config, Depth, DraftSource, Generated, ParkOutcome, Session, generate, generate_in,
+};
 use engine::weights::load;
 use gpu::Gpu;
 
@@ -1018,9 +1020,17 @@ fn cache_prompt_reset() {
     // but re-feeding A resumes from the parked sequence instead of re-prefilling.
     let mut sess2 = Session::default();
     go(&mut dec, &mut sess2, &prompt_a);
-    assert!(
-        sess2.park_live(&mut dec, Config::PARK),
-        "parking the live sequence failed"
+    assert_eq!(sess2.park_live(&mut dec, 0).unwrap(), ParkOutcome::Skipped);
+    dec.set_park_keep(u64::MAX);
+    assert_eq!(
+        sess2.park_live(&mut dec, Config::PARK).unwrap(),
+        ParkOutcome::Refused
+    );
+    assert_eq!(sess2.parked(), 0);
+    dec.set_park_keep(4 << 30);
+    assert_eq!(
+        sess2.park_live(&mut dec, Config::PARK).unwrap(),
+        ParkOutcome::Parked
     );
     sess2.clear();
     go(&mut dec, &mut Session::default(), &prompt_b);

@@ -24,6 +24,12 @@
 //!    `AB_SET=z1` (TODO Z1, 4th-column cost of the switches that lost at 3 columns): base; `w64` = as k6;
 //!    `wave64` = every mat-vec at wave64 (`MV_WAVE=64`); `shared` = `MVR_DEDUP=1`; `w64sh` = both;
 //!    `wave4` = every mat-vec at wave64 in 4-column windows only (`MV_WAVE4=64`, TODO Z4).
+//!    `AB_SET=ma` (TODO MA1, timing of a window over two sequences): base; `ma` = the columns split over
+//!    the decoder's sequence and a second one on its own state and caches (`Decoder::split_on`): 2
+//!    columns = 1 + 1, 3 = 2 + 1, 4 = 2 + 2 (1 column: the plain window); `ma31` = 3 columns as 1 + 2, 4
+//!    as 3 + 1. The second sequence is a copy of the first that then reads other tokens of the prompt.
+//!    Before the A/B a check: while both sequences read the same tokens at the same positions, the
+//!    second's columns give the first's logits bit for bit, in every split.
 //! 2. Ablation (`Decoder::set_skip`, as `examples/round_profile.rs`): windows behind the sequence that
 //!    are never accepted, every family left out in turn; family cost = full − without it.
 
@@ -91,14 +97,45 @@ fn window_ab() {
         p
     };
     let pos = std::cell::Cell::new(0usize);
-    let run = |dec: &mut Decoder, cols: usize| {
-        let p = pos.get();
-        let pl = ples(p, cols);
-        let (_, t) = dec
-            .window(&ids[p..p + cols], p as u32, &pl, &vec![greedy; cols])
+    // the second sequence of `AB_SET=ma`: its position, and where in the prompt its tokens come from
+    let (pos_b, tok_b) = (
+        std::cell::Cell::new(0usize),
+        std::cell::Cell::new(8000usize),
+    );
+    // one accepted window on the next tokens; GPU µs when span timing is on. `split` = (a, b): the
+    // window's columns are a of the decoder's sequence and b of the second one
+    let run = |dec: &mut Decoder, cols: usize, split: Option<(usize, usize)>| {
+        let (p, pb, tb) = (pos.get(), pos_b.get(), tok_b.get());
+        let Some((a, b)) = split else {
+            let pl = ples(p, cols);
+            let (_, t) = dec
+                .window(&ids[p..p + cols], p as u32, &pl, &vec![greedy; cols])
+                .unwrap();
+            dec.accept(cols as u32);
+            pos.set(p + cols);
+            return t.map_or(0.0, |t| t.total_us);
+        };
+        assert_eq!(a + b, cols);
+        let mut pl = ples(p, a);
+        pl.extend(ples(tb, b));
+        let (picks, t) = dec
+            .window_split(
+                (&ids[p..p + a], p as u32),
+                (&ids[tb..tb + b], pb as u32),
+                &pl,
+                &vec![greedy; cols],
+            )
             .unwrap();
-        dec.accept(cols as u32);
-        pos.set(p + cols);
+        assert!(
+            picks
+                .iter()
+                .all(|p| p.token < 248320 && p.margin.is_finite())
+        );
+        dec.accept(a as u32);
+        dec.accept_split(b as u32);
+        pos.set(p + a);
+        pos_b.set(pb + b);
+        tok_b.set(tb + b);
         t.map_or(0.0, |t| t.total_us)
     };
     #[cfg(feature = "kernel-tuning")]
@@ -128,14 +165,51 @@ fn window_ab() {
         pos.set(depth);
         // Complete one more block to exercise partial score tiles, then compare
         // all four widths on exactly the same state and position.
-        run(&mut dec, 4);
+        run(&mut dec, 4, None);
         dec.flush().unwrap();
         check_grid(&mut dec, &ids, &ples, &shapes, pos.get(), select);
     }
     #[cfg(not(feature = "kernel-tuning"))]
     assert!(set != "delta" && depth == 0, "build with kernel-tuning");
     for _ in 0..400 {
-        run(&mut dec, 4);
+        run(&mut dec, 4, None);
+    }
+    if set == "ma" {
+        // The check: the second sequence is a copy; on the same tokens at the same positions its
+        // columns are the first's, bit for bit. Windows of 1 column of each, so every split's first
+        // column of both sequences is compared, over 6 windows per split (commits included).
+        dec.split_on().unwrap();
+        for (a, b) in [(1usize, 1usize), (2, 1), (1, 2), (2, 2), (3, 1), (1, 3)] {
+            for _ in 0..6 {
+                let (n, p) = (a.min(b), pos.get());
+                let mut pl = ples(p, a);
+                pl.extend(ples(p, b));
+                dec.window_split(
+                    (&ids[p..p + a], p as u32),
+                    (&ids[p..p + b], p as u32),
+                    &pl,
+                    &vec![greedy; a + b],
+                )
+                .unwrap();
+                for c in 0..n {
+                    let (la, lb) = (
+                        dec.window_logits(c as u32).unwrap(),
+                        dec.window_logits((a + c) as u32).unwrap(),
+                    );
+                    assert!(la.iter().all(|x| x.is_finite()));
+                    let same = la.iter().zip(&lb).all(|(x, y)| x.to_bits() == y.to_bits());
+                    assert!(same, "split {a} + {b} at {p}: column {c} differs");
+                }
+                // both keep the columns they share
+                dec.accept(n as u32);
+                dec.accept_split(n as u32);
+                pos.set(p + n);
+            }
+        }
+        println!("split check: the second sequence's columns = the first's, 6 splits × 6 windows");
+        // from here on the second sequence reads other tokens
+        dec.split_on().unwrap();
+        pos_b.set(pos.get());
     }
     dec.set_span(true).unwrap();
     let base = dec.mv_shapes();
@@ -279,8 +353,11 @@ fn window_ab() {
             hc,
         ),
     ];
+    let ma: Vec<(&str, Shapes, HcShape)> =
+        vec![("base", base, hc), ("ma", base, hc), ("ma31", base, hc)];
     let mut configs = match set.as_str() {
         // Interleave distinct shapes from the single-sequence sets in one load.
+        // Leave the split-sequence control in its own process.
         "tune" => {
             let mut merged = Vec::new();
             for cfg in k6.into_iter().chain(k5).chain(k5b).chain(k10).chain(z1) {
@@ -298,6 +375,7 @@ fn window_ab() {
             .chain(shapes.split(','))
             .map(|name| (name, base, hc))
             .collect(),
+        "ma" => ma,
         "z1" => z1,
         "k10" => k10,
         "k6" => k6,
@@ -307,6 +385,15 @@ fn window_ab() {
     if let Ok(skip) = std::env::var("TUNE_AB_SKIP") {
         configs.retain(|(name, _, _)| *name == "base" || !skip.split(',').any(|s| s == *name));
     }
+    // the columns of a config's window by sequence (TODO MA1)
+    let split_of = |name: &str, cols: usize| match (name, cols) {
+        ("ma" | "ma31", 2) => Some((1, 1)),
+        ("ma", 3) => Some((2, 1)),
+        ("ma", 4) => Some((2, 2)),
+        ("ma31", 3) => Some((1, 2)),
+        ("ma31", 4) => Some((3, 1)),
+        _ => None,
+    };
     let rounds: usize =
         std::env::var("AB_ROUNDS").map_or(ROUNDS, |v| v.parse().expect("AB_ROUNDS"));
     let n_cfg = configs.len();
@@ -329,9 +416,10 @@ fn window_ab() {
             dec.set_mv_shapes(configs[ci].1).unwrap();
             dec.set_hc_shape(configs[ci].2).unwrap();
             for cols in 1..=4usize {
-                run(&mut dec, cols);
+                let sp = split_of(configs[ci].0, cols);
+                run(&mut dec, cols, sp);
                 for _ in 0..N {
-                    t[ci][cols - 1][round].push(run(&mut dec, cols));
+                    t[ci][cols - 1][round].push(run(&mut dec, cols, sp));
                 }
             }
         }
@@ -359,6 +447,9 @@ fn window_ab() {
     }
     let pos = pos.get();
     println!("context at the end of the A/B: {pos} tokens");
+    if set == "ma" {
+        println!("second sequence: {} tokens", pos_b.get());
+    }
 
     if set == "delta" || depth > 0 {
         dec.destroy();

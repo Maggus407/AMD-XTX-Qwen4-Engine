@@ -2,7 +2,7 @@
 //!
 //! * [`api`]: the HTTP routes; a chat request becomes a rendered, tokenized prompt and a [`worker::Job`].
 //! * [`worker`]: the job a request hands to the GPU thread, and what comes back.
-//! * [`engine_worker`]: that thread — lazy load, one request at a time on one session, idle unload.
+//! * [`engine_worker`] manages lazy loading, one or two resident sequences and idle unloading.
 //! * [`tower`]: the vision tower beside the model — image embeddings for the engine thread.
 //! * [`text`]: token bytes → reasoning / content deltas, stop strings.
 

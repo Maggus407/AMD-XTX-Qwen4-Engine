@@ -4,6 +4,7 @@ use super::*;
 mod cols;
 #[cfg(feature = "kernel-tuning")]
 mod tune;
+pub use cols::AttnSeq;
 
 pub struct AttnKernels {
     #[cfg(feature = "kernel-tuning")]

@@ -252,7 +252,7 @@ impl Prefill {
             mtp_in_batch: mtp_batch()
                 .then(|| k("pf_mtp_in", kernels::PF_MTP_IN))
                 .transpose()?,
-            sort: k("pf_moe_sort", kernels::PF_MOE_SORT)?,
+            sort: moe::sort_kernel(gpu)?,
             gather: k("pf_moe_gather", kernels::PF_MOE_GATHER)?,
             attn_q8: gpu.kernel("pf_attn_q8", kernels::PF_ATTN_Q8, 32, &[0, 0])?,
             attn_q8_ring: (hot != 0)

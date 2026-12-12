@@ -166,6 +166,9 @@ impl<'g> Decoder<'g> {
         for b in &self.slot_free {
             add("checkpoints (free)", b);
         }
+        for (c, b) in self.seats_rows() {
+            add(c, b);
+        }
         let e = self.elog_bytes();
         if e > 0 {
             rows.push(("expert log", Heap::Host, e));

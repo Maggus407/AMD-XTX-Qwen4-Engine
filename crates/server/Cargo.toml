@@ -1,6 +1,6 @@
 [package]
 name = "server"
-description = "OpenAI-compatible HTTP server in front of the engine (one request at a time)"
+description = "OpenAI-compatible HTTP server with one or two resident conversations"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

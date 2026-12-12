@@ -14,6 +14,9 @@ use gpu::Gpu;
 use serde_json::json;
 use std::path::Path;
 
+#[path = "prefill/boundary.rs"]
+mod boundary;
+
 const CTX: u32 = 65536;
 
 fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
@@ -709,7 +712,7 @@ fn prefill_attn_wmma() {
     );
 }
 
-/// The pair form of the WMMA attention (`pf_pair_union` + `pf_attn_pair`, `PF_ATTN_PAIR=1`, TODO D2) in
+/// The default WMMA attention (paired dense rounds, independent sparse rounds, TODO D2) in
 /// the same comparison. Queries, cells and weights are single f16 there, so the distance is recorded and
 /// only bounded loosely (prefill has no quality gate since 2026-12-09): a wrong union or mask is far
 /// outside it. `PF_ATTN_KERNEL=wmma` compares against `pf_attn_q8` instead (the same sums in exact
@@ -843,8 +846,8 @@ fn attn_against_sparse(switch: &str, what: &str, len: usize, bound: Option<(f64,
 
 /// Chunks of any size (TODO 7.7): a chunk runs padded to 64 tokens, and the padding must leave nothing
 /// behind. 2,304 tokens (across the indexer boundary at 2,052) through chunks of 1,024 + 1,024 + 256 and
-/// through 1,000 + 37 + 1 + 513 + 290 + 463, with MTP cells: `h_nextn` of every 7th token and of each
-/// chunk's last token, then the logits and 2 drafts of 16 following positions (which read every state the
+/// through 1,000 + 37 + 1 + 513 + 290 + 463, with MTP cells: `h_nextn` of every token, then
+/// the logits and 2 drafts of 16 following positions (which read every state the
 /// chunks left: caches, rings, GDN states, conv windows, PLE history, MTP cache) must be equal bit for bit.
 ///
 /// `cargo test -p engine --release --test prefill prefill_pad -- --ignored --nocapture`  (also with KV_Q8=1)
@@ -865,7 +868,7 @@ fn prefill_pad() {
     )
     .unwrap();
     let greedy = SampleParams::greedy();
-    type Out = (Vec<(usize, Vec<u32>)>, Vec<(Vec<u32>, Vec<u32>)>);
+    type Out = (Vec<Vec<u32>>, Vec<(Vec<u32>, Vec<u32>)>);
     let run = |dec: &mut Decoder, chunks: &[usize]| -> Out {
         assert_eq!(chunks.iter().sum::<usize>(), np);
         dec.reset().unwrap();
@@ -874,9 +877,9 @@ fn prefill_pad() {
             assert!(dec.prefill_fits(pos as u32, n as u32) && dec.prefill_ready(pos as u32));
             dec.prefill(&c.ids[pos..pos + n], pos as u32, &c.ples(pos, n), true)
                 .unwrap();
-            for t in (0..n).filter(|t| (pos + t) % 7 == 0 || t + 1 == n) {
+            for t in 0..n {
                 let r = dec.prefill_residual(t as u32).unwrap();
-                rows.push((pos + t, r.iter().map(|v| v.to_bits()).collect()));
+                rows.push(r.iter().map(|v| v.to_bits()).collect());
             }
             pos += n;
         }
@@ -894,75 +897,40 @@ fn prefill_pad() {
             .collect();
         (rows, tail)
     };
-    let (rows_a, tail_a) = run(&mut dec, &[1024, 1024, 256]);
-    // PAD_B=<sizes,…> PAD_REPS=<n>: other chunkings, repeated (the first failure of 2026-12-06 was
-    // intermittent); PAD_A likewise for the reference chunking.
     let list = |name: &str, d: &[usize]| -> Vec<usize> {
-        std::env::var(name).ok().map_or(d.to_vec(), |v| {
-            v.split(',').map(|x| x.parse().unwrap()).collect()
-        })
+        std::env::var(name).map_or_else(
+            |_| d.to_vec(),
+            |v| v.split(',').map(|x| x.parse().unwrap()).collect(),
+        )
     };
-    let b_chunks = list("PAD_B", &[1000, 37, 1, 513, 290, 463]);
+    let a = list("PAD_A", &[1024, 1024, 256]);
+    let b = list("PAD_B", &[1000, 37, 1, 513, 290, 463]);
     let reps = list("PAD_REPS", &[1])[0];
-    if std::env::var("PAD_A").is_ok() || reps > 1 {
-        let mut fails = 0;
-        for rep in 0..reps {
-            let (rows_x, tail_x) = if std::env::var("PAD_A").is_ok() {
-                run(&mut dec, &list("PAD_A", &[]))
-            } else {
-                (rows_a.clone(), tail_a.clone())
-            };
-            let (rows_b, tail_b) = run(&mut dec, &b_chunks);
-            let first = rows_x
-                .iter()
-                .filter_map(|(pos, a)| {
-                    let (_, b) = rows_b.iter().find(|(p, _)| p == pos)?;
-                    (a != b).then_some(*pos)
-                })
-                .min();
-            let tails = tail_x.iter().zip(&tail_b).filter(|(a, b)| a != b).count();
-            println!(
-                "rep {rep}: first differing h_nextn {first:?}, tail positions differing {tails}"
-            );
-            fails += (first.is_some() || tails > 0) as usize;
-        }
-        println!("{fails} of {reps} repetitions differ");
-        dec.destroy();
-        dw.free(&g);
-        assert_eq!(fails, 0);
-        return;
-    }
-    let (rows_b, tail_b) = run(&mut dec, &b_chunks);
-    let mut bad = 0usize;
-    // the sampled positions differ where the chunk ends differ: compare the common ones
-    let mut n_rows = 0usize;
-    for (pos, a) in &rows_a {
-        let Some((_, b)) = rows_b.iter().find(|(p, _)| p == pos) else {
-            continue;
-        };
-        n_rows += 1;
-        let d = a.iter().zip(b).filter(|(x, y)| x != y).count();
-        if d > 0 {
-            bad += 1;
-            if bad <= 8 {
-                println!("  h_nextn of token {pos}: {d} of 8192 values differ");
+    assert!(reps > 0);
+    let mut bad = 0;
+    for rep in 0..reps {
+        let (rows_a, tail_a) = run(&mut dec, &a);
+        let (rows_b, tail_b) = run(&mut dec, &b);
+        assert_eq!((rows_a.len(), rows_b.len()), (np, np));
+        let first = rows_a.iter().zip(&rows_b).position(|(a, b)| a != b);
+        let tails = tail_a.iter().zip(&tail_b).filter(|(a, b)| a != b).count();
+        println!(
+            "rep {rep}: {np} rows, first differing h_nextn {first:?}, tail positions differing {tails}"
+        );
+        for (i, (a, b)) in tail_a.iter().zip(&tail_b).enumerate() {
+            if a != b {
+                let d = a.1.iter().zip(&b.1).filter(|(x, y)| x != y).count();
+                println!(
+                    "  position {}: {d} logits differ, drafts {:?} / {:?}",
+                    np + i,
+                    a.0,
+                    b.0
+                );
             }
         }
+        bad += usize::from(first.is_some() || tails > 0);
     }
-    println!("h_nextn: {n_rows} tokens compared, {bad} differ");
-    for (i, (a, b)) in tail_a.iter().zip(&tail_b).enumerate() {
-        let d = a.1.iter().zip(&b.1).filter(|(x, y)| x != y).count();
-        if d > 0 || a.0 != b.0 {
-            bad += 1;
-            println!(
-                "  position {}: {d} logits differ, drafts {:?} / {:?}",
-                np + i,
-                a.0,
-                b.0
-            );
-        }
-    }
-    println!("{ns} following positions: logits and drafts compared");
+    println!("{bad} of {reps} repetitions differ");
     dec.destroy();
     dw.free(&g);
     assert_eq!(bad, 0);

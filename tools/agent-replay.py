@@ -24,6 +24,14 @@ per request; `max_tokens` 1 unless a block decodes. Blocks (each on a fresh serv
      again, then both conversations again
   F  small appends (TODO TT3): at 64K and 245K a reply and a user message of 0 ... 48 words behind the
      live sequence, about 17 ... 70 new tokens (`timings.prompt_n` has the count)
+  G  several agents at once (TODO MA1): `--agents N` copies of the session on the same system part and
+     tools, each with its own task line, seeds, turn sizes (G2c's, rotated) and tool results (its own
+     part of `long250k.txt`), each on its own thread: the first request, then `--turns` scripted turns,
+     every request decoding up to `--gen` tokens. All start together; `--pause LO,HI` waits that many
+     seconds (uniform, seeded) after every reply, a tool running. Rows carry `agent`; the summary
+     (stderr and `<out>.summary.json`) has per agent TTFT, `timings.queue_ms`, turn time, parks and
+     re-read tokens, and the makespan (`tools/replay_agents.py`). No append check: a reply of more
+     than one token ends past the prompt, the next turn starts at a checkpoint.
 
 Every row has the client's first-event and total times beside the server's `timings`, and the prompt's
 token count. Append-only requests (the previous request's prompt is a prefix and ended the live
@@ -37,6 +45,7 @@ import json
 import os
 import random
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -82,8 +91,10 @@ class Text:
 
 
 class Session:
-    def __init__(self, a):
+    def __init__(self, a, agent=None, rows=None, lock=None):
         self.a = a
+        self.agent = agent  # block G: this session's number
+        self.lock = lock or threading.Lock()
         u = urllib.parse.urlparse(a.url)
         self.host, self.port = u.hostname, u.port or 80
         self.base = json.load(open(os.path.join(WORK, "qwen-toolcall.json")))
@@ -94,7 +105,7 @@ class Session:
         self.messages = list(self.base["messages"])
         self.prev = None  # (token count, token ids or None) of the request that ended the live sequence
         self.live_session = False  # that request's messages were the session's own (grow, rebase, compacted)
-        self.rows = open(a.out, "w")
+        self.rows = rows or open(a.out, "w")
         self.misses = 0
         self.plain = False  # requests without the session's tools and template arguments (block E)
         self.t0 = time.time()
@@ -126,9 +137,11 @@ class Session:
     def send(self, kind, messages, n=1, append_only=False, session=False, **more):
         """One request; returns its row. `append_only`: it extends the prompt that ended the live
         sequence; `session`: `messages` are the session's own history."""
-        seed = self.a.seed * 100000 + self.turn * 10 + len(more)
+        seed = self.a.seed * 100000 + self.turn * 10 + len(more) + 7919 * (self.agent or 0)
         ids = self.tokens(messages) if (self.a.dry or self.a.ids) else None
         row = {"block": self.a.block, "kind": kind, "turn": self.turn, "max_tokens": n, **more}
+        if self.agent is not None:
+            row["agent"] = self.agent
         if ids is not None:
             row["prompt_tokens_rendered"] = len(ids)
             if self.prev and self.prev[1] is not None:
@@ -190,12 +203,14 @@ class Session:
 
     def write(self, row):
         row["t"] = round(time.time() - self.t0, 2)
-        self.rows.write(json.dumps(row) + "\n")
-        self.rows.flush()
         t = row.get("timings") or {}
-        print(f"{row['t']:8.1f} {row['kind']:<9} turn {row['turn']:>3} prompt {row.get('prompt_tokens') or row.get('prompt_tokens_rendered')}"
-              f" cache {t.get('cache_n')} new {t.get('prompt_n')} resume {t.get('resume')} ttft {t.get('ttft_ms', 0):.0f} ms"
-              f" (client {row.get('client_first_ms', 0):.0f}) gen {t.get('predicted_n')}", flush=True)
+        with self.lock:
+            self.rows.write(json.dumps(row) + "\n")
+            self.rows.flush()
+            who = "" if self.agent is None else f"a{self.agent} queue {t.get('queue_ms', 0):.0f} ms "
+            print(f"{row['t']:8.1f} {who}{row['kind']:<9} turn {row['turn']:>3} prompt {row.get('prompt_tokens') or row.get('prompt_tokens_rendered')}"
+                  f" cache {t.get('cache_n')} new {t.get('prompt_n')} resume {t.get('resume')} ttft {t.get('ttft_ms', 0):.0f} ms"
+                  f" (client {row.get('client_first_ms', 0):.0f}) gen {t.get('predicted_n')}", flush=True)
 
     # the session -------------------------------------------------------------------------------
 
@@ -342,14 +357,23 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--url", default="http://127.0.0.1:18090")
     p.add_argument("--model", default="amd-engine")
-    p.add_argument("--block", choices="ABCDEF", required=True)
+    p.add_argument("--block", choices="ABCDEFG", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--ctx", type=int, default=262144)
     p.add_argument("--timeout", type=float, default=900)
     p.add_argument("--dry", action="store_true", help="render and tokenize only, no chat request")
     p.add_argument("--ids", action="store_true", help="also tokenize every request when not dry")
+    p.add_argument("--agents", type=int, default=2, help="block G: sessions at once")
+    p.add_argument("--turns", type=int, default=12, help="block G: scripted turns per agent after its first request")
+    p.add_argument("--gen", type=int, default=128, help="block G: max_tokens of every request")
+    p.add_argument("--pause", type=lambda v: tuple(float(x) for x in v.split(",")), default=None,
+                   help="block G: LO,HI seconds an agent waits after a reply")
     a = p.parse_args()
+    if a.block == "G":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves it out
+        import replay_agents
+        sys.exit(replay_agents.run(a, Session, TURNS))
     s = Session(a)
     getattr(s, "block_" + a.block.lower())()
     print(f"block {a.block}: {s.turn} turns, {s.misses} append misses", file=sys.stderr)

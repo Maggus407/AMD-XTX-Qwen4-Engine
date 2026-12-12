@@ -1,4 +1,4 @@
-//! KT2/KT3. Compare GEMM and GDN variants in a complete serving chunk, using the same
+//! KT2/KT3. Compare GEMM, sort and GDN variants in a complete serving chunk, using the same
 //! decoder, token positions, PLE rows and cache format. No timed readbacks.
 use super::{Decoder, gemm};
 use crate::weights::load;
@@ -7,7 +7,7 @@ use gpu::Gpu;
 #[test]
 #[ignore = "needs the GPU"]
 fn chunk_ab() {
-    compare(false);
+    compare(Trial::Gemm);
 }
 
 /// Same 32-lane reductions and eight state rows per wave. Measure only how
@@ -15,10 +15,23 @@ fn chunk_ab() {
 #[test]
 #[ignore = "needs the GPU"]
 fn gdn_ab() {
-    compare(true);
+    compare(Trial::Gdn);
 }
 
-fn compare(gdn: bool) {
+#[test]
+#[ignore = "needs the GPU"]
+fn sort_ab() {
+    compare(Trial::Sort);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Trial {
+    Gemm,
+    Gdn,
+    Sort,
+}
+
+fn compare(trial: Trial) {
     const N: usize = 2048;
     let weights = model::Weights::open(gguf::locate::model_path()).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&weights.model).unwrap();
@@ -44,7 +57,7 @@ fn compare(gdn: bool) {
     dec.set_span(true).unwrap();
     let forms = [gemm::Form::default(), gemm::Form::from_env()];
     let mut variants = vec![];
-    if gdn {
+    if trial == Trial::Gdn {
         let skip = std::env::var("GDN_WG_SKIP").unwrap_or_default();
         for wg in [32, 64, 256, 512] {
             if skip.split(',').any(|w| w == wg.to_string()) {
@@ -55,9 +68,25 @@ fn compare(gdn: bool) {
                 .unwrap();
             variants.push((wg, kernel));
         }
+    } else if trial == Trial::Sort {
+        let skip = std::env::var("SORT_WG_SKIP").unwrap_or_default();
+        for wg in [256, 512, 1024] {
+            if skip.split(',').any(|w| w == wg.to_string()) {
+                continue;
+            }
+            let kernel = g
+                .kernel("pf_moe_sort", gpu::kernels::XP_PF_MOE_SORT, 32, &[wg])
+                .unwrap();
+            sort::check(&g, &kernel);
+            variants.push((wg, kernel));
+        }
     }
-    assert!(!gdn || !variants.is_empty(), "no GDN variants left");
-    let count = if gdn { 1 + variants.len() } else { 2 };
+    let count = if trial == Trial::Gemm {
+        2
+    } else {
+        1 + variants.len()
+    };
+    assert!(count >= 2, "no variants left");
     let mut reference = Vec::new();
     for round in 0..=8 {
         let mut us = vec![0.0; count];
@@ -66,18 +95,26 @@ fn compare(gdn: bool) {
             dec.reset().unwrap();
             let pf = dec.pf.as_mut().unwrap();
             assert!(!pf.gemm.split, "use PF_F16=1");
-            if !gdn {
+            if trial == Trial::Gemm {
                 pf.gemm.form.set(forms[i]);
             } else if i > 0 {
                 let (wg, candidate) = &mut variants[i - 1];
-                pf.delta_groups = 512 / *wg;
-                std::mem::swap(&mut pf.delta, candidate);
+                if trial == Trial::Sort {
+                    std::mem::swap(&mut pf.sort, candidate);
+                } else {
+                    pf.delta_groups = 512 / *wg;
+                    std::mem::swap(&mut pf.delta, candidate);
+                }
             }
             us[i] = dec.prefill(ids, 0, &ple, true).unwrap().unwrap().total_us;
-            if gdn && i > 0 {
+            if trial != Trial::Gemm && i > 0 {
                 let pf = dec.pf.as_mut().unwrap();
-                std::mem::swap(&mut pf.delta, &mut variants[i - 1].1);
-                pf.delta_groups = 4;
+                if trial == Trial::Sort {
+                    std::mem::swap(&mut pf.sort, &mut variants[i - 1].1);
+                } else {
+                    std::mem::swap(&mut pf.delta, &mut variants[i - 1].1);
+                    pf.delta_groups = 4;
+                }
             }
             if round == 0 {
                 // All h_nextn rows occupy one contiguous range (prefill_residual).
@@ -94,9 +131,10 @@ fn compare(gdn: bool) {
                 }
             }
         }
-        if round > 0 && gdn {
+        if round > 0 && trial != Trial::Gemm {
+            let label = if trial == Trial::Sort { "SORT" } else { "GDN" };
             for (i, (wg, _)) in variants.iter().enumerate() {
-                println!("GDN {wg} {round} {:.3} {:.3}", us[0], us[i + 1]);
+                println!("{label} {wg} {round} {:.3} {:.3}", us[0], us[i + 1]);
             }
         } else if round > 0 {
             println!("CHUNK {round} {:.3} {:.3}", us[0], us[1]);
@@ -108,3 +146,5 @@ fn compare(gdn: bool) {
     dec.destroy();
     dw.free(&g);
 }
+
+mod sort;

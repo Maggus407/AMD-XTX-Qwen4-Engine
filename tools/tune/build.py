@@ -78,7 +78,7 @@ def build(dest, blocking, independent):
     assert (dest / "mv_q8_0.spv").is_file()
     meta = {
         "kernels": tree(Path("kernels")),
-        "attention": "independent" if independent else "paired",
+        "attention": "independent" if independent else "dense-pairs",
         "wait": "blocking" if blocking else "poll",
         "files": {
             f.name: digest(f)

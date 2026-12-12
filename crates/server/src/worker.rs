@@ -1,7 +1,7 @@
 //! What the HTTP layer hands to the one thread that owns the GPU.
 //!
-//! Jobs go through a channel and are served one at a time, in order ([`crate::engine_worker::run`];
-//! the tests put a scripted worker behind the same channel).
+//! [`crate::engine_worker::run`] takes jobs in order. With two resident sequences,
+//! compatible jobs can run together. Tests use a scripted worker on the same channel.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -85,8 +85,11 @@ pub struct GenStats {
     pub eog: bool,
     /// The model was loaded for this request: seconds.
     pub load_s: f64,
+    /// Seconds the job lay in the channel behind other jobs before the worker took it (TODO MA1; the
+    /// load it waited for is `load_s`, not this).
+    pub queue_s: f64,
     /// Seconds from the start of the prompt to the first produced token, and for the whole
-    /// generation (prompt included; not the time in the queue or the load).
+    /// generation (prompt included; not the time in the queue, `queue_s`, or the load).
     pub first_s: f64,
     pub total_s: f64,
     /// Milliseconds of each generation round (draft + window, or one plain step), in order.
@@ -129,9 +132,21 @@ pub struct SessionTimes {
     pub pre_resume_s: f64,
     pub pre_short_s: f64,
     pub pre_join_s: f64,
+    /// The live sequence found no room in host memory and is lost; parked sequences released and
+    /// checkpoints of parked sequences given up for room (TODO MA5).
+    pub park_refused: bool,
+    pub evicted_n: usize,
+    pub thinned_n: usize,
+    pub cache_events: Vec<engine::spec::CacheEvent>,
+    pub cache_memory: Option<engine::spec::CacheMemory>,
     /// Blocks promoted into the slot cache during the request (trunk caches, MTP cache); `None`
     /// without a slot cache.
     pub slot_promotions: Option<[u64; 2]>,
+    /// The resident sequence that took the request, whether the decoder changed to it for this
+    /// request, and the seconds of that (TODO MA2; 0 / false / 0 with one sequence).
+    pub seq: usize,
+    pub switched: bool,
+    pub switch_s: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -153,4 +168,6 @@ pub struct Job {
     pub sink: Box<dyn Sink>,
     /// Set when nobody waits for the answer any more.
     pub cancel: Arc<AtomicBool>,
+    /// When the HTTP layer put the job into the channel ([`GenStats::queue_s`]).
+    pub queued: std::time::Instant,
 }

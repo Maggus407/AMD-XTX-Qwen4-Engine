@@ -249,6 +249,7 @@ impl<'g> Decoder<'g> {
     pub fn prefill_ready(&self, pos: u32) -> bool {
         self.awaiting == 0
             && self.commit == 0
+            && self.step_first != Some(pos)
             && self.mtp_pos == pos
             && match self.h_src {
                 HSrc::Zero => pos == 0,

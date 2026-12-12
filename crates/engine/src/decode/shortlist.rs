@@ -11,6 +11,7 @@ impl<'g> Decoder<'g> {
     pub fn set_shortlist(&mut self, ids: &[u32], ring: u32) -> Result<()> {
         self.cmd_draft.clear();
         self.cmd_mtp = None;
+        self.seats_stale();
         if let Some(sl) = self.short.take() {
             self.gpu.free(sl.head);
             self.gpu.free(sl.map);

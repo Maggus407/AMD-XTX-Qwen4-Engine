@@ -5,7 +5,7 @@ use super::*;
 enum Msg {
     Delta(Delta),
     Done {
-        stats: GenStats,
+        stats: Box<GenStats>,
         stopped: bool,
         /// The answer has tool calls.
         calls: bool,
@@ -19,6 +19,17 @@ struct ChatSink {
     text: TextStream,
     tx: UnboundedSender<Msg>,
     _slot: Admission,
+    finished: bool,
+}
+
+impl Drop for ChatSink {
+    fn drop(&mut self) {
+        // A dead worker drops its receiver (including queued jobs), and a
+        // failed send returns the job. Neither path calls Sink::finish.
+        if !self.finished {
+            self.app.metrics.complete(None, false);
+        }
+    }
 }
 
 impl Sink for ChatSink {
@@ -33,35 +44,23 @@ impl Sink for ChatSink {
     }
 
     fn finish(mut self: Box<Self>, result: Result<GenStats, Failure>) {
-        let m = &self.app.metrics;
-        m.pending.fetch_sub(1, Ordering::Relaxed);
+        self.finished = true;
+        self.app
+            .metrics
+            .complete(result.as_ref().ok(), self.tx.is_closed());
         match result {
             Ok(stats) => {
-                m.prompt_tokens
-                    .fetch_add(stats.prompt_n as u64, Ordering::Relaxed);
-                m.cached_tokens
-                    .fetch_add(stats.cache_n as u64, Ordering::Relaxed);
-                m.predicted_tokens
-                    .fetch_add(stats.predicted_n as u64, Ordering::Relaxed);
-                m.prompt_us
-                    .fetch_add((stats.prompt_s * 1e6) as u64, Ordering::Relaxed);
-                m.predicted_us
-                    .fetch_add((stats.predicted_s * 1e6) as u64, Ordering::Relaxed);
-                m.drafted.fetch_add(stats.draft_n as u64, Ordering::Relaxed);
-                m.accepted
-                    .fetch_add(stats.draft_n_accepted as u64, Ordering::Relaxed);
                 let d = self.text.finish();
                 if !d.is_empty() {
                     let _ = self.tx.send(Msg::Delta(d));
                 }
                 let _ = self.tx.send(Msg::Done {
-                    stats,
+                    stats: Box::new(stats),
                     stopped: self.text.stopped(),
                     calls: self.text.tool_calls() > 0,
                 });
             }
             Err(f) => {
-                m.failures.fetch_add(1, Ordering::Relaxed);
                 let _ = self.tx.send(Msg::Failed(f));
             }
         }
@@ -160,11 +159,12 @@ async fn chat_inner(app: Arc<App>, slot: Admission, body: Bytes) -> Result<Respo
             text,
             tx,
             _slot: slot.clone(),
+            finished: false,
         }),
         cancel,
+        queued: std::time::Instant::now(),
     };
     if app.jobs.send(job).is_err() {
-        app.metrics.pending.fetch_sub(1, Ordering::Relaxed);
         return Err(Failure::Unavailable("the engine thread is gone".into()).into());
     }
     let gone = || ApiError::from(Failure::Internal("the engine thread is gone".into()));

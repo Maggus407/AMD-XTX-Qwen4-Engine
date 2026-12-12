@@ -49,7 +49,7 @@ impl<'g> Decoder<'g> {
     pub fn set_span(&mut self, span: bool) -> Result<()> {
         if self.span != span {
             self.span = span;
-            self.rerecord_all()?;
+            self.rerecord_every()?;
         }
         Ok(())
     }
@@ -58,7 +58,7 @@ impl<'g> Decoder<'g> {
     pub fn set_timed(&mut self, timed: bool) -> Result<()> {
         if self.timed != timed {
             self.timed = timed;
-            self.rerecord_all()?;
+            self.rerecord_every()?;
         }
         Ok(())
     }
@@ -70,7 +70,7 @@ impl<'g> Decoder<'g> {
     pub fn set_skip(&mut self, families: &str) -> Result<()> {
         if self.skip != families {
             self.skip = families.to_string();
-            self.rerecord_all()?;
+            self.rerecord_every()?;
         }
         Ok(())
     }
@@ -79,7 +79,7 @@ impl<'g> Decoder<'g> {
     #[cfg(feature = "kernel-tuning")]
     pub fn set_route(&mut self, name: &str) -> Result<()> {
         self.k.moe.select_route(self.gpu, name)?;
-        self.rerecord_all()
+        self.rerecord_every()
     }
 
     /// KT3. Change the Q8 sparse or indexer pipeline between batches on an untiered cache.
@@ -89,7 +89,7 @@ impl<'g> Decoder<'g> {
             self.kv_q8 && self.k.attn.hot == 0 && !self.k.attn.win_score && !self.k.attn.xp_sparse
         );
         self.k.attn.select_grid(self.gpu, name)?;
-        self.rerecord_all()
+        self.rerecord_every()
     }
 
     /// KT3. Switch both the verify and flush grids between timed batches.
@@ -97,7 +97,7 @@ impl<'g> Decoder<'g> {
     pub fn set_window_delta(&mut self, name: &str) -> Result<()> {
         self.k.gdn.select_delta(self.gpu, name)?;
         self.cmd_flush = None;
-        self.rerecord_all()
+        self.rerecord_every()
     }
 
     /// Timing experiments (TODO K6): every recording from now on uses these mat-vec shapes, so one
@@ -106,7 +106,7 @@ impl<'g> Decoder<'g> {
         if self.k.mv.shapes != shapes {
             shapes.check();
             self.k.mv.shapes = shapes;
-            self.rerecord_all()?;
+            self.rerecord_every()?;
         }
         Ok(())
     }
@@ -122,7 +122,7 @@ impl<'g> Decoder<'g> {
         if self.k.hcf.shape != shape {
             shape.check();
             self.k.hcf.shape = shape;
-            self.rerecord_all()?;
+            self.rerecord_every()?;
         }
         Ok(())
     }
@@ -138,6 +138,7 @@ impl<'g> Decoder<'g> {
         if self.mtp_full_cell != full {
             self.mtp_full_cell = full;
             self.cmd_draft.clear();
+            self.seats_stale();
         }
     }
 
@@ -146,14 +147,29 @@ impl<'g> Decoder<'g> {
         !self.skip.split(',').any(|x| x == f)
     }
 
-    /// Drops every recorded command buffer and records the step again (after a switch changed).
+    /// Drops every recorded command buffer of the decoder's sequence and records the step again
+    /// (after something of that sequence changed: its kernel forms, its host blocks).
     pub(super) fn rerecord_all(&mut self) -> Result<()> {
         self.cmd_mtp = None;
         self.cmd_win = [None, None, None, None];
         self.cmd_winq = [None, None, None, None];
+        if let Some(sp) = &mut self.split {
+            sp.cmds.clear();
+            sp.drafts.clear();
+        }
+        if let Some(p) = &mut self.pair {
+            p.drop_cmds();
+        }
+        self.pair_idle.clear();
         self.elog_clear_cmds();
         self.cmd_draft.clear();
         self.rerecord()
+    }
+
+    /// [`Decoder::rerecord_all`] after a change every resident sequence's recordings depend on.
+    pub(super) fn rerecord_every(&mut self) -> Result<()> {
+        self.seats_stale();
+        self.rerecord_all()
     }
 
     /// Debug: from now on every step also copies the residual after each layer and each attention
@@ -161,6 +177,7 @@ impl<'g> Decoder<'g> {
     pub fn enable_snapshots(&mut self) -> Result<()> {
         if self.snap.is_none() {
             self.snap = Some(self.gpu.buffer(Heap::Device, SNAP_BYTES)?);
+            self.seats_stale();
             self.rerecord()?;
         }
         Ok(())

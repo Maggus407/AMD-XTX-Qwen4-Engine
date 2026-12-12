@@ -8,14 +8,24 @@ impl<'g> Decoder<'g> {
     /// read once per window where the kernel allows it (dense mat-vecs, mixers, router, shared expert).
     /// GDN states, conv windows and the PLE history are not advanced (lazy commit, TODO 6.4).
     /// `log`: also copy each layer's routed expert ids to the expert log (TODO B5).
+    /// `split` = (a, b): the first `a` columns are the decoder's sequence, the other `b` the second
+    /// one's ([`Decoder::split_on`], TODO MA1) — the sequence-bound kernels once per sequence.
     pub(super) fn record_window(
         &self,
         cols: u32,
         quiet: bool,
         log: bool,
+        split: Option<(u32, u32)>,
     ) -> Result<(Commands<'g>, u64)> {
         let (k, s) = (&self.k, &self.ws);
         let step = self.step.addr;
+        // (step header, first column, columns) per sequence; the second with its own buffers
+        let second = split.map(|(a, b)| {
+            assert_eq!(a + b, cols);
+            (self.second().expect("a second sequence"), a, b)
+        });
+        let second = second.as_ref().map(|(sp, a, b)| (sp, *a, *b));
+        let own_cols = second.map_or(cols, |(_, a, _)| a);
         let mut r: Recorder<'g> = if self.span && !self.timed {
             self.gpu.record_span()?
         } else {
@@ -59,16 +69,30 @@ impl<'g> Decoder<'g> {
                         s.res[cur],
                     );
                 } else {
-                    k.ple.record_ple_window(
+                    let mut seqs = vec![crate::ple::PleSeq {
+                        step,
+                        win: self.ple_win,
+                        store: self.ple_store,
+                        c0: 0,
+                        cols: own_cols,
+                    }];
+                    if let Some((sp, a, b)) = second {
+                        seqs.push(crate::ple::PleSeq {
+                            step: step + STEP_SEQ_B,
+                            win: sp.ple_win,
+                            store: sp.ple_store,
+                            c0: a,
+                            cols: b,
+                        });
+                    }
+                    k.ple.record_ple_window_seqs(
                         &mut r,
                         &k.mv,
                         &self.ple,
                         &s.ple,
                         self.eps,
-                        step,
+                        &seqs,
                         step + STEP_WIN_PLE,
-                        self.ple_win,
-                        self.ple_store,
                         s.res[cur],
                         cols,
                     );
@@ -99,32 +123,57 @@ impl<'g> Decoder<'g> {
                         Mixer::Gdn(w, st) if plain("gdn") => k
                             .gdn
                             .record(&mut r, &k.mv, w, &s.gdn, self.eps, *st, s.mixed, s.out),
-                        Mixer::Gdn(w, st) => k.gdn.record_window(
-                            &mut r,
-                            &k.mv,
-                            w,
-                            &s.gdn,
-                            self.eps,
-                            *st,
-                            self.gdn_stores[il].as_ref().unwrap(),
-                            step,
-                            s.mixed,
-                            s.out,
-                            cols,
-                        ),
-                        Mixer::Attn(w, c) => k.attn.record_cols(
-                            &mut r,
-                            &k.mv,
-                            w,
-                            &s.attn,
-                            c,
-                            self.eps,
-                            self.rope_base,
-                            step,
-                            s.mixed,
-                            s.out,
-                            cols,
-                        ),
+                        Mixer::Gdn(w, st) => {
+                            let mut seqs = vec![crate::gdn::GdnSeq {
+                                state: *st,
+                                store: self.gdn_stores[il].as_ref().unwrap(),
+                                step,
+                                c0: 0,
+                                cols: own_cols,
+                            }];
+                            if let Some((sp, a, b)) = second {
+                                seqs.push(crate::gdn::GdnSeq {
+                                    state: *st - self.states.buffer.addr + sp.states,
+                                    store: sp.gdn_stores[il].as_ref().unwrap(),
+                                    step: step + STEP_SEQ_B,
+                                    c0: a,
+                                    cols: b,
+                                });
+                            }
+                            k.gdn.record_window_seqs(
+                                &mut r, &k.mv, w, &s.gdn, self.eps, &seqs, s.mixed, s.out, cols,
+                            )
+                        }
+                        Mixer::Attn(w, c) => {
+                            let mut seqs = vec![crate::attn::AttnSeq {
+                                cache: c,
+                                step,
+                                c0: 0,
+                                cols: own_cols,
+                                mpos: k.attn.mpos,
+                            }];
+                            if let Some((sp, a, b)) = second {
+                                seqs.push(crate::attn::AttnSeq {
+                                    cache: sp.attn[il].as_ref().unwrap(),
+                                    step: step + STEP_SEQ_B,
+                                    c0: a,
+                                    cols: b,
+                                    mpos: sp.mpos,
+                                });
+                            }
+                            k.attn.record_cols_seqs(
+                                &mut r,
+                                &k.mv,
+                                w,
+                                &s.attn,
+                                &seqs,
+                                self.eps,
+                                self.rope_base,
+                                s.mixed,
+                                s.out,
+                                cols,
+                            )
+                        }
                     }
                 } else {
                     let (routed, shared) = (on("moe") && on("routed"), on("moe") && on("shared"));
@@ -261,13 +310,13 @@ impl<'g> Decoder<'g> {
         self.tier_before(tier::TRUNK, pos, cols as u32)?;
         let quiet = params.is_none();
         if quiet && self.cmd_winq[cols - 1].is_none() {
-            self.cmd_winq[cols - 1] = Some(self.record_window(cols as u32, true, false)?);
+            self.cmd_winq[cols - 1] = Some(self.record_window(cols as u32, true, false, None)?);
         }
         let log = !quiet && self.elog_tick();
         if log {
             self.elog_cmd(cols)?;
         } else if !quiet && self.cmd_win[cols - 1].is_none() {
-            self.cmd_win[cols - 1] = Some(self.record_window(cols as u32, false, false)?);
+            self.cmd_win[cols - 1] = Some(self.record_window(cols as u32, false, false, None)?);
         }
         let tw = std::time::Instant::now();
         // SAFETY: the GPU is idle between steps (run waits for completion).
@@ -306,93 +355,5 @@ impl<'g> Decoder<'g> {
         self.commit = 0;
         self.awaiting = cols as u32;
         Ok(t)
-    }
-
-    /// Declares the first `n` columns of the last window part of the sequence (0 = none). The next
-    /// window commits them into the recurrent state; the other columns leave no trace (their attention
-    /// cells are rewritten before anything reads them).
-    pub fn accept(&mut self, n: u32) {
-        assert!(
-            n <= self.awaiting,
-            "accept({n}) of {} open columns",
-            self.awaiting
-        );
-        self.commit = n;
-        self.awaiting = 0;
-        if n > 0 {
-            self.h_src = HSrc::Win {
-                pos0: self.win_pos,
-                n,
-            };
-        }
-    }
-
-    /// Commits the accepted columns of the last window into the recurrent state now (GDN states, conv
-    /// windows, PLE history) instead of leaving it to the next window: needed before anything else reads
-    /// that state (a plain [`Decoder::step`] does it by itself). No-op when nothing is pending.
-    pub fn flush(&mut self) -> Result<()> {
-        assert_eq!(self.awaiting, 0, "accept() the last window first");
-        if self.commit == 0 {
-            return Ok(());
-        }
-        if self.cmd_flush.is_none() {
-            let (k, s) = (&self.k, &self.ws);
-            let step = self.step.addr;
-            let mut r = self.gpu.record(false)?;
-            for (il, l) in self.layers.iter().enumerate() {
-                if let Mixer::Gdn(w, st) = &l.mixer {
-                    let store = self.gdn_stores[il].as_ref().unwrap();
-                    k.gdn
-                        .record_commit(&mut r, w, &s.gdn, self.eps, *st, store, step);
-                }
-            }
-            k.ple.record_commit(
-                &mut r,
-                &self.ple,
-                &s.ple,
-                step,
-                self.ple_win,
-                self.ple_store,
-            );
-            r.barrier_host();
-            self.cmd_flush = Some(r.finish()?);
-        }
-        let tw = std::time::Instant::now();
-        // SAFETY: the GPU is idle between steps (run waits for completion).
-        let b = unsafe { self.step.bytes_mut() };
-        let o = STEP_COMMIT_WORD as usize * 4;
-        b[o..o + 4].copy_from_slice(&self.commit.to_le_bytes());
-        self.host.write_s += tw.elapsed().as_secs_f64();
-        self.gpu.run(self.cmd_flush.as_ref().unwrap())?;
-        self.commit = 0;
-        Ok(())
-    }
-
-    /// Reads the logits of column `col` of the last window.
-    pub fn window_logits(&self, col: u32) -> Result<Vec<f32>> {
-        assert!(col < self.win_last.0);
-        let mut b = vec![0u8; N_VOCAB as usize * 4];
-        self.gpu.download(
-            &self.wscratch.buffer,
-            self.ws.logits + col as u64 * N_VOCAB as u64 * 4 - self.wscratch.buffer.addr,
-            &mut b,
-        )?;
-        Ok(b.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect())
-    }
-
-    /// Reads `h_nextn` [8192] of column `col` of the last window.
-    pub fn window_residual(&self, col: u32) -> Result<Vec<f32>> {
-        assert!(col < self.win_last.0);
-        let mut b = vec![0u8; 8192 * 4];
-        self.gpu.download(
-            &self.wscratch.buffer,
-            self.win_last.1 + col as u64 * 8192 * 4 - self.wscratch.buffer.addr,
-            &mut b,
-        )?;
-        Ok(b.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect())
     }
 }

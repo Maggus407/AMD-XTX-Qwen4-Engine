@@ -56,7 +56,14 @@ def model_info():
     return str(model)
 
 
-def identify(card):
+TARGETS = {
+    "xtx": ("7900 XTX (RADV NAVI31)", "navi31"),
+    "r9700": ("Radeon AI PRO R9700 (RADV GFX1201)", "gfx1201"),
+}
+
+
+def identify(card, target):
+    expected, family = TARGETS[target]
     device = card.resolve().name
     info = subprocess.check_output(
         ["vulkaninfo"], stderr=subprocess.DEVNULL, text=True, timeout=45
@@ -65,7 +72,7 @@ def identify(card):
     candidates = []
     for idx, part in zip(sections[1::2], sections[2::2], strict=True):
         props = dict(re.findall(r"(?m)^\s*(\w+)\s*=\s*(.+)$", part))
-        if "7900 XTX (RADV NAVI31)" not in props.get("deviceName", ""):
+        if expected not in props.get("deviceName", ""):
             continue
         bus = "{:04x}:{:02x}:{:02x}.{}".format(
             *(int(props["pci" + k], 0) for k in ("Domain", "Bus", "Device", "Function"))
@@ -74,6 +81,7 @@ def identify(card):
             candidates.append(
                 {
                     "index": idx,
+                    "family": family,
                     "pci": bus,
                     "device": props["deviceName"],
                     "driver": props["driverVersion"],
@@ -81,7 +89,7 @@ def identify(card):
                     "uuid": props["pipelineCacheUUID"],
                 }
             )
-    check(len(candidates) == 1, "no unique RADV XTX at specified PCI address")
+    check(len(candidates) == 1, f"no unique {expected} at specified PCI address")
     return candidates[0]
 
 
@@ -109,7 +117,7 @@ def plan(only):
         k = row["family"]
         if only and k not in only:
             continue
-        if not only and row["rule"] == "window-set":
+        if not only and row["rule"] in ("window-set", "split-control"):
             continue
         env = (
             {}
@@ -129,6 +137,7 @@ def plan(only):
                 "same-tiles",
                 "chunk",
                 "gdn",
+                "sort",
             )
             else 1
         )
@@ -142,7 +151,7 @@ def run(args, jobs):
     b = args.bin.resolve()
     meta = json.loads((b / "build.json").read_text())
     check(
-        meta["attention"] == ("independent" if args.independent else "paired"),
+        meta["attention"] == ("independent" if args.independent else "dense-pairs"),
         "attention feature mismatch, check --independent",
     )
     check(
@@ -159,7 +168,7 @@ def run(args, jobs):
     fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
     power = "auto" if args.cloud else "high"
     check_card(card, power)
-    gpu = identify(card)
+    gpu = identify(card, args.gpu)
     model = model_info()
     prompt = Path(os.getenv("AMD_ENGINE_WORKLOADS", "bench/workloads")).resolve()
     key = dict(
@@ -200,7 +209,7 @@ def run(args, jobs):
         check(stamp.read_text().strip() == digest(stats), "changed shader screen")
     else:
         tmp = stats.with_suffix(".partial")
-        screen(b, tmp)
+        screen(b, tmp, gpu["family"])
         tmp.replace(stats)
         stamp.write_text(digest(stats) + "\n")
     knobs = filters(stats, args.independent)
@@ -253,8 +262,9 @@ def run(args, jobs):
         if family in GRIDS:
             check(knobs[family], f"all {family} candidates rejected")
             custom["DECODE_GRIDS"] = knobs[family]
-        if rule == "gdn":
-            custom["GDN_WG_SKIP"] = knobs["GDN_WG_SKIP"]
+        if rule in ("gdn", "sort"):
+            skip = rule.upper() + "_WG_SKIP"
+            custom[skip] = knobs[skip]
         if rule in ("chunk", "final-bits"):
             pair = [(out / f"gemm-{i}.log").read_text() for i in [1, 2]]
             form = next(gemms(pair))["shape"]
@@ -336,6 +346,7 @@ def main():
     parser.add_argument(
         "--independent", action="store_true", help="test the independent-prefill build"
     )
+    parser.add_argument("--gpu", choices=TARGETS, default="xtx")
     parser.add_argument("--card", default="card1")
     parser.add_argument(
         "--only", help="comma-separated family names, including individual window sets"
@@ -358,7 +369,7 @@ def main():
     if args.dry:
         for tag, suite, test, env, rule in jobs:
             print(tag, suite, test, " ".join(f"{k}={v}" for k, v in env.items()), rule)
-        print("windows combines k5,k5b,k6,k10,z1.")
+        print("windows combines k5,k5b,k6,k10,z1. Optional split control: --only ma")
         return
     if not args.bin:
         args.bin = Path("target/tune-blocking" if args.cloud else "target/tune-poll")

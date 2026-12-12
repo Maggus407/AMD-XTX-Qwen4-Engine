@@ -19,21 +19,6 @@ fn mtp_batch() -> bool {
     std::env::var("PF_MTP_BATCH").map_or(true, |v| v == "1")
 }
 
-/// The prefill scratch for chunks of `t` tokens (TODO B9): each region with its bytes, then the
-/// candidates of the family region (one per sublayer family; the region is the largest).
-#[derive(Clone, Debug)]
-pub struct PrefillPlan {
-    pub tokens: u32,
-    pub regions: Vec<(&'static str, u64)>,
-    pub families: Vec<(&'static str, u64)>,
-}
-
-impl PrefillPlan {
-    pub fn bytes(&self) -> u64 {
-        self.regions.iter().map(|r| r.1).sum()
-    }
-}
-
 impl Prefill {
     /// Offsets of every piece inside the scratch for chunks of up to `t` tokens, and its regions.
     pub(super) fn plan(ctx: u32, t: u32) -> (Addrs, PrefillPlan) {
@@ -135,6 +120,8 @@ impl Prefill {
         let (mut a, plan) = Self::plan(ctx, pf_max());
         let bytes = plan.bytes();
         let (t, split) = (pf_max() as u64, split());
+        #[cfg(feature = "kernel-tuning")]
+        let use_prep = format::check_experiments(t, split, hot, a.fam_bytes)?;
         let pstep_bytes = PS_ROUND + 16 * u64::from(pf_max() / ATT_ROUND);
         let ple_bytes = t * 2048 * 4;
         let buf = gpu.buffer(Heap::Device, bytes)?;
@@ -236,6 +223,8 @@ impl Prefill {
         .then(|| gpu.kernel("gemm_expgu_iq4_xs", kernels::GEMM_EXPGU_IQ4_XS, 32, &[]))
         .transpose()?;
         Ok(Prefill {
+            #[cfg(feature = "kernel-tuning")]
+            delta_prep: use_prep.then(|| gdn::prep_kernels(gpu)).transpose()?,
             gemm,
             upmix,
             exp_gu,
@@ -345,6 +334,10 @@ impl Prefill {
 
     pub(in crate::decode) fn destroy(self, gpu: &Gpu) {
         self.gemm.destroy(gpu);
+        #[cfg(feature = "kernel-tuning")]
+        for k in self.delta_prep.into_iter().flatten() {
+            gpu.destroy_kernel(k);
+        }
         for k in [
             self.pre,
             self.mid,

@@ -65,17 +65,25 @@ fn plan_sizes() {
     }
 }
 
-/// The prefill scratch by region at chunk sizes 64 … 2048 (TODO B9, without the GPU): which part of
-/// it does not shrink with the chunk.
+/// The prefill scratch by region at chunk sizes 64 … 16384 (TODO B9, without the GPU): which part of
+/// it does not shrink with the chunk. Sizes beyond PF_MAX are projections
+/// only. Use PF_F16=1 for the serving format.
 /// `cargo test -p engine --release --test memory prefill_regions -- --nocapture`
 #[test]
 fn prefill_regions() {
-    let sizes = [64u32, 256, 512, 1024, 2048];
+    for ctx in [131072, 262144] {
+        print_regions(ctx);
+    }
+}
+
+fn print_regions(ctx: u32) {
+    let sizes = [64u32, 256, 512, 1024, 2048, 4096, 8192, 16384];
     let plans: Vec<_> = sizes
         .iter()
-        .map(|&t| Decoder::prefill_plan(131072, t))
+        .map(|&t| Decoder::prefill_plan(ctx, t))
         .collect();
-    let mut head = format!("{:<40}", "131072 ctx, MiB per chunk size");
+    let label = format!("{ctx} ctx, MiB per chunk size");
+    let mut head = format!("{label:<40}");
     for t in sizes {
         head += &format!("{t:>9}");
     }
@@ -103,7 +111,7 @@ fn prefill_regions() {
     println!("{l}");
     // the serving size (PF_MAX_TOK unset = 1024) is what the decoder allocates
     if std::env::var("PF_MAX_TOK").is_err() && std::env::var("PF_F16").is_err() {
-        assert_eq!(plans[3].bytes(), Decoder::prefill_plan_bytes(131072));
+        assert_eq!(plans[3].bytes(), Decoder::prefill_plan_bytes(ctx));
     }
 }
 

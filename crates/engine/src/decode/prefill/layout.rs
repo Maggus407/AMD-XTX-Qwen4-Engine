@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// The prefill scratch for chunks of `t` tokens (TODO B9): each region with its bytes, then the
+/// candidates of the family region (one per sublayer family; the region is the largest).
+#[derive(Clone, Debug)]
+pub struct PrefillPlan {
+    pub tokens: u32,
+    pub regions: Vec<(&'static str, u64)>,
+    pub families: Vec<(&'static str, u64)>,
+}
+
+impl PrefillPlan {
+    pub fn bytes(&self) -> u64 {
+        self.regions.iter().map(|r| r.1).sum()
+    }
+}
+
 /// Bump allocation of 256-byte aligned pieces.
 pub(super) struct Bump(pub(super) u64);
 impl Bump {

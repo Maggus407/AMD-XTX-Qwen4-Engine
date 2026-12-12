@@ -397,6 +397,7 @@ fn prefill_profile() {
     let kv_q8 = std::env::var("KV_Q8").is_ok_and(|v| v == "1");
     let prefill_env = [
         "PF_F16",
+        "PF_GDN_PREP",
         "PF_EXACT",
         "PF_ATTN_WMMA",
         "PF_ATTN_PAIR",
@@ -850,11 +851,16 @@ fn attn_against_sparse(switch: &str, what: &str, len: usize, bound: Option<(f64,
 /// the logits and 2 drafts of 16 following positions (which read every state the
 /// chunks left: caches, rings, GDN states, conv windows, PLE history, MTP cache) must be equal bit for bit.
 ///
+/// F8 with kernel-tuning: PF_F16=1 PF_MAX_TOK=4096 KV_Q8=1 PAD_TOKENS=4352
+/// PAD_A=2048,2048,256 PAD_B=4096,256 compares all rows and the same 16 following positions.
 /// `cargo test -p engine --release --test prefill prefill_pad -- --ignored --nocapture`  (also with KV_Q8=1)
 #[test]
 #[ignore = "needs the GPU"]
 fn prefill_pad() {
-    let (np, ns) = (2304usize, 16usize);
+    let (np, ns) = (
+        std::env::var("PAD_TOKENS").map_or(2304usize, |v| v.parse().unwrap()),
+        16usize,
+    );
     let c = setup(np + ns);
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &c.w.model, 1 << 30).unwrap();

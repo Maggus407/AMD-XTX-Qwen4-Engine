@@ -29,7 +29,7 @@ mod layout;
 use layout::*;
 mod attn;
 mod build;
-pub use build::PrefillPlan;
+pub use layout::PrefillPlan;
 mod gdn;
 mod image;
 mod mixer;
@@ -138,6 +138,20 @@ args!(DeltaArgs {
     ba_stride: u32,
     n_all: u32,
     pad: u32
+});
+#[cfg(feature = "kernel-tuning")]
+args!(PrepDeltaArgs {
+    s: u64,
+    qkv: u64,
+    ba: u64,
+    dt_bias: u64,
+    a: u64,
+    o: u64,
+    scr: u64,
+    n: u32,
+    ba_stride: u32,
+    n_all: u32,
+    pad: u32,
 });
 args!(PleMixArgs {
     key: u64,
@@ -294,6 +308,8 @@ pub(super) struct Prefill {
     comb: Kernel,
     conv: Kernel,
     delta: Kernel,
+    #[cfg(feature = "kernel-tuning")]
+    delta_prep: Option<[Kernel; 2]>,
     #[cfg(test)]
     delta_groups: u32,
     ple_mix: Kernel,

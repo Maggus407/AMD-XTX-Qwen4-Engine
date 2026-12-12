@@ -203,10 +203,10 @@ fn chunked_prep(
     k: &[f64],
     q: &[f64],
     v: &[f64],
-    a: &[f64],
+    log_a: &[f64],
     b: &[f64],
 ) -> Vec<f64> {
-    let t_n = a.len();
+    let t_n = log_a.len();
     let w = |x: f32| x as f64; // every sum in the kernel is f32; widened for storage
     let mut o = vec![0f64; t_n * SD];
     let mut t0 = 0;
@@ -217,7 +217,7 @@ fn chunked_prep(
         let mut lg = vec![0f32; n];
         let mut acc = 0.0f32;
         for t in 0..n {
-            acc += a[t0 + t].ln() as f32;
+            acc += log_a[t0 + t] as f32;
             lg[t] = acc;
         }
         let ratio = |t: usize, i: usize| (lg[t] - lg[i]).exp();
@@ -345,6 +345,9 @@ fn chunked_against_sequential() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(6);
+    // GDN_STRONGEST=1 selects the strongest aligned 16-token decay in each
+    // layer and replays its head from the start through that window.
+    let strongest = std::env::var("GDN_STRONGEST").is_ok_and(|v| v == "1");
     let mut tr = Trace::all();
     // (the filter takes the names with their layer)
     tr.only = (0..=last)
@@ -400,8 +403,24 @@ fn chunked_against_sequential() {
         ) else {
             continue; // an attention layer
         };
-        let t_n = toks.len();
-        let heads = [0usize, 5, 17, 31];
+        let mut t_n = toks.len();
+        let mut heads = vec![0usize, 5, 17, 31];
+        if strongest {
+            let (sum, head, end) = (0..hv)
+                .flat_map(|j| (16..=t_n).step_by(16).map(move |end| (j, end)))
+                .map(|(j, end)| {
+                    let sum: f64 = (end - 16..end).map(|t| gate[t * hv + j]).sum();
+                    (sum, j, end)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap();
+            println!(
+                "layer {il}, head {head}, tokens {}..{end}, log decay {sum:.3}",
+                end - 16
+            );
+            t_n = end;
+            heads = vec![head];
+        }
         let mut seq32 = (0f64, 0f64);
         let mut rows: Vec<(usize, [(f64, f64); 4])> = [16usize, 32, 64]
             .iter()
@@ -419,12 +438,23 @@ fn chunked_against_sequential() {
                 col(&q, hk * SD, h),
                 col(&v, hv * SD, j),
             );
-            let aj: Vec<f64> = (0..t_n).map(|t| gate[t * hv + j].exp()).collect();
+            let logs: Vec<f64> = (0..t_n).map(|t| gate[t * hv + j]).collect();
+            let aj: Vec<f64> = logs.iter().map(|x| x.exp()).collect();
             let bj: Vec<f64> = (0..t_n).map(|t| beta[t * hv + j]).collect();
             let s_init = &s0[j * SD * SD..(j + 1) * SD * SD];
             let mut st = s_init.to_vec();
             let truth = sequential(Fmt::F64, &mut st, &kj, &qj, &vj, &aj, &bj);
             let truth_s = st;
+            if strongest {
+                let mut st = s_init.to_vec();
+                let o = chunked_prep(16, &mut st, &kj, &qj, &vj, &logs, &bj);
+                let start = (t_n - 16) * SD;
+                let eo = rel(&o[start..], &truth[start..]);
+                let es = rel(&st, &truth_s);
+                println!("prep window outputs {eo:.3e}, final state {es:.3e}");
+                assert!(eo < 5e-3 && es < 5e-3);
+                continue;
+            }
             let mut st = s_init.to_vec();
             let o = sequential(Fmt::F32, &mut st, &kj, &qj, &vj, &aj, &bj);
             seq32 = (
@@ -441,12 +471,15 @@ fn chunked_against_sequential() {
                     );
                 }
                 let mut st = s_init.to_vec();
-                let o = chunked_prep(*cs, &mut st, &kj, &qj, &vj, &aj, &bj);
+                let o = chunked_prep(*cs, &mut st, &kj, &qj, &vj, &logs, &bj);
                 res[3] = (
                     res[3].0.max(rel(&o, &truth)),
                     res[3].1.max(rel(&st, &truth_s)),
                 );
             }
+        }
+        if strongest {
+            continue;
         }
         for (i, (cs, res)) in rows.iter().enumerate() {
             let p = |x: (f64, f64)| format!("{:.2e} / {:.2e}", x.0, x.1);

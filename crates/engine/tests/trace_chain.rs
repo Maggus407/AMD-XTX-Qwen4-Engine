@@ -295,25 +295,47 @@ unsafe impl Args for ChunkArgs {}
 /// non-zero state: outputs and final state compared (the chunked form is another number format: its
 /// distance is printed and bounded, not zero), then both timed. `GDN_TOKENS=2048`, `GDN_LIVE` = tokens
 /// that advance the state (default all), `GDN_A` = strength of the decay.
+/// `GDN_PREP=1` selects the D3 16-token precomputed inverse instead.
 #[test]
 #[ignore = "needs the GPU"]
 fn gdn_chunk_chain() {
     let t = env_u32("GDN_TOKENS", 2048) as u64;
     assert_eq!(t % 64, 0);
     let live = env_u32("GDN_LIVE", t as u32);
-    let ns = t / 64;
+    assert!(live > 0 && u64::from(live) <= t);
+    let prep = env_u32("GDN_PREP", 0) == 1;
+    let width = if prep { 16 } else { 64 };
+    let ns = t / width;
+    let (name, shader, grids, scr_bytes) = if prep {
+        // Per chunk, 16 pairs of K,Q and 32 sets of T,P and three gate vectors.
+        (
+            "xp_gdn_prep",
+            kernels::XP_GDN_PREP,
+            vec![[32, ns as u32, 1], [8, 32, 1]],
+            ns * (16 * 8192 + 32 * 1216),
+        )
+    } else {
+        (
+            "xp_gdn_chunk",
+            kernels::XP_GDN_CHUNK,
+            vec![
+                [128, 1, 1],
+                [16, ns as u32, 1],
+                [32, ns as u32, 1],
+                [2, 32, 1],
+            ],
+            ns * 2_883_584 + 1_048_576,
+        )
+    };
+    println!("{name}: {scr_bytes} scratch bytes");
     let g = Gpu::new().unwrap();
     let seq = g
         .kernel("pf_gdn_delta", kernels::PF_GDN_DELTA, 32, &[])
         .unwrap();
-    let ck: Vec<gpu::Kernel> = (0..4)
-        .map(|st| {
-            g.kernel("xp_gdn_chunk", kernels::XP_GDN_CHUNK, 32, &[st])
-                .unwrap()
-        })
+    let ck: Vec<gpu::Kernel> = (0..grids.len() as u32)
+        .map(|st| g.kernel(name, shader, 32, &[st]).unwrap())
         .collect();
     let mut st = Staging::new(&g, 64 << 20).unwrap();
-    let scr_bytes = ns * 2_883_584 + 1_048_576;
     // state (two copies), qkv, ba, dt_bias, a, o (two), scratch
     let sizes = [
         32 * 128 * 128 * 4,
@@ -377,15 +399,7 @@ fn gdn_chunk_chain() {
         pad: 0,
     };
     let chunked = |r: &mut gpu::Recorder<'_>| {
-        for (stage, grid) in [
-            [128, 1, 1],
-            [16, ns as u32, 1],
-            [32, ns as u32, 1],
-            [2, 32, 1],
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (stage, &grid) in grids.iter().enumerate() {
             r.dispatch(&ck[stage], grid, &cargs);
             r.barrier();
         }
@@ -424,14 +438,14 @@ fn gdn_chunk_chain() {
     );
     let lo = (live as usize) * 4096;
     let (eo, es) = (rel(&oc[..lo], &os[..lo]), rel(&sc, &ss));
-    // per sub-chunk of 64 tokens: where an error would enter
+    let stride = width as usize * 4096;
     let per: Vec<String> = (0..ns.min(4) as usize)
         .map(|c| {
             format!(
                 "{:.1e}",
                 rel(
-                    &oc[c * 64 * 4096..(c + 1) * 64 * 4096],
-                    &os[c * 64 * 4096..(c + 1) * 64 * 4096]
+                    &oc[c * stride..(c + 1) * stride],
+                    &os[c * stride..(c + 1) * stride]
                 )
             )
         })
@@ -441,6 +455,7 @@ fn gdn_chunk_chain() {
         per.join(" "),
         oc[lo..].iter().all(|v| *v == 0.0)
     );
+    assert!(oc[lo..].iter().all(|v| *v == 0.0), "nonzero padding");
     assert!(eo < 5e-3 && es < 5e-3, "outputs {eo:e}, state {es:e}");
     let time = |f: &dyn Fn(&mut gpu::Recorder<'_>)| {
         let mut r = g.record(true).unwrap();
@@ -459,15 +474,7 @@ fn gdn_chunk_chain() {
         sm * 30.0 / 1e3
     );
     // the stages of the chunked form, each alone
-    for (stage, grid) in [
-        [128, 1, 1],
-        [16, ns as u32, 1],
-        [32, ns as u32, 1],
-        [2, 32, 1],
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (stage, &grid) in grids.iter().enumerate() {
         let (m, _) = time(&|r| {
             r.dispatch(&ck[stage], grid, &cargs);
             r.barrier();

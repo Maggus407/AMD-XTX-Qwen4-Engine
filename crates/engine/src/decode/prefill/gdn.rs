@@ -2,6 +2,19 @@
 
 use super::*;
 
+// D3 uses the tail of the shared family region after the live GDN buffers.
+// Each 16-token block holds 16 pairs of K,Q and 32 sets of T,P and gates.
+#[cfg(feature = "kernel-tuning")]
+pub(super) const PREP_BYTES: u64 = 16 * 8192 + 32 * 1216;
+
+#[cfg(feature = "kernel-tuning")]
+pub(super) fn prep_kernels(gpu: &Gpu) -> Result<[Kernel; 2]> {
+    Ok([
+        gpu.kernel("xp_gdn_prep", kernels::XP_GDN_PREP, 32, &[0])?,
+        gpu.kernel("xp_gdn_scan", kernels::XP_GDN_PREP, 32, &[1])?,
+    ])
+}
+
 impl<'g> Decoder<'g> {
     /// GDN layer of a chunk: `mixed` → `out`; the state and the conv window advance by the `nr` real
     /// tokens (the first of the chunk's `n`).
@@ -99,26 +112,51 @@ impl<'g> Decoder<'g> {
                 }
             }
         }
-        #[cfg(test)]
-        let groups = pf.delta_groups;
-        #[cfg(not(test))]
-        let groups = 4;
-        r.dispatch(
-            &pf.delta,
-            [groups, 32, 1],
-            &DeltaArgs {
+        let sequential = |r: &mut Recorder<'g>| {
+            #[cfg(test)]
+            let groups = pf.delta_groups;
+            #[cfg(not(test))]
+            let groups = 4;
+            r.dispatch(
+                &pf.delta,
+                [groups, 32, 1],
+                &DeltaArgs {
+                    s: state,
+                    qkv: s.qkv,
+                    ba: s.ba,
+                    dt_bias: w.dt_bias,
+                    a: w.a,
+                    o: s.o,
+                    n: nr,
+                    ba_stride: 64,
+                    n_all: n,
+                    pad: 0,
+                },
+            );
+        };
+        #[cfg(feature = "kernel-tuning")]
+        if let Some([prep, scan]) = &pf.delta_prep {
+            let args = PrepDeltaArgs {
                 s: state,
                 qkv: s.qkv,
                 ba: s.ba,
                 dt_bias: w.dt_bias,
                 a: w.a,
                 o: s.o,
+                scr: a.fam + bytes,
                 n: nr,
                 ba_stride: 64,
                 n_all: n,
                 pad: 0,
-            },
-        );
+            };
+            r.dispatch(prep, [32, n / 16, 1], &args);
+            r.barrier();
+            r.dispatch(scan, [8, 32, 1], &args);
+        } else {
+            sequential(r);
+        }
+        #[cfg(not(feature = "kernel-tuning"))]
+        sequential(r);
         r.barrier();
         r.dispatch(
             &self.k.gdn.norm,
@@ -140,5 +178,17 @@ impl<'g> Decoder<'g> {
         g.record_pack(r, s.y, 4096, 4096, n, s.y16, s.y16_lo);
         r.barrier();
         self.pf_mul(r, pf, &out, n);
+    }
+}
+
+#[cfg(all(test, feature = "kernel-tuning"))]
+#[test]
+fn prep_fits_serving_scratch() {
+    // At 2048 tokens the output fits beside the projection weights. At 4096
+    // it moves into the family region, so check both sides of the transition.
+    for t in [64, 1024, 2048, 4096] {
+        let (_, used) = gdn_s(0, t, 0, false);
+        let (_, moe) = moe_s(0, t, 0, false);
+        assert!(used + t / 16 * PREP_BYTES <= moe, "{t} tokens");
     }
 }

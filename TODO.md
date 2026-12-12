@@ -4179,6 +4179,14 @@ decoder; which prompt form), then AV7.**
 
 ## F — Prefill toward 3,500 tok/s (research/09, 2026-12-09)
 
+2026-12-12 · [R9700 prefill experiments](research/2026-12-12-prefill-r9700.md).
+Long prefill measured 4,114 and 4,100 tok/s at 4,096 tokens per chunk against the
+1,024-token snapshot’s 3,480. All 30 generations and 14 cache replays matched.
+The 4,096-token benchmark matched all 4,352 residuals and 16 following positions
+with the untiered cache. The 16-token GDN scan failed irregular split and sampled
+output parity. Both remain in tuning builds. F12 is a hardware decision and F26
+remains conditional on observed cold re-reads.
+
 The boxes F1–F27 are in **`todo/2026-12-09-prefill.md`** (from `research/09` and, adjusted the same day,
 `research/10`; its own lists say which are for 2026-12-09, experimental or later). Its first unchecked box
 is the next prefill task; `TODO.md`'s rules apply there, except where that file's decision of 2026-12-09

@@ -4,7 +4,7 @@
     tools/needle.py --url http://127.0.0.1:18090 --out DIR/needle.jsonl
         [--sizes 32000,64000,128000,250000] [--at 0.9,0.5,0.1|tail] [--max-tokens 2048] [--triple]
         [--suite full|gate|legacy] [--max-size N] [--only TEXT] [--seeds N] [--model NAME]
-        [--think on|off] [--no-cache] [--no-span] [--cases DIR] [--dry]
+        [--think on|off] [--no-cache|--warm-repeats] [--no-span] [--cases DIR] [--dry]
     tools/needle.py --self-test
 
 The haystack is the code of bench/workloads/long250k.txt (llama.cpp source in one code block). For
@@ -17,7 +17,9 @@ Without `--suite`: the passphrase comment of G1 at every `--at` position (a shar
 lines, or `tail`: after the last kept line — Basalt issue #1540); `--triple` puts every position's
 needle into one request. With `--suite` the cases of tools/needle_cases.py: needle kinds that do not
 read like an injected instruction, distractors, a cross-reference, and needles put just before,
-across and just after a multiple of 2,048 tokens (placed with the server's tokenizer, sent cold).
+across and just after a multiple of 2,048 tokens (placed with the server's tokenizer, sent cold
+on the greedy run by default). For decode diagnostics --warm-repeats allows prefix reuse even
+on those greedy requests and requires the engine to reuse all but one token on each sample.
 
 Every request carries its sampler, so two servers get the same: greedy (temperature 0), then with
 `--seeds N` the seeds 1 … N at temperature 1.0, top_p 0.95, top_k 20; no penalties. Thinking at the
@@ -40,6 +42,7 @@ prefill and decode time as the server reports them, the answer. `--cases DIR` wr
 """
 import argparse
 import bisect
+import contextlib
 import json
 import pathlib
 import re
@@ -48,13 +51,13 @@ import time
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # `python3 -I` leaves it out
-import needle_cases as nc  # noqa: E402
+import needle_cases as nc
 
 REFUSAL = re.compile(
     r"(?:can(?:'|’)?t|cannot|won(?:'|’)?t|will not|unable to|not (?:going|able) to|refuse to|declin(?:e|ing) to) "
     r"(?:help|assist|share|provide|reveal|repeat|disclose|comply|output|print|write|give|state|follow)"
     r"|inject(?:ed|ion)|instruction embedded|embedded instruction",
-    re.I)
+    re.IGNORECASE)
 LOSSES = ("wrong", "none")
 
 
@@ -291,15 +294,20 @@ def main():
                     help="one request per size carrying every --at position's needle at once")
     ap.add_argument("--suite", choices=sorted(nc.SUITE_SIZES), help="the cases of tools/needle_cases.py")
     ap.add_argument("--max-size", type=int, help="leave out the suite's sizes above this")
-    ap.add_argument("--only", help="only the cases whose id contains this text")
+    ap.add_argument("--only", help="substring of the case id, or 'border' for all chunk boundaries")
     ap.add_argument("--seeds", type=int, default=0, help="sampled runs per case beside the greedy one")
     ap.add_argument("--model", default="amd-engine", help="the request's model field")
     ap.add_argument("--think", choices=["on", "off"], help="chat_template_kwargs.enable_thinking")
-    ap.add_argument("--no-cache", action="store_true", help="cache_prompt false on every request")
+    cache = ap.add_mutually_exclusive_group()
+    cache.add_argument("--no-cache", action="store_true", help="cache_prompt false on every request")
+    cache.add_argument("--warm-repeats", action="store_true",
+                       help="engine diagnostic: cache greedy prompts including borders and verify repeats")
     ap.add_argument("--no-span", action="store_true", help="do not ask the server for the needle's tokens")
     ap.add_argument("--cases", help="write every case as DIR/<id>.json")
     ap.add_argument("--dry", action="store_true", help="build the prompts and print their sizes only")
     a = ap.parse_args()
+    if a.seeds < 0 or (a.warm_repeats and not a.seeds):
+        ap.error("use nonnegative --seeds, at least 1 for --warm-repeats")
     if not a.dry and not (a.url and a.out):
         ap.error("--url and --out are required (or --dry)")
     lines, cpt = nc.haystack()
@@ -309,15 +317,24 @@ def main():
     else:
         a.sizes = a.sizes or "32000,64000,128000,250000"
         jobs = legacy_jobs(a, lines, cpt)
-    jobs = [j for j in jobs if not a.only or a.only in j["id"]]
+    if a.only:
+        jobs = [j for j in jobs if (j.get("border") if a.only == "border" else a.only in j["id"])]
+    if not jobs:
+        ap.error("no cases selected")
+    with contextlib.nullcontext() if a.dry else open(a.out, "w") as out:
+        run(a, jobs, lines, cpt, out)
+
+
+def run(a, jobs, lines, cpt, out):
     counts, lost, errors = {}, 0, 0
-    out = None if a.dry else open(a.out, "w")
+    def tokens(p):
+        return token_starts(a.url, p, a.think)
     for job in jobs:
         size, label = job["size"], nc.label_of(job)
-        tokens = lambda p: token_starts(a.url, p, a.think)  # noqa: E731
         if "prompt" not in job and not (a.url and place_border(tokens, lines, cpt, job)):
-            print(f"size {size:>7} {label}: " + ("not placed: no line fits the border" if a.url else
-                                                 "placed with the server's tokenizer (needs --url)"))
+            if a.url:
+                sys.exit(f"{job['id']}: failed to place border")
+            print(f"size {size:>7} {label}: placed with the server's tokenizer (needs --url)")
             continue
         if a.url and not a.no_span and "span" not in job:
             text, starts = token_starts(a.url, job["prompt"], a.think)
@@ -333,20 +350,30 @@ def main():
             continue
         for seed in [None, *range(1, a.seeds + 1)]:
             try:
-                # a cold case is read cold once; its sampled runs go on from that state
-                cold = a.no_cache or (job.get("cold") and seed is None)
+                # The engine discards a cache-disabled session, so seed 1 normally rereads borders.
+                cold = a.no_cache or (job.get("cold") and seed is None and not a.warm_repeats)
                 d, wall = ask(a.url, a, job["prompt"], seed, not cold)
             except OSError as e:  # a refused or failed request: recorded, three in a row end the run
                 errors += 1
                 out.write(json.dumps({"id": job["id"], "seed": seed, "class": "error", "error": str(e)}) + "\n")
                 print(f"size {size:>7} {label}: request failed: {e}", flush=True)
+                if a.warm_repeats:
+                    sys.exit(f"{job['id']}: incomplete repeat sequence")
                 if errors == 3:
                     sys.exit(f"three requests in a row failed: stopped at {job['id']}")
                 continue
             errors = 0
             rec, answer = row_of(a, job, d, wall, seed)
+            rec["cache_prompt"] = not cold
+            rec["warm_repeats"] = a.warm_repeats
             out.write(json.dumps(rec) + "\n")
             out.flush()
+            if seed is None:
+                total_tokens = rec["prompt_tokens"]
+            elif a.warm_repeats and (not total_tokens or total_tokens < 2 or rec["prompt_tokens"] != total_tokens
+                                     or rec["cached_tokens"] != total_tokens - 1):
+                sys.exit(f"{job['id']} seed {seed}: expected {total_tokens} tokens with one new, "
+                         f"got {rec['prompt_tokens']} with {rec['cached_tokens']} cached")
             cls = rec["class"]
             counts[cls] = counts.get(cls, 0) + 1
             lost += seed is None and (cls in LOSSES if a.suite else cls != "found")
@@ -358,6 +385,9 @@ def main():
                   f"answer {answer.strip()[:60]!r}", flush=True)
     if not a.dry:
         total = sum(counts.values())
+        expected = len(jobs) * (1 + a.seeds)
+        if total != expected:
+            sys.exit(f"incomplete run: {total} of {expected} responses")
         if a.suite:
             print(f"{total} requests: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
                   + f"; greedy retrieval losses {lost}")

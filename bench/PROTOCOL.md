@@ -59,7 +59,9 @@ environment line; check them before comparing.
 
 `bench-endpoint --warm` (TODO M2) sends `cache_prompt: true`: after a workload's first seed the prompt is
 reused and a request is nearly all decode. For comparisons between rounds or configurations on the same
-tokens (rows carry `text_hash`); protocol numbers stay cold.
+tokens (rows carry `text_hash`), protocol numbers stay cold. With `--warm --expect-prompt-tokens`
+the client checks the total and stops if a repeat has anything other than one new token and a
+nonempty cached prefix. Inspect seed 1 separately if it must start cold.
 
 ## Prefill baseline and MTP comparison
 
@@ -181,13 +183,29 @@ indexer or K/V cache changes or before a release. On the engine's server as the 
     PF_MAX_TOK=2048 cargo test -p engine --release --test needle -- --ignored --nocapture
 
 `gate` is 24 cases (16K / 64K / 125K tokens; a constant or a function at the tail and at 90 / 50 / 10 %
-depth; no, similar and contradicting distractors), greedy; `--seeds 3` adds sampled runs, `--suite full`
-is the 67 cases of NR2 (4K … 250K, 30 minutes on the engine). A reply is sorted into a class; only `wrong`
+depth; no, similar and contradicting distractors), greedy. `--seeds 3` adds sampled runs.
+`--suite full` has 77 cases including 200K. Reproduce the 67 NR2 cases with
+`--suite full --sizes 4000,16000,32000,64000,125000,250000 --seeds 3`.
+A reply is sorted into a class. Only `wrong`
 and `none` are retrieval losses and end the tool with exit 1 — `declined` (the model read the line and
 will not repeat it) and `cut` are not. The test teacher-forces the answer of three prompts in-process.
 Against llama.cpp: the same command on a `llama-server` with `--model qwen4-35b`, then both files to
-`needle-report.py` (NR2: 87 minutes for both engines, 50 of them llama.cpp re-reading each prompt).
+`needle-report.py` (NR2 took 87 minutes for both engines, including 47 minutes of llama.cpp
+prompt processing on greedy requests).
 Where a needle is lost: `examples/needle_trace.rs` and `tools/needle-diff.py` (TODO NR3).
+
+For a focused engine diagnostic, keep the full size list and filter by ID to preserve case generation.
+For example, on a fresh server with 2,048-token prefill chunks and 131,072 context, run
+
+    python3 -I tools/needle.py --url http://127.0.0.1:18090 --out DIR/repeat.jsonl \
+        --suite full --only full-125000-const-across-none --seeds 3 --warm-repeats
+
+`--warm-repeats` enables caching even on greedy boundary requests. Each sampled repeat must
+reuse all but one token. A greedy request can reuse an earlier prefix on a shared server.
+Omit this flag for the standard cold boundary check. Use `--no-cache` to make every request
+cold. `--only border` selects all nine boundaries, requiring 262,144 context for the largest.
+Empty selections, failed placement with a tokenizer and incomplete requests fail the run.
+Run `python3 -IB tools/test_needle.py` to check the client offline.
 
 ## Before the server exists (Phases 4–7)
 

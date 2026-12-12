@@ -416,7 +416,7 @@ also on llama.cpp's CPU build): the needle's blocks are among the 512 that spars
 log-probability is level (engine minus llama.cpp: +0.15 nats on the mean).
 
 ```sh
-# against a running server; 24 cases at 16K / 64K / 125K (--suite full: the 67 cases above, about 30 min)
+# against a running server, 24 cases at 16K / 64K / 125K (full now has 77, see bench/PROTOCOL.md for NR2)
 python3 -I tools/needle.py --url http://127.0.0.1:8090 --out gate.jsonl --suite gate
 python3 -I tools/needle-report.py gate.jsonl
 ```

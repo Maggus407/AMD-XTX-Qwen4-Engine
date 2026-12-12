@@ -61,14 +61,21 @@ fn window_ab() {
     let w = model::Weights::open(&mp).unwrap();
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let text = gguf::locate::prompt("long");
-    let ids: Vec<u32> = tok.encode(&text, true).into_iter().take(12000).collect();
-    assert_eq!(ids.len(), 12000, "prompt too short");
+    let set = std::env::var("AB_SET").unwrap_or_default();
+    let depth = match set.as_str() {
+        "sparse" | "route" => 4096,
+        "score" | "topk" => 65536,
+        _ => 0,
+    };
+    let prompt = tok.encode(&text, true);
+    assert!(prompt.len() >= 12000, "prompt too short");
+    let ids: Vec<u32> = prompt.into_iter().cycle().take(depth + 12000).collect();
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &w.model, 1 << 30).unwrap();
     let mut dec = Decoder::new(
         &g,
         &dw,
-        CTX,
+        if depth == 0 { CTX } else { 131072 },
         w.cfg.rms_eps,
         w.cfg.rope_freq_base as f32,
         false,
@@ -83,17 +90,50 @@ fn window_ab() {
         }
         p
     };
-    let mut pos = 0usize;
-    // one accepted window on the next tokens; GPU µs when span timing is on
-    let mut run = |dec: &mut Decoder, cols: usize| {
-        let pl = ples(pos, cols);
+    let pos = std::cell::Cell::new(0usize);
+    let run = |dec: &mut Decoder, cols: usize| {
+        let p = pos.get();
+        let pl = ples(p, cols);
         let (_, t) = dec
-            .window(&ids[pos..pos + cols], pos as u32, &pl, &vec![greedy; cols])
+            .window(&ids[p..p + cols], p as u32, &pl, &vec![greedy; cols])
             .unwrap();
         dec.accept(cols as u32);
-        pos += cols;
+        pos.set(p + cols);
         t.map_or(0.0, |t| t.total_us)
     };
+    #[cfg(feature = "kernel-tuning")]
+    let select: fn(&mut Decoder<'_>, &str) -> gpu::Result<()> = if set == "route" {
+        |dec, name| dec.set_route(name)
+    } else {
+        |dec, name| dec.set_attention_grid(name)
+    };
+    #[cfg(feature = "kernel-tuning")]
+    let shapes = std::env::var(if depth == 0 {
+        "GDN_WIN_SHAPES"
+    } else {
+        "DECODE_GRIDS"
+    })
+    .unwrap_or_default();
+    #[cfg(feature = "kernel-tuning")]
+    if set == "delta" {
+        assert!(!shapes.is_empty(), "use tools/tune.sh --only delta");
+        check_delta(&mut dec, &ids, &ples, &shapes);
+    } else if depth > 0 {
+        assert!(!shapes.is_empty(), "use tools/tune.sh with a decode family");
+        select(&mut dec, "base").unwrap();
+        for p in (0..depth).step_by(2048) {
+            dec.prefill(&ids[p..p + 2048], p as u32, &ples(p, 2048), false)
+                .unwrap();
+        }
+        pos.set(depth);
+        // Complete one more block to exercise partial score tiles, then compare
+        // all four widths on exactly the same state and position.
+        run(&mut dec, 4);
+        dec.flush().unwrap();
+        check_grid(&mut dec, &ids, &ples, &shapes, pos.get(), select);
+    }
+    #[cfg(not(feature = "kernel-tuning"))]
+    assert!(set != "delta" && depth == 0, "build with kernel-tuning");
     for _ in 0..400 {
         run(&mut dec, 4);
     }
@@ -239,16 +279,38 @@ fn window_ab() {
             hc,
         ),
     ];
-    let configs = match std::env::var("AB_SET").as_deref() {
-        Ok("z1") => z1,
-        Ok("k10") => k10,
-        Ok("k6") => k6,
-        Ok("k5b") => k5b,
+    let mut configs = match set.as_str() {
+        // Interleave distinct shapes from the single-sequence sets in one load.
+        "tune" => {
+            let mut merged = Vec::new();
+            for cfg in k6.into_iter().chain(k5).chain(k5b).chain(k10).chain(z1) {
+                if !merged
+                    .iter()
+                    .any(|&(_, mv, mix)| (mv, mix) == (cfg.1, cfg.2))
+                {
+                    merged.push(cfg);
+                }
+            }
+            merged
+        }
+        #[cfg(feature = "kernel-tuning")]
+        "delta" | "score" | "sparse" | "route" | "topk" => std::iter::once("base")
+            .chain(shapes.split(','))
+            .map(|name| (name, base, hc))
+            .collect(),
+        "z1" => z1,
+        "k10" => k10,
+        "k6" => k6,
+        "k5b" => k5b,
         _ => k5,
     };
+    if let Ok(skip) = std::env::var("TUNE_AB_SKIP") {
+        configs.retain(|(name, _, _)| *name == "base" || !skip.split(',').any(|s| s == *name));
+    }
     let rounds: usize =
         std::env::var("AB_ROUNDS").map_or(ROUNDS, |v| v.parse().expect("AB_ROUNDS"));
     let n_cfg = configs.len();
+    assert!(rounds > 0 && rounds <= (ids.len() - pos.get()) / (60 * n_cfg));
     // t[config][cols - 1][round] = that round's windows
     let mut t = vec![vec![vec![Vec::new(); rounds]; 4]; n_cfg];
     for round in 0..rounds {
@@ -258,6 +320,12 @@ fn window_ab() {
             order.reverse();
         }
         for ci in order {
+            #[cfg(feature = "kernel-tuning")]
+            if set == "delta" {
+                dec.set_window_delta(configs[ci].0).unwrap();
+            } else if depth > 0 {
+                select(&mut dec, configs[ci].0).unwrap();
+            }
             dec.set_mv_shapes(configs[ci].1).unwrap();
             dec.set_hc_shape(configs[ci].2).unwrap();
             for cols in 1..=4usize {
@@ -289,8 +357,14 @@ fn window_ab() {
         }
         println!("{line}  {:7.0}", med[3] - med[2]);
     }
+    let pos = pos.get();
     println!("context at the end of the A/B: {pos} tokens");
 
+    if set == "delta" || depth > 0 {
+        dec.destroy();
+        dw.free(&g);
+        return;
+    }
     // 2. ablation
     dec.flush().unwrap();
     let all = FAMILIES.join(",");
@@ -344,4 +418,95 @@ fn window_ab() {
     }
     dec.destroy();
     dw.free(&g);
+}
+
+/// Every setting must reproduce every output bit before the timed rounds. Exercise
+/// rejected columns, a zero commit, each accepted length, and a standalone flush.
+#[cfg(feature = "kernel-tuning")]
+fn check_delta(
+    dec: &mut Decoder,
+    ids: &[u32],
+    ples: &impl Fn(usize, usize) -> Vec<f32>,
+    shapes: &str,
+) {
+    let mut reference = Vec::new();
+    for shape in std::iter::once("base").chain(shapes.split(',')) {
+        dec.reset().unwrap();
+        dec.set_window_delta(shape).unwrap();
+        let mut bits = Vec::new();
+        let mut pos = 0;
+        for (width, accepted) in [(4, 0), (1, 1), (3, 2), (4, 3), (4, 4), (2, 1), (1, 1)] {
+            dec.window(
+                &ids[pos..pos + width],
+                pos as u32,
+                &ples(pos, width),
+                &vec![SampleParams::greedy(); width],
+            )
+            .unwrap();
+            for c in 0..width as u32 {
+                for values in [
+                    dec.window_residual(c).unwrap(),
+                    dec.window_logits(c).unwrap(),
+                ] {
+                    assert!(values.iter().all(|v| v.is_finite()));
+                    bits.extend(values.into_iter().map(f32::to_bits));
+                }
+            }
+            dec.accept(accepted);
+            pos += accepted as usize;
+            if width == 2 {
+                dec.flush().unwrap();
+            }
+        }
+        if shape == "base" {
+            reference = bits;
+        } else {
+            assert!(reference == bits, "GDN window output mismatch at {shape}");
+            println!("DELTA_BITS {shape} {}", bits.len());
+        }
+    }
+    dec.reset().unwrap();
+    dec.set_window_delta("base").unwrap();
+}
+
+#[cfg(feature = "kernel-tuning")]
+fn check_grid(
+    dec: &mut Decoder,
+    ids: &[u32],
+    ples: &impl Fn(usize, usize) -> Vec<f32>,
+    shapes: &str,
+    pos: usize,
+    select: fn(&mut Decoder, &str) -> gpu::Result<()>,
+) {
+    let mut reference = Vec::new();
+    for shape in std::iter::once("base").chain(shapes.split(',')) {
+        select(dec, shape).unwrap();
+        let mut bits = Vec::new();
+        for width in 1..=4 {
+            dec.window(
+                &ids[pos..pos + width],
+                pos as u32,
+                &ples(pos, width),
+                &vec![SampleParams::greedy(); width],
+            )
+            .unwrap();
+            for c in 0..width as u32 {
+                for values in [
+                    dec.window_residual(c).unwrap(),
+                    dec.window_logits(c).unwrap(),
+                ] {
+                    assert!(values.iter().all(|v| v.is_finite()));
+                    bits.extend(values.into_iter().map(f32::to_bits));
+                }
+            }
+            dec.accept(0);
+        }
+        if shape == "base" {
+            reference = bits;
+        } else {
+            assert!(reference == bits, "decode mismatch at {shape} depth {pos}");
+            println!("GRID_BITS {shape} {pos} {}", bits.len());
+        }
+    }
+    select(dec, "base").unwrap();
 }

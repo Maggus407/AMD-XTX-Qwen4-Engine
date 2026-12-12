@@ -3,7 +3,17 @@
 //! `pf_pair_union` writes, per pair of columns, the union of the blocks both read; `pf_attn_pair` runs
 //! the products once per union cell for both columns and writes the partials `attn_combine` merges.
 
+//! With the independent-prefill feature each query reads its own ordered selection directly.
+//! A different neighbor can no longer shift its partial sums across 128-cell boundaries.
+
 use super::*;
+
+const INDEPENDENT: bool = cfg!(feature = "independent-prefill");
+pub(super) const PARTIALS: u32 = if INDEPENDENT {
+    crate::attn::MAX_CELLS.div_ceil(128)
+} else {
+    N_CHUNKS
+};
 
 /// u32 words per pair in the union scratch (`USTRIDE` of both kernels).
 const USTRIDE: u64 = 1028;
@@ -121,7 +131,7 @@ impl Stage {
 }
 
 pub(super) struct Pair {
-    union: Kernel,
+    union: Option<Kernel>,
     attn: Kernel,
     /// `pf_attn_pair` for a tiered cache (`HOT` = the ring), used unless the chunk is shallow.
     ring: Option<Kernel>,
@@ -138,11 +148,18 @@ impl Pair {
         }
         // the union's bitmap: one bit per block of the context
         let words = (ctx / 128).max(1);
+        let (name, spv) = if INDEPENDENT {
+            ("pf_attn_independent", kernels::PF_ATTN_INDEPENDENT)
+        } else {
+            ("pf_attn_pair", kernels::PF_ATTN_PAIR)
+        };
         Ok(Some(Pair {
-            union: gpu.kernel("pf_pair_union", kernels::PF_PAIR_UNION, 32, &[words])?,
-            attn: gpu.kernel("pf_attn_pair", kernels::PF_ATTN_PAIR, 32, &[0, 0])?,
+            union: (!INDEPENDENT)
+                .then(|| gpu.kernel("pf_pair_union", kernels::PF_PAIR_UNION, 32, &[words]))
+                .transpose()?,
+            attn: gpu.kernel(name, spv, 32, &[0, 0])?,
             ring: (hot != 0)
-                .then(|| gpu.kernel("pf_attn_pair", kernels::PF_ATTN_PAIR, 32, &[0, hot]))
+                .then(|| gpu.kernel(name, spv, 32, &[0, hot]))
                 .transpose()?,
             stage: (hot != 0)
                 .then(|| gpu.kernel("pf_stage", kernels::PF_STAGE, 32, &[hot]))
@@ -151,8 +168,8 @@ impl Pair {
     }
 
     pub(super) fn kernels(self) -> impl Iterator<Item = Kernel> {
-        [self.union, self.attn]
-            .into_iter()
+        std::iter::once(self.attn)
+            .chain(self.union)
             .chain(self.ring)
             .chain(self.stage)
     }
@@ -206,30 +223,36 @@ impl Pair {
     ) {
         // 33 chunks of 32 records hold the 2 · 512 selected and 2 tail blocks of a pair
         const { assert!(N_CHUNKS as u64 * 32 >= USTRIDE - 2) };
-        let pairs = cols.div_ceil(2);
-        r.dispatch(
-            &self.union,
-            [pairs, 1, 1],
-            &UnionArgs {
-                step,
-                sel,
-                nsel: sel + TOP_BLOCKS as u64 * 4,
-                u: uni,
-                sel_stride: TOP_BLOCKS + 4,
-                cols,
-            },
-        );
-        r.barrier();
+        let (tiles, records) = if INDEPENDENT {
+            const { assert!(TOP_BLOCKS == 512 && PARTIALS <= N_CHUNKS) };
+            (cols, sel)
+        } else {
+            let pairs = cols.div_ceil(2);
+            r.dispatch(
+                self.union.as_ref().unwrap(),
+                [pairs, 1, 1],
+                &UnionArgs {
+                    step,
+                    sel,
+                    nsel: sel + TOP_BLOCKS as u64 * 4,
+                    u: uni,
+                    sel_stride: TOP_BLOCKS + 4,
+                    cols,
+                },
+            );
+            r.barrier();
+            (pairs, uni)
+        };
         let attn = match &self.ring {
             Some(ring) if deep => ring,
             _ => &self.attn,
         };
         r.dispatch(
             attn,
-            [N_CHUNKS, 2 * pairs, 1],
+            [PARTIALS, 2 * tiles, 1],
             &PairArgs {
                 step,
-                u: uni,
+                u: records,
                 q,
                 kc: cache.k(),
                 vc: cache.v(),

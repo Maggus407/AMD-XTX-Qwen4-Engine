@@ -18,13 +18,13 @@
 
 use crate::text::{CallPart, Delta, TextStream, ToolCall, ToolTypes};
 use crate::worker::{Failure, GenRequest, GenStats, ImageInput, Job, Sampling, Sink};
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -178,12 +178,39 @@ impl App {
     }
 }
 
+// Shared across the POST routes. Keep a permit through preparation, queueing and
+// generation, even if a streaming client gets headers early or disconnects.
+type Admission = Arc<tokio::sync::OwnedSemaphorePermit>;
+const MAX_PENDING: usize = 8;
+
+async fn admit(
+    State(slots): State<Arc<tokio::sync::Semaphore>>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Ok(slot) = slots.try_acquire_owned() else {
+        return ApiError::from(Failure::Unavailable("request queue full".into())).into_response();
+    };
+    let slot = Arc::new(slot);
+    request.extensions_mut().insert(slot.clone());
+    let response = next.run(request).await;
+    drop(slot);
+    response
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/chat/completions", post(chat))
         .route("/v1/messages", post(anthropic::messages))
         .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
+        .route("/tokenize", post(tokenize))
+        .route("/detokenize", post(detokenize))
+        .route("/apply-template", post(apply_template))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::new(tokio::sync::Semaphore::new(MAX_PENDING)),
+            admit,
+        ))
         .route("/slots", get(slots))
         .route("/v1/models", get(models))
         .route("/models", get(models))
@@ -192,9 +219,6 @@ pub fn router(app: Arc<App>) -> Router {
         // chat request loads the model
         .route("/", get(health))
         .route("/metrics", get(metrics))
-        .route("/tokenize", post(tokenize))
-        .route("/detokenize", post(detokenize))
-        .route("/apply-template", post(apply_template))
         // a full context of text is a few MB of JSON; tool results are escaped on top
         .layer(DefaultBodyLimit::max(64 << 20))
         .with_state(app)

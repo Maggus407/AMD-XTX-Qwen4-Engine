@@ -117,8 +117,19 @@ fn find(all: &[DeviceInfo], selector: &str) -> Option<usize> {
         Ok(i) => (i < all.len()).then_some(i),
         Err(_) => {
             let want = selector.to_lowercase();
-            all.iter()
-                .position(|d| d.name.to_lowercase().contains(&want))
+            // "7900 XT" is also a substring of "7900 XTX". Prefer a complete
+            // model name when both cards exist, retaining partial matching.
+            let mut partial = None;
+            for (i, d) in all.iter().enumerate() {
+                let name = d.name.to_lowercase();
+                if let Some((_, rest)) = name.split_once(&want) {
+                    if !rest.starts_with(char::is_alphanumeric) {
+                        return Some(i);
+                    }
+                    partial.get_or_insert(i);
+                }
+            }
+            partial
         }
     }
 }
@@ -189,9 +200,15 @@ mod tests {
         let all = [
             d(0, "AMD Radeon RX 7900 XTX (RADV NAVI31)", true),
             d(1, "llvmpipe (LLVM 20.1, 256 bits)", false),
+            d(2, "AMD Radeon RX 7900 XT (RADV NAVI31)", true),
+            d(3, "AMD Radeon RX 7800 XT (RADV NAVI32)", true),
         ];
         assert_eq!(find(&all, "1"), Some(1));
-        assert_eq!(find(&all, "2"), None);
+        assert_eq!(find(&all, "4"), None);
+        assert_eq!(find(&all, "7900 xt"), Some(2));
+        assert_eq!(find(&all, "7900 xtx"), Some(0));
+        assert_eq!(find(&all, "7800 xt"), Some(3));
+        assert_eq!(find(&all, "navi3"), Some(0));
         assert_eq!(find(&all, "navi31"), Some(0));
         assert_eq!(find(&all, "LLVMpipe"), Some(1));
         assert_eq!(find(&all, "arc"), None);

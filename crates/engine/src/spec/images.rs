@@ -23,6 +23,19 @@ pub struct ImageCells<'a> {
 
 /// Ids at or above this stand for image cells in [`Plan::ident`] (the vocabulary ends far below).
 const IDENT: u32 = 0x8000_0000;
+/// A grid too small for the entire identity cannot contribute to a shared prefix.
+const SHORT_IMAGE: u32 = 0xc000_0000;
+
+// The first four cells carry the entire content ID, grid and pad type. The top
+// nibble marks the first three as incomplete. A cancelled prefix or mismatch
+// there must resume before the image, including images shorter than four cells.
+pub(super) fn complete_prefix(shared: &[u32]) -> usize {
+    let n = shared.len();
+    match shared.last().map(|x| x >> 28) {
+        Some(tag @ 9..=11) => n - (tag as usize - 8),
+        _ => n,
+    }
+}
 
 /// A prompt with its images laid out.
 pub(super) struct Plan<'a> {
@@ -54,10 +67,23 @@ impl<'a> Plan<'a> {
                     && prompt[im.at..im.at + n].iter().all(|&t| t == pad),
                 "image cells must hold <|image_pad|> or <|video_pad|>"
             );
-            // the grid is part of the identity: the same pixels at another size are other cells
-            let h = (im.id ^ (u64::from(im.grid.nx) << 48) ^ (u64::from(im.grid.ny) << 32))
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            ident[im.at..im.at + n].fill(IDENT | (h >> 33) as u32);
+            let cells = &mut ident[im.at..im.at + n];
+            cells.fill(IDENT);
+            assert!(im.grid.nx < 1 << 19 && im.grid.ny < 1 << 28);
+            let key = [
+                0x9000_0000 | (im.id as u32 & 0x0fff_ffff),
+                0xa000_0000 | ((im.id >> 28) as u32 & 0x0fff_ffff),
+                0xb000_0000
+                    | ((im.id >> 56) as u32)
+                    | (u32::from(pad == VIDEO_PAD) << 8)
+                    | (im.grid.nx << 9),
+                IDENT | im.grid.ny,
+            ];
+            if n < key.len() {
+                cells.fill(SHORT_IMAGE);
+            } else {
+                cells[..key.len()].copy_from_slice(&key);
+            }
             end = im.at + n;
         }
         Plan {
@@ -73,7 +99,15 @@ impl<'a> Plan<'a> {
     /// Writes the identity of the prompt's cells over the first cells of `seq`.
     pub(super) fn mark(&self, seq: &mut [u32]) {
         if let Some(id) = &self.ident {
-            seq[..id.len()].copy_from_slice(id);
+            let n = id.len().min(seq.len());
+            seq[..n].copy_from_slice(&id[..n]);
+            // Stored and incoming markers must differ for grids too short
+            // to hold a full key. Text prefixes keep the plain equality loop.
+            for im in self.images {
+                if im.at < n && im.grid.tokens() < 4 {
+                    seq[im.at] = SHORT_IMAGE + 1;
+                }
+            }
         }
     }
 
@@ -126,7 +160,8 @@ impl<'a> Plan<'a> {
         ready: bool,
     ) {
         if !self.is_image(pos) || !spec || ready {
-            sess.seq.extend_from_slice(&self.ident(prompt)[..=pos]);
+            sess.seq.extend_from_slice(&prompt[..=pos]);
+            self.mark(&mut sess.seq);
             (sess.fed, sess.spec, sess.np) = (pos, spec, pos + 1);
         }
     }
@@ -201,7 +236,18 @@ mod tests {
         let (pa, pb) = (Plan::new(&prompt, &a), Plan::new(&prompt, &b));
         // identity: text as it is, image cells by image
         assert_eq!(pa.ident(&prompt)[..3], [1, 2, 3]);
-        assert!(pa.ident(&prompt)[3] >= IDENT && pa.ident(&prompt)[3] == pa.ident(&prompt)[14]);
+        assert!(pa.ident(&prompt)[3..15].iter().all(|&x| x >= IDENT));
+        let high = [ImageCells {
+            id: 7 | (1 << 63),
+            ..a[0]
+        }];
+        let ph = Plan::new(&prompt, &high);
+        let same = |other: &[u32]| super::super::common(pa.ident(&prompt), other);
+        assert_eq!(same(ph.ident(&prompt)), 3);
+        for end in 4..7 {
+            assert_eq!(same(&pa.ident(&prompt)[..end]), 3);
+        }
+        assert_eq!(same(&pa.ident(&prompt)[..7]), 7);
         assert_ne!(pa.ident(&prompt)[3], pb.ident(&prompt)[3]);
         assert_eq!(pa.ident(&prompt)[15..], [4, 5]);
         // positions as vision::Layout
@@ -215,6 +261,22 @@ mod tests {
         assert_eq!((r.len(), r[0].0, r[0].1.len()), (1, 0, 5 * 2048));
         assert!(pa.is_image(14) && !pa.is_image(15) && !pa.is_image(2));
         assert!(Plan::new(&prompt, &[]).rows_in(0, 17).is_empty());
+    }
+
+    #[test]
+    fn short_image_stops_reuse_even_with_a_shared_suffix() {
+        let prompt = [1, IMAGE_PAD, 2, 3];
+        let im = [ImageCells {
+            at: 1,
+            grid: Grid { nx: 1, ny: 1 },
+            id: 8,
+            rows: &[0.; 2048],
+        }];
+        let plan = Plan::new(&prompt, &im);
+        let seq = plan.ident(&prompt);
+        let mut stored = prompt;
+        plan.mark(&mut stored);
+        assert_eq!(super::super::common(seq, &stored), 1);
     }
 
     /// A prompt cancelled inside an image keeps its cells (the checkpoints before the image stay

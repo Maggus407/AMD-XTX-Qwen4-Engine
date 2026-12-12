@@ -95,7 +95,8 @@ fn serve(
 ) -> Result<(), Failure> {
     let t_load = Instant::now();
     let g = Gpu::new().map_err(failure)?;
-    let (dw, _) = engine::weights::load(&g, &w.model, opt.reserve).map_err(failure)?;
+    let (dw, _) = engine::weights::load_experts(&g, &w.model, opt.reserve, opt.host_expert_layers)
+        .map_err(failure)?;
     let mut dec = match Decoder::with_vision(
         &g,
         &dw,
@@ -210,7 +211,7 @@ fn serve(
         // images: embeddings from the tower (or its cache) before the prompt is fed
         let (rows, image_encoded, image_s) = match (&mut tower, req.images.is_empty()) {
             (_, true) => (Vec::new(), 0, 0.0),
-            (Some(t), false) => match t.rows(&g, &mut dec, &req.images) {
+            (Some(t), false) => match t.rows(&g, &mut dec, &req.images, req.cache_prompt) {
                 Ok(r) => r,
                 Err(e) => {
                     let f = Failure::Internal(e.to_string());

@@ -17,7 +17,7 @@ pub struct Timeline {
     /// Shortlist ring rows gathered into the draft head, whole (its own submit and wait included).
     pub sync_s: f64,
     /// [`gpu::HostClock`] of the draft calls (without the shortlist sync) and of the trunk calls
-    /// (window, or step with its flush): submit = fence + `vkQueueSubmit`, wait = spinning on the fence.
+    /// (window, or step with its flush): submit = fence + `vkQueueSubmit`, wait = wall time at the fence.
     pub draft_submit_s: f64,
     pub draft_wait_s: f64,
     pub trunk_submit_s: f64,

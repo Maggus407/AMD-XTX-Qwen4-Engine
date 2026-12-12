@@ -132,7 +132,15 @@ fn mv_shapes() {
         x,
         y,
     };
-    let env = b.mv.shapes;
+    // Measure exactly the advertised lane and wave sizes. The decoder's four-column
+    // overrides would silently change wave32 and reject some narrower LPR probes.
+    let env = Shapes {
+        wave4: None,
+        narrow: [None; 4],
+        ..b.mv.shapes
+    };
+    let skip = std::env::var("MV_SHAPES_SKIP").unwrap_or_default();
+    let rejected = |key: String| skip.split(',').any(|s| s == key);
     println!("shapes of this process: {env:?}");
     let s = |v: u32| v.to_string();
 
@@ -173,6 +181,9 @@ fn mv_shapes() {
                         ..env
                     };
                     let wgs = if wg == 0 { "rule".to_string() } else { s(wg) };
+                    if rejected(format!("{label}:{wave}:{lpr}:{wgs}")) {
+                        continue;
+                    }
                     let (ls, ws) = (s(lpr), s(wave));
                     let f = |strides| [label, &name, &ls, &wgs, "-", &ws, strides];
                     b.line(f("window"), b.dense(&ts, k, rows, false));
@@ -222,6 +233,9 @@ fn mv_shapes() {
                 ]
             };
             for (rpg, wg) in shapes {
+                if rejected(format!("{label}:{wave}:{rpg}:{wg}")) {
+                    continue;
+                }
                 b.mv.shapes = if k == 2048 {
                     Shapes {
                         wave,
@@ -264,7 +278,7 @@ fn mv_shapes() {
         for dedup in [true, false] {
             let dd = if dedup { "dedup" } else { "slots" };
             for rpg in [8u32, 16, 32, 64] {
-                if !"exp_gate_up".contains(&only) {
+                if !"exp_gate_up".contains(&only) || rejected(format!("exp_gate_up:{wave}:{dd}")) {
                     continue;
                 }
                 b.mv.shapes = Shapes {
@@ -305,7 +319,7 @@ fn mv_shapes() {
                 );
             }
             for rpg in [32u32, 64, 128, 256] {
-                if !"exp_down".contains(&only) {
+                if !"exp_down".contains(&only) || rejected(format!("exp_down:{wave}:{dd}")) {
                     continue;
                 }
                 b.mv.shapes = Shapes {

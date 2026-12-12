@@ -18,6 +18,7 @@ struct ChatSink {
     app: Arc<App>,
     text: TextStream,
     tx: UnboundedSender<Msg>,
+    _slot: Admission,
 }
 
 impl Sink for ChatSink {
@@ -76,21 +77,25 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub(super) async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
-    match chat_inner(app, body).await {
+pub(super) async fn chat(
+    State(app): State<Arc<App>>,
+    Extension(slot): Extension<Admission>,
+    body: Bytes,
+) -> Response {
+    match chat_inner(app, slot, body).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
 }
 
-async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
+async fn chat_inner(app: Arc<App>, slot: Admission, body: Bytes) -> Result<Response, ApiError> {
     let req = parse(&body)?;
     // rendering and tokenizing a long conversation takes tens of milliseconds
-    let (req, prep) = {
+    let (req, prep, slot) = {
         let app = app.clone();
         tokio::task::spawn_blocking(move || {
             let p = prepare(&app, &req);
-            (req, p)
+            (req, p, slot)
         })
         .await
         .map_err(|e| ApiError::from(Failure::Internal(e.to_string())))?
@@ -154,6 +159,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
             app: app.clone(),
             text,
             tx,
+            _slot: slot.clone(),
         }),
         cancel,
     };
@@ -248,6 +254,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         created: u64,
         model: String,
         _guard: CancelOnDrop,
+        _slot: Admission,
     }
     impl St {
         fn chunk(&self, choices: Value) -> Value {
@@ -295,6 +302,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         created,
         model: app.model_id.clone(),
         _guard: guard,
+        _slot: slot,
     };
     let events = stream::unfold(st, |mut st| async move {
         if st.done {

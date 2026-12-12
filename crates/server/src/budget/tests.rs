@@ -87,3 +87,49 @@ fn tokens_after_the_end_in_the_same_slice_are_kept() {
     assert_eq!(t.step(&[end + 1, end, end + 2, end + 3]), (4, false));
     assert_eq!(t.step(&[end + 4]), (1, false));
 }
+
+#[test]
+fn usage_matches_the_output_across_a_forced_close() {
+    #[derive(Default)]
+    struct Capture(Vec<u32>);
+    impl Sink for Capture {
+        fn tokens(&mut self, toks: &[u32]) -> bool {
+            self.0.extend(toks);
+            true
+        }
+        fn finish(
+            self: Box<Self>,
+            _: std::result::Result<crate::worker::GenStats, crate::worker::Failure>,
+        ) {
+        }
+    }
+    let mut sink = Capture::default();
+    let g = run(
+        &[8],
+        &budget(1),
+        6,
+        &AtomicBool::new(false),
+        &mut sink,
+        |prompt, n, emit| {
+            let tokens = if prompt.len() == 1 {
+                vec![3, 4, 5]
+            } else {
+                assert_eq!(prompt, [8, 3, 1, END, 2]);
+                assert_eq!(n, 2);
+                vec![6, 7]
+            };
+            let cancelled = !emit(&tokens);
+            Ok(spec::Generated {
+                tokens,
+                cancelled,
+                stats: Default::default(),
+                drafts: vec![],
+                eog: false,
+                first_logits: None,
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(sink.0, [3, 1, END, 2, 6, 7]);
+    assert_eq!(g.tokens, sink.0);
+}

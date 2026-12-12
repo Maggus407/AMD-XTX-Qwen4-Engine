@@ -9,7 +9,13 @@
 
 use super::*;
 use crate::worker::ImageInput;
+use image::ImageDecoder;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::LazyLock;
 use vision::{IMAGE_PAD, prep};
+
+/// 192 MiB of normalized RGB32 pixels at 32 x 32 per embedding.
+const MAX_IMAGE_CELLS: u32 = 16384;
 
 /// What the API side needs of the vision tower: its geometry and the token limits per image.
 pub struct VisionApi {
@@ -48,16 +54,19 @@ fn base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// FNV-1a over the pixels the tower will see: the image's identity for the session and the cache.
+/// Process-local identity of the pixels the tower will see.
 fn content_id(px: &prep::Pixels) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ ((px.w as u64) << 32 | px.h as u64);
+    static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    let mut h = KEYS.build_hasher();
+    h.write_usize(px.w);
+    h.write_usize(px.h);
     for v in &px.data {
-        h = (h ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        h.write_u32(v.to_bits());
     }
-    h
+    h.finish()
 }
 
-fn load(v: &VisionApi, part: &Value) -> Result<(prep::Pixels, u64), ApiError> {
+fn load(v: &VisionApi, part: &Value, remaining: u32) -> Result<(prep::Pixels, u64), ApiError> {
     let url = part
         .get("image_url")
         .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))
@@ -84,27 +93,39 @@ fn load(v: &VisionApi, part: &Value) -> Result<(prep::Pixels, u64), ApiError> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_PIXELS * 4);
     reader.limits(limits);
-    let (w, h) = reader
-        .into_dimensions()
+    let decoder = reader
+        .into_decoder()
         .map_err(|e| ApiError::bad(format!("cannot decode the image: {e}")))?;
-    if w == 0 || h == 0 || w as u64 * h as u64 > MAX_PIXELS {
+    let (w, h) = decoder.dimensions();
+    if w == 0
+        || h == 0
+        || w as u64 * h as u64 > MAX_PIXELS
+        || decoder.total_bytes() > MAX_PIXELS * 4
+    {
         return Err(ApiError::bad(format!(
             "an image of {w} x {h} pixels is not accepted"
         )));
     }
-    let rgb = image::load_from_memory(&bytes)
-        .map_err(|e| ApiError::bad(format!("cannot decode the image: {e}")))?
-        .to_rgb8();
-    let px = prep::preprocess(&v.cfg, rgb.as_raw(), w, h, v.min_tokens, v.max_tokens);
-    if px.grid.tokens() > v.cap {
+    // Bound the resize and the accumulated inputs before decoding or allocating pixels.
+    let align = v.cfg.align() as u32;
+    let (wo, ho) = prep::target_size(w, h, align, v.min_tokens, v.max_tokens);
+    let (nx, ny) = (wo / align, ho / align);
+    let cells = u64::from(nx) * u64::from(ny);
+    if cells > u64::from(v.cap) {
         return Err(ApiError::bad(format!(
             "the image ({w} x {h}) becomes {} x {} = {} embeddings, more than the {} this server takes per image",
-            px.grid.nx,
-            px.grid.ny,
-            px.grid.tokens(),
-            v.cap
+            nx, ny, cells, v.cap
         )));
     }
+    if cells > u64::from(remaining) {
+        return Err(ApiError::bad(format!(
+            "images exceed {MAX_IMAGE_CELLS} embeddings per request"
+        )));
+    }
+    let rgb = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| ApiError::bad(format!("cannot decode the image: {e}")))?
+        .into_rgb8();
+    let px = prep::preprocess_to(&v.cfg, rgb.as_raw(), w, h, wo, ho);
     let id = content_id(&px);
     Ok((px, id))
 }
@@ -116,6 +137,7 @@ pub(super) fn collect(
     msgs: &[Value],
 ) -> Result<Vec<(prep::Pixels, u64)>, ApiError> {
     let mut images = Vec::new();
+    let mut remaining = MAX_IMAGE_CELLS;
     for m in msgs {
         for p in m
             .get("content")
@@ -125,7 +147,11 @@ pub(super) fn collect(
         {
             match (p.get("type").and_then(Value::as_str), vision) {
                 (Some("text"), _) => {}
-                (Some("image_url"), Some(v)) => images.push(load(v, p)?),
+                (Some("image_url"), Some(v)) => {
+                    let image = load(v, p, remaining)?;
+                    remaining -= image.0.grid.tokens();
+                    images.push(image);
+                }
                 (Some("image_url"), None) => {
                     return Err(ApiError::bad(
                         "image input is not supported: the server runs without --mmproj (got a part of type \"image_url\")",

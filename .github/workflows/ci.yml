@@ -29,7 +29,9 @@ jobs:
         run: |
           mkdir -p "$HOME/glslang"
           curl -sSfL https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-linux-x86_64-release.tar.gz \
-            | tar -xz -C "$HOME/glslang"
+            -o glslang.tar.gz
+          echo "2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce  glslang.tar.gz" | sha256sum --check
+          tar -xzf glslang.tar.gz -C "$HOME/glslang"
           dirname "$(find "$HOME/glslang" -name glslangValidator -path '*bin*' | head -1)" >> "$GITHUB_PATH"
       - run: glslangValidator --version | head -1
       - name: toolchain (rust-toolchain.toml)

@@ -1,6 +1,6 @@
 //! Weight placement and upload (TODO 4.3, `research/05-memory-plan.md` §2).
 //!
-//! - Every shard-1 tensor goes to the device in the file's native block format, in file order
+//! - By default every shard-1 tensor goes to the device in the file's native block format, in file order
 //!   (which keeps each layer's tensors together), packed into arenas of ≤ 2 GiB, 256-byte aligned.
 //! - `token_embd.weight` goes to the BAR heap (device memory, read by the MTP draft chain) when that heap
 //!   has room, else to the device heap.
@@ -8,7 +8,7 @@
 //! - [`verify`] hashes every tensor on the GPU and compares with the same hash of the mmapped file.
 
 use gguf::{GgmlType, Model};
-use gpu::{ALIGN, ARENA_MAX, Arena, Args, Gpu, Heap, Result, Staging, kernels};
+use gpu::{Arena, Args, Gpu, Heap, Result, Staging, kernels};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -17,90 +17,12 @@ use std::time::Instant;
 pub const HOST_ONLY: &[&str] = &["per_layer_token_embd.weight"];
 /// Tensors placed in the BAR heap.
 pub const BAR: &[&str] = &["token_embd.weight"];
+const STAGING: u64 = 64 << 20;
 /// BAR bytes that must stay free after the weights for [`load`] to use that heap.
 const BAR_KEEP: u64 = 64 << 20;
 
-#[derive(Clone, Debug)]
-pub struct Placement {
-    /// Index into `Model::tensors()`.
-    pub tensor: usize,
-    pub heap: Heap,
-    /// Index into the arena list of that heap's plan.
-    pub arena: usize,
-    pub offset: u64,
-    pub bytes: u64,
-}
-
-/// Arena sizes and tensor placements; pure function of the tensor directory.
-#[derive(Clone, Debug)]
-pub struct Plan {
-    pub placements: Vec<Placement>,
-    /// (heap, size) per arena, sizes rounded up to [`ALIGN`].
-    pub arenas: Vec<(Heap, u64)>,
-}
-
-impl Plan {
-    pub fn bytes(&self, heap: Heap) -> u64 {
-        self.arenas
-            .iter()
-            .filter(|a| a.0 == heap)
-            .map(|a| a.1)
-            .sum()
-    }
-}
-
-pub fn plan(model: &Model) -> Plan {
-    plan_with(model, true)
-}
-
-/// [`plan`]; with `bar` false the [`BAR`] tensors go to the device heap as well (no kernel or host code
-/// depends on where a weight lives: the 1 GiB window is shared with the desktop and can be full).
-pub fn plan_with(model: &Model, bar: bool) -> Plan {
-    let ts = model.tensors();
-    let mut order: Vec<usize> = (0..ts.len())
-        .filter(|&i| ts[i].shard == 0 && !HOST_ONLY.contains(&ts[i].name.as_str()))
-        .collect();
-    order.sort_by_key(|&i| ts[i].offset);
-    let mut arenas: Vec<(Heap, u64)> = Vec::new();
-    let mut placements = Vec::new();
-    for heap in [Heap::Device, Heap::Bar] {
-        let mut cur: Option<usize> = None;
-        for &i in &order {
-            let t = &ts[i];
-            let h = if bar && BAR.contains(&t.name.as_str()) {
-                Heap::Bar
-            } else {
-                Heap::Device
-            };
-            if h != heap {
-                continue;
-            }
-            let bytes = t.n_bytes();
-            assert!(bytes <= ARENA_MAX, "{} does not fit one arena", t.name);
-            let a = match cur {
-                Some(a) if arenas[a].1.next_multiple_of(ALIGN) + bytes <= ARENA_MAX => a,
-                _ => {
-                    arenas.push((heap, 0));
-                    arenas.len() - 1
-                }
-            };
-            cur = Some(a);
-            let offset = arenas[a].1.next_multiple_of(ALIGN);
-            arenas[a].1 = offset + bytes;
-            placements.push(Placement {
-                tensor: i,
-                heap,
-                arena: a,
-                offset,
-                bytes,
-            });
-        }
-    }
-    for a in &mut arenas {
-        a.1 = a.1.next_multiple_of(ALIGN);
-    }
-    Plan { placements, arenas }
-}
+mod plan;
+pub use plan::*;
 
 /// A tensor resident on the GPU.
 #[derive(Clone, Debug)]
@@ -137,6 +59,7 @@ impl DeviceWeights {
 pub struct LoadReport {
     pub device_bytes: u64,
     pub bar_bytes: u64,
+    pub host_bytes: u64,
     pub tensors: usize,
     pub arenas: usize,
     /// Wall time of allocation + upload (until the last copy landed).
@@ -144,8 +67,42 @@ pub struct LoadReport {
 }
 
 /// Allocates the arenas of [`plan`] and uploads every tensor. Fails before allocating anything if
-/// either heap's budget lacks `reserve` bytes of headroom on top of the weights.
+/// the device budget lacks `reserve` bytes of headroom on top of the weights.
 pub fn load(gpu: &Gpu, model: &Model, reserve: u64) -> Result<(DeviceWeights, LoadReport)> {
+    load_experts(gpu, model, reserve, 0)
+}
+
+/// Experimental placement for smaller cards. The GPU still computes all expert products.
+pub fn load_experts(
+    gpu: &Gpu,
+    model: &Model,
+    reserve: u64,
+    layers: usize,
+) -> Result<(DeviceWeights, LoadReport)> {
+    let mut p = plan_experts(model, true, layers);
+    if gpu
+        .check_budget(Heap::Bar, p.bytes(Heap::Bar), BAR_KEEP)
+        .is_err()
+    {
+        p = plan_experts(model, false, layers);
+    }
+    // With full ReBAR the embedding and device weights can share a physical heap.
+    let mut need = p.bytes(Heap::Device);
+    let device = gpu.heap_index(Heap::Device)?;
+    if gpu.heap_index(Heap::Bar)? == device {
+        need += p.bytes(Heap::Bar);
+    }
+    gpu.check_budget(Heap::Device, need, reserve)?;
+    if layers > 0 {
+        let host = gpu.heap_index(Heap::Host)?;
+        if host == device || host == gpu.heap_index(Heap::Bar)? {
+            return Err(gpu::Error::Missing(
+                "host experts need a separate system memory heap".into(),
+            ));
+        }
+        // Double-buffered staging plus headroom for other host allocations.
+        gpu.check_budget(Heap::Host, p.bytes(Heap::Host), (2 * STAGING) + reserve)?;
+    }
     // The n-gram table is read by row on the host for every token; from a cold page cache that is one
     // disk read per row (0.4–0.7 ms per token measured 2026-12-06 with 1.7 of 10.7 GiB cached, against
     // 0.02 ms warm). Read the whole table into the page cache in the background.
@@ -154,7 +111,7 @@ pub fn load(gpu: &Gpu, model: &Model, reserve: u64) -> Result<(DeviceWeights, Lo
             model.prefetch(t);
         }
     }
-    load_planned(gpu, model, reserve)
+    load_planned(gpu, model, p)
 }
 
 /// Fills `out` with a tensor's bytes from `at` by file reads on [`gguf::READ_LANES`] parallel streams
@@ -167,64 +124,37 @@ fn read(model: &Model, t: &gguf::TensorInfo, at: u64, out: &mut [u8]) -> Result<
         .map_err(|e| gpu::Error::Io(format!("{}: {e}", t.name)))
 }
 
-fn load_planned(gpu: &Gpu, model: &Model, reserve: u64) -> Result<(DeviceWeights, LoadReport)> {
-    let mut p = plan(model);
-    // The BAR heap also holds the step and prefill input buffers: keep BAR_KEEP free for them, else place
-    // everything in the device heap.
-    if gpu
-        .check_budget(Heap::Bar, p.bytes(Heap::Bar), BAR_KEEP)
-        .is_err()
-    {
-        p = plan_with(model, false);
-    }
-    gpu.check_budget(Heap::Device, p.bytes(Heap::Device), reserve)?;
+fn load_planned(gpu: &Gpu, model: &Model, p: Plan) -> Result<(DeviceWeights, LoadReport)> {
     let t0 = Instant::now();
     let mut arenas = Vec::with_capacity(p.arenas.len());
-    for &(heap, size) in &p.arenas {
-        match gpu.arena(heap, size) {
-            Ok(a) => arenas.push(a),
-            Err(e) => {
-                for a in arenas {
-                    gpu.free(a.buffer);
-                }
-                return Err(e);
+    let result = (|| {
+        for &(heap, size) in &p.arenas {
+            arenas.push(gpu.arena(heap, size)?);
+        }
+        let mut st = Staging::new(gpu, STAGING)?;
+        let result = upload(gpu, model, &p, &mut arenas, &mut st);
+        // Wait for earlier uploads even if a later file read failed.
+        st.destroy(gpu);
+        result
+    })();
+    let tensors = match result {
+        Ok(tensors) => tensors,
+        Err(e) => {
+            for a in arenas {
+                gpu.free(a.buffer);
             }
+            return Err(e);
         }
-    }
-    let mut st = Staging::new(gpu, 64 << 20)?;
-    // `LOAD_MMAP=1`: copy from the mapping as before 2026-12-08, for the A/B of the two paths.
-    let mmap = std::env::var_os("LOAD_MMAP").is_some();
-    let ts = model.tensors();
-    let mut tensors = Vec::with_capacity(p.placements.len());
-    let mut index = HashMap::new();
-    for pl in &p.placements {
-        let t = &ts[pl.tensor];
-        let a = &mut arenas[pl.arena];
-        if mmap {
-            st.upload(gpu, &a.buffer, pl.offset, model.data(t))?;
-        } else {
-            st.upload_with(gpu, &a.buffer, pl.offset, t.n_bytes(), |at, out| {
-                read(model, t, at, out)
-            })?;
-        }
-        a.used = a.used.max(pl.offset + pl.bytes);
-        index.insert(t.name.clone(), tensors.len());
-        tensors.push(DeviceTensor {
-            name: t.name.clone(),
-            ty: t.ty,
-            dims: t.dims.clone(),
-            bytes: pl.bytes,
-            heap: pl.heap,
-            arena: pl.arena,
-            offset: pl.offset,
-            addr: a.buffer.addr + pl.offset,
-        });
-    }
-    st.flush(gpu)?;
-    st.destroy(gpu);
+    };
+    let index = tensors
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name.clone(), i))
+        .collect();
     let report = LoadReport {
         device_bytes: p.bytes(Heap::Device),
         bar_bytes: p.bytes(Heap::Bar),
+        host_bytes: p.bytes(Heap::Host),
         tensors: tensors.len(),
         arenas: arenas.len(),
         upload_s: t0.elapsed().as_secs_f64(),
@@ -237,6 +167,43 @@ fn load_planned(gpu: &Gpu, model: &Model, reserve: u64) -> Result<(DeviceWeights
         },
         report,
     ))
+}
+
+fn upload(
+    gpu: &Gpu,
+    model: &Model,
+    p: &Plan,
+    arenas: &mut [Arena],
+    st: &mut Staging,
+) -> Result<Vec<DeviceTensor>> {
+    // `LOAD_MMAP=1`: copy from the mapping as before 2026-12-08, for the A/B of the two paths.
+    let mmap = std::env::var_os("LOAD_MMAP").is_some();
+    let ts = model.tensors();
+    let mut tensors = Vec::with_capacity(p.placements.len());
+    for pl in &p.placements {
+        let t = &ts[pl.tensor];
+        let a = &mut arenas[pl.arena];
+        if mmap {
+            st.upload(gpu, &a.buffer, pl.offset, model.data(t))?;
+        } else {
+            st.upload_with(gpu, &a.buffer, pl.offset, t.n_bytes(), |at, out| {
+                read(model, t, at, out)
+            })?;
+        }
+        a.used = a.used.max(pl.offset + pl.bytes);
+        tensors.push(DeviceTensor {
+            name: t.name.clone(),
+            ty: t.ty,
+            dims: t.dims.clone(),
+            bytes: pl.bytes,
+            heap: pl.heap,
+            arena: pl.arena,
+            offset: pl.offset,
+            addr: a.buffer.addr + pl.offset,
+        });
+    }
+    st.flush(gpu)?;
+    Ok(tensors)
 }
 
 /// Order-independent hash of a byte range; identical to `kernels/checksum.comp`.

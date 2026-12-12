@@ -485,6 +485,10 @@ async fn errors() {
             .contains("medium")
     );
     bad(json!({"messages": user("hi"), "max_tokens": 0})).await;
+    for key in ["max_tokens", "max_completion_tokens", "n_predict"] {
+        bad(json!({"messages": user("hi"), key: 0.5})).await;
+    }
+    bad(json!({"messages": user("hi"), "temperature": 1e100})).await;
     bad(json!({"messages": user("hi"), "n": 2})).await;
     bad(json!({"messages": user("hi"), "stop": [1]})).await;
     bad(json!({"messages": user("hi"), "temperature": "hot"})).await;
@@ -1579,4 +1583,45 @@ async fn rejected_request_keeps_the_span_cache() {
     let (_, m5) = r.app.prompt_span_counts().unwrap();
     assert!(m5 - m4 >= 12, "the cache follows the last accepted request");
     assert_eq!(r.script.lock().unwrap().prompts.len(), 4);
+}
+
+/// A streaming request still owns capacity after the HTTP headers have gone out.
+/// Holding the jobs without a worker makes queue saturation deterministic.
+#[tokio::test]
+async fn admission_survives_stream_headers_and_disconnect() {
+    let Some(w) = weights() else { return };
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let mut app = App::new(&w.model, 4096, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    app.stream_wait = Duration::ZERO;
+    let service = router(Arc::new(app));
+    let post = |path: &str| {
+        service.clone().oneshot(
+            Request::post(path)
+                .body(Body::from(
+                    json!({"messages":user("hi"), "max_tokens": 1, "stream":true}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    for _ in 0..8 {
+        let response = post("/v1/chat/completions").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+    }
+    for path in ["/v1/messages", "/chat/completions", "/tokenize"] {
+        assert_eq!(
+            post(path).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    let health = service
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let first = rx.try_recv().unwrap();
+    assert!(first.cancel.load(Ordering::Relaxed));
+    first.sink.finish(Ok(GenStats::default()));
+    assert_eq!(post("/v1/messages").await.unwrap().status(), StatusCode::OK);
 }

@@ -163,7 +163,7 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.p + n > self.b.len() {
+        if n > self.b.len() - self.p {
             return bad(format!("unexpected end of header at byte {}", self.p));
         }
         let s = &self.b[self.p..self.p + n];
@@ -187,7 +187,7 @@ impl<'a> Reader<'a> {
         let s = self.take(n)?;
         String::from_utf8(s.to_vec()).map_err(|_| Error::Format("non-utf8 string".into()))
     }
-    fn value(&mut self, ty: u32) -> Result<Value> {
+    fn value(&mut self, ty: u32, depth: u8) -> Result<Value> {
         Ok(match ty {
             0 => Value::U8(self.u8()?),
             1 => Value::I8(self.u8()? as i8),
@@ -201,9 +201,12 @@ impl<'a> Reader<'a> {
             9 => {
                 let et = self.u32()?;
                 let n = self.u64()? as usize;
+                if depth >= 16 || n > self.b.len() - self.p {
+                    return bad("invalid metadata array depth or count");
+                }
                 let mut v = Vec::with_capacity(n.min(1 << 20));
                 for _ in 0..n {
-                    v.push(self.value(et)?);
+                    v.push(self.value(et, depth + 1)?);
                 }
                 Value::Array(v)
             }
@@ -235,16 +238,21 @@ impl GgufFile {
         }
         let n_tensors = r.u64()? as usize;
         let n_kv = r.u64()? as usize;
+        // The smallest metadata entry needs a string length, type and one byte.
+        // Tensor records need at least one dimension. Avoid reserving from raw counts.
+        if n_kv > mmap.len() / 13 || n_tensors > mmap.len() / 32 {
+            return bad("directory counts exceed file size");
+        }
         let mut kv = BTreeMap::new();
-        let mut kv_order = Vec::with_capacity(n_kv);
+        let mut kv_order = Vec::with_capacity(n_kv.min(4096));
         for _ in 0..n_kv {
             let k = r.string()?;
             let t = r.u32()?;
-            let v = r.value(t)?;
+            let v = r.value(t, 0)?;
             kv_order.push(k.clone());
             kv.insert(k, v);
         }
-        let mut tensors = Vec::with_capacity(n_tensors);
+        let mut tensors = Vec::with_capacity(n_tensors.min(4096));
         for _ in 0..n_tensors {
             let name = r.string()?;
             let nd = r.u32()? as usize;
@@ -275,7 +283,10 @@ impl GgufFile {
             .get("general.alignment")
             .and_then(Value::as_u64)
             .unwrap_or(32);
-        let data_offset = (r.p as u64).div_ceil(alignment) * alignment;
+        if !alignment.is_power_of_two() {
+            return bad(format!("invalid GGUF alignment {alignment}"));
+        }
+        let data_offset = (r.p as u64).next_multiple_of(alignment);
         let f = GgufFile {
             path,
             version,
@@ -291,7 +302,8 @@ impl GgufFile {
             if t.offset % alignment != 0 {
                 return bad(format!("{}: offset {} not aligned", t.name, t.offset));
             }
-            let end = f.data_offset + t.offset + t.n_bytes();
+            let end = tensor_end(t, f.data_offset)
+                .ok_or_else(|| Error::Format(format!("{}: invalid tensor extent", t.name)))?;
             if end > f.mmap.len() as u64 {
                 return bad(format!(
                     "{}: data ends at {end}, file has {} bytes",
@@ -302,4 +314,33 @@ impl GgufFile {
         }
         Ok(f)
     }
+}
+
+/// Check the arithmetic once at open so subsequent tensor access stays cheap.
+fn tensor_end(t: &TensorInfo, base: u64) -> Option<u64> {
+    let elements = t.dims.iter().try_fold(1u64, |n, &d| n.checked_mul(d))?;
+    if elements == 0 {
+        return None;
+    }
+    let bytes = (elements / t.ty.block_size()).checked_mul(t.ty.block_bytes())?;
+    base.checked_add(t.offset)?.checked_add(bytes)
+}
+
+#[test]
+fn rejects_invalid_ranges_before_tensor_access() {
+    let mut t = TensorInfo {
+        name: "test".into(),
+        dims: vec![256, 2],
+        ty: GgmlType::Q4_K,
+        offset: 32,
+        shard: 0,
+    };
+    assert_eq!(tensor_end(&t, 32), Some(64 + t.n_bytes()));
+    assert_eq!(tensor_end(&t, u64::MAX), None);
+    t.dims[1] = u64::MAX;
+    assert_eq!(tensor_end(&t, 0), None);
+    t.dims[1] = 0;
+    assert_eq!(tensor_end(&t, 0), None);
+    let mut r = Reader { b: &[0; 8], p: 1 };
+    assert!(r.take(usize::MAX).is_err());
 }

@@ -99,9 +99,13 @@ impl<'g> Decoder<'g> {
                 }
             }
         }
+        #[cfg(test)]
+        let groups = pf.delta_groups;
+        #[cfg(not(test))]
+        let groups = 4;
         r.dispatch(
             &pf.delta,
-            [4, 32, 1],
+            [groups, 32, 1],
             &DeltaArgs {
                 s: state,
                 qkv: s.qkv,

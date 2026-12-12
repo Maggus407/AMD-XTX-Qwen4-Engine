@@ -1,7 +1,7 @@
 # Contributing
 
-This engine runs one model on one card and is developed on a single machine, so the most useful
-reports are the ones from other machines.
+The RX 7900 XTX is the performance target for Qwen4-35B-A3B. Reports from other RDNA3
+cards are useful, especially when testing experimental host expert placement.
 
 ## Reporting a problem
 
@@ -26,6 +26,9 @@ records the commit, the model files' hashes, the driver and the card's state.
   (`cargo run -p engine --release --example q91b`). Both need the model and a free card; say in the
   pull request which tests you ran and on which card.
 - Every risky change gets a switch and keeps the plain path.
-- Out of scope: other models, other quantisations, other GPU generations or vendors.
+- Future quants of this same model must select their kernels at load or command-recording time.
+  Keep the existing XTX path and run the [regression check](bench/PROTOCOL.md#xtx-regression-check).
+  Hold any change with a repeatable XTX slowdown. Include the CPU parity and logit results for
+  each added format. Other models, GPU generations and vendors remain out of scope.
 - Reuse of code: llama.cpp (MIT) with attribution in `THIRD-PARTY-NOTICES.md`; nothing from projects
   under a copyleft licence.

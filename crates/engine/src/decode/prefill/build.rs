@@ -245,6 +245,8 @@ impl Prefill {
             comb: k("pf_combine", kernels::PF_COMBINE)?,
             conv: k("pf_gdn_conv", kernels::PF_GDN_CONV)?,
             delta: k("pf_gdn_delta", kernels::PF_GDN_DELTA)?,
+            #[cfg(test)]
+            delta_groups: 4,
             ple_mix: k("pf_ple_mix", kernels::PF_PLE_MIX)?,
             ple_conv: k("pf_ple_conv", kernels::PF_PLE_CONV)?,
             mtp_in_batch: mtp_batch()

@@ -5,7 +5,7 @@ pub const USAGE: &str = "\
 amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an OpenAI-compatible endpoint
 
   amd-engine-server [--model FILE] [--host 127.0.0.1] [--port 8090] [--ctx 131072]
-      [--device INDEX|NAME] [--list-devices]
+      [--device INDEX|NAME] [--host-expert-layers N] [--list-devices]
       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
       [--preload] [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
@@ -23,6 +23,8 @@ Model and endpoint
   --device INDEX|NAME  the card to open, by its index in --list-devices or a part of its name.
                        Default: the RDNA3 Radeon card with the most VRAM. Any other card is
                        opened as asked and is unverified
+  --host-expert-layers N  experimental, store routed experts of the first N trunk layers in RAM
+                          (0 to 40, default 0). GPU reads over PCIe can be much slower.
   --list-devices       print the cards the Vulkan loader offers, and exit
   --mmproj FILE        vision projector: accept images in requests
   --image-min-tokens N, --image-max-tokens N
@@ -65,7 +67,8 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 24] = [
+const VALUES: [&str; 25] = [
+    "--host-expert-layers",
     "--reasoning-budget",
     "--model",
     "--host",

@@ -4,6 +4,7 @@ use std::io::Read;
 const USAGE: &str = "\
 amd-engine: look at the model file (no GPU involved)
 
+  amd-engine [--model FILE] quant-check               compare tensor layout to UD-IQ4_XS
   amd-engine [--model FILE] info                      the model's configuration
   amd-engine [--model FILE] tokenize [--special] TEXT token ids of TEXT (TEXT - reads stdin)
   amd-engine [--model FILE] render < request.json     an OpenAI chat request as the rendered prompt
@@ -30,7 +31,7 @@ fn main() {
         args.remove(0);
     }
     match args.first().map(String::as_str) {
-        Some("info" | "tokenize" | "render") => {}
+        Some("info" | "tokenize" | "render" | "quant-check") => {}
         Some("--help" | "-h") => return print!("{USAGE}"),
         Some("--version") => return println!("amd-engine {}", env!("CARGO_PKG_VERSION")),
         Some(other) => fail(&format!("unknown command {other:?}; --help lists them")),
@@ -45,6 +46,19 @@ fn main() {
             std::process::exit(1)
         })
     });
+    if args[0] == "quant-check" {
+        let m = model::gguf::Model::open(&model_path).unwrap_or_else(|e| fail(&e.to_string()));
+        model::Config::from_gguf(&m).unwrap_or_else(|e| fail(&e.to_string()));
+        let mut count = 0;
+        for diff in m.tensors().iter().filter_map(model::verify::mismatch) {
+            println!("{diff}");
+            count += 1;
+        }
+        println!("{} tensors, {count} layout mismatches", m.tensors().len());
+        model::verify::check(&m).unwrap_or_else(|e| fail(&e.to_string()));
+        println!("UD-IQ4_XS layout matches. Weight contents and inference were not tested.");
+        return;
+    }
     let w = model::Weights::open(&model_path).unwrap_or_else(|e| {
         eprintln!("cannot open model {}: {e}", model_path.display());
         std::process::exit(1)

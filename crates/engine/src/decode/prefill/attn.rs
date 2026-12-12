@@ -240,7 +240,9 @@ impl<'g> Decoder<'g> {
         let cols = ATT_ROUND.min(nr - b * ATT_ROUND);
         let c0 = (b * ATT_ROUND) as u64;
         let rstep = pf.pstep.addr + PS_ROUND + 16 * b as u64;
+        let mut chunks = N_CHUNKS;
         if let Some(pair) = pf.pair.as_ref().filter(|_| cache.q8) {
+            chunks = pair::PARTIALS;
             let q = s.q + c0 * 4096 * 4;
             pair.record(r, cache, deep, rstep, sel, q, s.uni, s.part, cols, stage);
         } else {
@@ -282,9 +284,14 @@ impl<'g> Decoder<'g> {
             );
         }
         r.barrier();
-        self.k
-            .attn
-            .record_combine(r, s.part, s.qf + c0 * 8192 * 4, s.o + c0 * 4096 * 4, cols);
+        self.k.attn.record_combine_n(
+            r,
+            s.part,
+            s.qf + c0 * 8192 * 4,
+            s.o + c0 * 4096 * 4,
+            cols,
+            chunks,
+        );
         r.barrier();
     }
 

@@ -1,7 +1,7 @@
 //! Weight placement (CPU) and the full upload + verification on the GPU (ignored by default:
 //! `cargo test -p engine --release --test load -- --ignored --nocapture`).
 
-use engine::weights::{load, plan, verify};
+use engine::weights::{load_experts, plan, verify};
 use gguf::Model;
 use gpu::{ARENA_MAX, Gpu, Heap, gib};
 
@@ -67,7 +67,13 @@ fn placement_plan() {
 fn upload_and_verify_all() {
     let m = model();
     let g = Gpu::new().unwrap();
-    let (w, r) = load(&g, &m, 1 << 30).unwrap();
+    let layers = std::env::var("TEST_HOST_EXPERT_LAYERS").map_or(0, |v| v.parse().unwrap());
+    let (w, r) = load_experts(&g, &m, 1 << 30, layers).unwrap();
+    assert_eq!(r.host_bytes > 0, layers > 0);
+    println!(
+        "host experts: {layers} layers, {:.3} GiB",
+        gib(r.host_bytes)
+    );
     println!(
         "loaded {} tensors in {} arenas: device {:.3} GiB, bar {:.3} GiB in {:.2} s = {:.2} GB/s",
         r.tensors,
@@ -75,7 +81,7 @@ fn upload_and_verify_all() {
         gib(r.device_bytes),
         gib(r.bar_bytes),
         r.upload_s,
-        (r.device_bytes + r.bar_bytes) as f64 / r.upload_s / 1e9
+        (r.device_bytes + r.bar_bytes + r.host_bytes) as f64 / r.upload_s / 1e9
     );
     let b = g.budget(Heap::Device).unwrap();
     println!(
@@ -97,4 +103,65 @@ fn upload_and_verify_all() {
     let t = w.get("blk.0.ffn_down_exps.weight").unwrap();
     assert_eq!(t.addr % 256, 0);
     w.free(&g);
+}
+
+#[test]
+fn host_experts_keep_every_tensor() {
+    if gguf::locate::model().is_none() {
+        return eprintln!("model absent, skipped");
+    }
+    let m = model();
+    let total = |p: &engine::weights::Plan| {
+        p.bytes(Heap::Device) + p.bytes(Heap::Bar) + p.bytes(Heap::Host)
+    };
+    let base = plan(&m);
+    for bar in [true, false] {
+        let mut previous = 0;
+        for n in 0..=40 {
+            let p = engine::weights::plan_experts(&m, bar, n);
+            let host = p.bytes(Heap::Host);
+            assert_eq!(p.bytes(Heap::Bar) > 0, bar);
+            assert_eq!(p.placements.len(), base.placements.len());
+            assert_eq!(total(&p), total(&base));
+            assert_eq!(
+                p.placements.iter().filter(|t| t.heap == Heap::Host).count(),
+                n * 3
+            );
+            assert!(if n == 0 { host == 0 } else { host > previous });
+            previous = host;
+            let mut seen = std::collections::HashSet::new();
+            let mut ends = vec![0; p.arenas.len()];
+            for t in &p.placements {
+                let (heap, size) = p.arenas[t.arena];
+                let info = &m.tensors()[t.tensor];
+                assert!(seen.insert(t.tensor));
+                assert_eq!(info.shard, 0);
+                assert_eq!(heap, t.heap);
+                assert_eq!(info.n_bytes(), t.bytes);
+                assert_eq!(t.offset % gpu::ALIGN, 0);
+                assert!(ends[t.arena] <= t.offset);
+                ends[t.arena] = t.offset + t.bytes;
+                assert!(ends[t.arena] <= size && size <= ARENA_MAX);
+                if heap == Heap::Host {
+                    assert!(info.name.ends_with("_exps.weight"));
+                    assert!(
+                        info.name
+                            .split('.')
+                            .nth(1)
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap()
+                            < n
+                    );
+                }
+            }
+            if bar && [0, 8, 10, 12, 18, 20, 22, 24].contains(&n) {
+                println!(
+                    "{n} layers: {:.3} GiB VRAM, {:.3} GiB host",
+                    gib(total(&p) - host),
+                    gib(host)
+                );
+            }
+        }
+    }
 }

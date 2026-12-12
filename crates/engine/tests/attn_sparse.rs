@@ -42,7 +42,14 @@ fn attn_sparse_same_bits() {
     ];
     assert!(forms[0].xp_sparse && !forms[1].xp_sparse);
     let mut st = Staging::new(&g, 1 << 22).unwrap();
-    let mut ar = g.arena(Heap::Bar, 48 << 20).unwrap();
+    #[cfg(feature = "kernel-tuning")]
+    let grids = std::env::var("DECODE_GRIDS").unwrap_or_default();
+    // The sweep downloads about a gigabyte of partials. Let Gpu::download
+    // stage them into host RAM instead of reading through the PCIe BAR.
+    let heap = Heap::Bar;
+    #[cfg(feature = "kernel-tuning")]
+    let heap = if grids.is_empty() { heap } else { Heap::Device };
+    let mut ar = g.arena(heap, 48 << 20).unwrap();
     let mut a = |n: u64| ar.alloc(n).unwrap().addr;
     let step = a(256);
     let sel_words = C * (k as u64 + 4);
@@ -112,6 +119,8 @@ fn attn_sparse_same_bits() {
         }
     };
 
+    #[cfg(feature = "kernel-tuning")]
+    let mut trial = AttnKernels::with_xp(&g, false).unwrap();
     let mut cases = 0;
     let mut worst = 0f64;
     for &(pos, nsel) in &CASES {
@@ -160,6 +169,17 @@ fn attn_sparse_same_bits() {
                 };
                 let want = run(&forms[0]);
                 let got = run(&forms[1]);
+                #[cfg(feature = "kernel-tuning")]
+                if q8 && !grids.is_empty() {
+                    for shape in grids.split(',') {
+                        assert!(shape.starts_with('s'));
+                        trial.select_grid(&g, shape).unwrap();
+                        assert!(
+                            run(&trial) == got,
+                            "partial {shape} pos {pos} sel {nsel} cols {cols}"
+                        );
+                    }
+                }
                 if got != want {
                     let at = got
                         .chunks(4)
@@ -217,6 +237,20 @@ fn attn_sparse_same_bits() {
          chunk maxima vs f64 worst {worst:.1e}",
         CASES.len()
     );
+
+    #[cfg(feature = "kernel-tuning")]
+    {
+        trial.destroy(&g);
+        if !grids.is_empty() {
+            println!("SPARSE_BITS {} {grids}", cases / 2);
+            st.destroy(&g);
+            for ak in forms {
+                ak.destroy(&g);
+            }
+            g.free(ar.buffer);
+            return;
+        }
+    }
 
     // timing: hot chains of one dispatch (the cache of the test is 4 MB: no memory wait in it)
     let min_of = |c: &gpu::Commands, n: usize| {

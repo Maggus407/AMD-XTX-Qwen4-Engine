@@ -25,13 +25,17 @@ const SAME: [&str; 13] = [
     "cache_prompt",
 ];
 
-pub(super) async fn messages(State(app): State<Arc<App>>, body: Bytes) -> Response {
+pub(super) async fn messages(
+    State(app): State<Arc<App>>,
+    slot: Extension<Admission>,
+    body: Bytes,
+) -> Response {
     let req = match parse(&body).and_then(|r| to_chat(&r)) {
         Ok(r) => r,
         Err(e) => return error(e.status, &e.msg),
     };
     let streaming = req.get("stream").and_then(Value::as_bool) == Some(true);
-    let r = super::chat::chat(State(app), Bytes::from(req.to_string())).await;
+    let r = super::chat::chat(State(app), slot, Bytes::from(req.to_string())).await;
     let status = r.status();
     if status.is_success() && streaming {
         return stream::convert(r);

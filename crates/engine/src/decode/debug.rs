@@ -75,6 +75,31 @@ impl<'g> Decoder<'g> {
         Ok(())
     }
 
+    /// KT3. Change the decode router between timed batches. Prefill keeps the original.
+    #[cfg(feature = "kernel-tuning")]
+    pub fn set_route(&mut self, name: &str) -> Result<()> {
+        self.k.moe.select_route(self.gpu, name)?;
+        self.rerecord_all()
+    }
+
+    /// KT3. Change the Q8 sparse or indexer pipeline between batches on an untiered cache.
+    #[cfg(feature = "kernel-tuning")]
+    pub fn set_attention_grid(&mut self, name: &str) -> Result<()> {
+        assert!(
+            self.kv_q8 && self.k.attn.hot == 0 && !self.k.attn.win_score && !self.k.attn.xp_sparse
+        );
+        self.k.attn.select_grid(self.gpu, name)?;
+        self.rerecord_all()
+    }
+
+    /// KT3. Switch both the verify and flush grids between timed batches.
+    #[cfg(feature = "kernel-tuning")]
+    pub fn set_window_delta(&mut self, name: &str) -> Result<()> {
+        self.k.gdn.select_delta(self.gpu, name)?;
+        self.cmd_flush = None;
+        self.rerecord_all()
+    }
+
     /// Timing experiments (TODO K6): every recording from now on uses these mat-vec shapes, so one
     /// process can interleave shape configs. Shapes that change the lanes per row change result bits.
     pub fn set_mv_shapes(&mut self, shapes: crate::matvec::Shapes) -> Result<()> {

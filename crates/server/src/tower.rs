@@ -85,35 +85,49 @@ impl Tower {
         g: &Gpu,
         dec: &mut Decoder,
         images: &[ImageInput],
+        cache_prompt: bool,
     ) -> gpu::Result<(Vec<Rows>, usize, f64)> {
         let t = Instant::now();
-        let mut out = Vec::with_capacity(images.len());
-        let mut encoded = 0;
-        for im in images {
-            if let Some(i) = self.cache.iter().position(|e| e.0 == im.id) {
-                let e = self.cache.remove(i);
-                out.push(e.1.clone());
-                self.cache.push(e);
-                continue;
-            }
+        let (out, encoded) = cached_rows(&mut self.cache, images, cache_prompt, |im| {
             dec.chunk_row_keep()?;
             let work = dec.prefill_scratch().expect("prefill scratch");
-            let rows = Arc::new(self.vit.encode_in(g, &im.px, false, work)?.0);
-            encoded += 1;
-            out.push(rows.clone());
-            self.cache.push((im.id, rows));
-            while self.cache.iter().map(|e| e.1.len() * 4).sum::<usize>() > CACHE_BYTES
-                && self.cache.len() > 1
-            {
-                self.cache.remove(0);
-            }
-        }
+            Ok(self.vit.encode_in(g, &im.px, false, work)?.0)
+        })?;
         Ok((out, encoded, t.elapsed().as_secs_f64()))
     }
 
     pub fn destroy(self, g: &Gpu) {
         self.vit.destroy(g);
     }
+}
+
+fn cached_rows(
+    shared: &mut Vec<(u64, Rows)>,
+    images: &[ImageInput],
+    cache_prompt: bool,
+    mut encode: impl FnMut(&ImageInput) -> gpu::Result<Vec<f32>>,
+) -> gpu::Result<(Vec<Rows>, usize)> {
+    let mut out = Vec::with_capacity(images.len());
+    let mut encoded = 0;
+    // Cold requests neither consult nor populate the shared embedding cache.
+    let mut private = Vec::new();
+    let cache = if cache_prompt { shared } else { &mut private };
+    for im in images {
+        if let Some(i) = cache.iter().position(|e| e.0 == im.id) {
+            let e = cache.remove(i);
+            out.push(e.1.clone());
+            cache.push(e);
+            continue;
+        }
+        let rows = Arc::new(encode(im)?);
+        encoded += 1;
+        out.push(rows.clone());
+        cache.push((im.id, rows));
+        while cache.iter().map(|e| e.1.len() * 4).sum::<usize>() > CACHE_BYTES && cache.len() > 1 {
+            cache.remove(0);
+        }
+    }
+    Ok((out, encoded))
 }
 
 /// `images` with their rows as the engine takes them.
@@ -128,4 +142,30 @@ pub fn cells<'a>(images: &'a [ImageInput], rows: &'a [Rows]) -> Vec<ImageCells<'
             rows: r,
         })
         .collect()
+}
+
+#[test]
+fn cold_request_keeps_image_embeddings_private() {
+    let image = |id| ImageInput {
+        at: 0,
+        id,
+        px: vision::prep::Pixels {
+            w: 32,
+            h: 32,
+            grid: vision::Grid { nx: 1, ny: 1 },
+            data: vec![],
+        },
+    };
+    let mut shared = vec![(1, Arc::new(vec![42.]))];
+    let (rows, encoded) = cached_rows(&mut shared, &[image(1), image(2), image(1)], false, |im| {
+        Ok(vec![im.id as f32])
+    })
+    .unwrap();
+    assert_eq!(encoded, 2);
+    assert_eq!(rows[0][0], 1.);
+    assert!(Arc::ptr_eq(&rows[0], &rows[2]));
+    assert_eq!(shared.len(), 1);
+    let (rows, encoded) = cached_rows(&mut shared, &[image(1)], true, |_| unreachable!()).unwrap();
+    assert_eq!(encoded, 0);
+    assert_eq!(rows[0][0], 42.);
 }

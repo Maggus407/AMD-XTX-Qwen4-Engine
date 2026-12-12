@@ -2,8 +2,14 @@
 
 use super::*;
 mod cols;
+#[cfg(feature = "kernel-tuning")]
+mod tune;
 
 pub struct AttnKernels {
+    #[cfg(feature = "kernel-tuning")]
+    pub(super) trials: tune::Trials,
+    #[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+    pub(super) xtx: Option<super::sparse::XtxSparse>,
     /// `[F16 cache, Q8_0 cache]` variants.
     pub(crate) prep: [Kernel; 2],
     pub(crate) score: Kernel,
@@ -25,9 +31,7 @@ pub struct AttnKernels {
     /// `ATTN_XP=1` (TODO K4): `topk` / `combine` are the first forms (`kernels/xp_attn_*.comp`), the same
     /// bits (`--test attn attn_xp_same_bits`); only the time differs.
     pub xp: bool,
-    /// `ATTN_SPARSE_XP=1` (TODO P4): `sparse` is the experiment form `kernels/xp_attn_sparse.comp` (one
-    /// query pointer per key block), the same bits (`--test attn_sparse attn_sparse_same_bits`), faster
-    /// in a hot chain and slower in the window: not the default.
+    /// `ATTN_SPARSE_XP=1` (P4) selects one query pointer per key block, slower in the window.
     pub xp_sparse: bool,
     /// Decode windows score with `attn_score_win` (TODO Q6), the same bits (`--test attn
     /// attn_wide_same_bits`, `--test tier score_win_at_depth`): `win_score` at every depth
@@ -35,8 +39,7 @@ pub struct AttnKernels {
     /// 131072 (TODO N6). A decoder sets both by [`crate::attn::score_win`].
     pub win_score: bool,
     pub win_deep: bool,
-    /// 0, or the ring size of the tiered caches served (TODO T2, [`AttnKernels::set_hot`]): `ring` then
-    /// holds `[prep, sparse]` built with that `HOT`; `prep` / `sparse` stay the plain forms.
+    /// Tiered ring size, or zero. The plain forms remain available at shallow depths.
     pub hot: u32,
     pub(crate) ring: Option<[[Kernel; 2]; 3]>,
     /// Tiered caches only (TODO T3): record the plain forms, which are the same bits while the cells
@@ -82,7 +85,17 @@ impl AttnKernels {
         let on = |name: &str| std::env::var(name).is_ok_and(|v| v != "0");
         let mut k = Self::with_forms(gpu, on("ATTN_XP"), on("ATTN_SPARSE_XP"))?;
         k.win_score = on("ATTN_SCORE_WIN");
+        #[cfg(feature = "kernel-tuning")]
+        if let Ok(name) = std::env::var("ATTN_GRID") {
+            k.select_grid(gpu, &name)?;
+        }
         Ok(k)
+    }
+
+    #[cfg(feature = "kernel-tuning")]
+    /// Select a test grid before recording commands. Existing recordings keep their pipelines.
+    pub fn select_grid(&mut self, gpu: &Gpu, name: &str) -> Result<()> {
+        self.trials.select(gpu, name)
     }
 
     pub fn with_xp(gpu: &Gpu, xp: bool) -> Result<AttnKernels> {
@@ -108,6 +121,10 @@ impl AttnKernels {
             )
         };
         Ok(AttnKernels {
+            #[cfg(feature = "kernel-tuning")]
+            trials: Default::default(),
+            #[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+            xtx: super::sparse::XtxSparse::new(gpu, xp_sparse)?,
             prep: [
                 gpu.kernel("attn_prep", kernels::ATTN_PREP, 32, &[0])?,
                 gpu.kernel("attn_prep", kernels::ATTN_PREP, 32, &[1])?,
@@ -198,6 +215,10 @@ impl AttnKernels {
             let k = &self.score_win[cols as usize - 1];
             r.dispatch(k, [scan.div_ceil(64), 1, 1], &args);
         } else {
+            #[cfg(feature = "kernel-tuning")]
+            if let Some((kernel, tile)) = self.trials.score() {
+                return r.dispatch(kernel, [scan.div_ceil(tile), cols, 1], &args);
+            }
             r.dispatch(&self.score, [scan.div_ceil(64), cols, 1], &args);
         }
     }
@@ -358,8 +379,11 @@ impl AttnKernels {
             wide || stride <= 32768,
             "attn_topk holds at most 32 keys per thread"
         );
+        let regular = &self.topk;
+        #[cfg(feature = "kernel-tuning")]
+        let regular = self.trials.topk().unwrap_or(regular);
         r.dispatch(
-            if wide { &self.topk_wide } else { &self.topk },
+            if wide { &self.topk_wide } else { regular },
             [cols, 1, 1],
             &TopkArgs {
                 step,

@@ -8,6 +8,8 @@
 //! template's SHA-256, kernel / Mesa / firmware versions, the GPU power level, CPU governor and EPP,
 //! VRAM / GTT, and the run's own settings (`run`: context, KV format, sampling, seeds, speculation).
 
+pub mod affinity;
+
 use serde_json::{Map, Value, json};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

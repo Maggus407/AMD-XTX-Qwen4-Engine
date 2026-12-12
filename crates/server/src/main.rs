@@ -67,6 +67,17 @@ fn main() {
     if let Some(d) = arg("--device") {
         gpu::select_device(&d);
     }
+    opt.host_expert_layers = parsed("--host-expert-layers", "0")
+        .parse()
+        .ok()
+        .filter(|&n| n <= engine::decode::N_LAYER)
+        .unwrap_or_else(|| die("--host-expert-layers: 0 to 40".into()));
+    if opt.host_expert_layers > 0 {
+        eprintln!(
+            "amd-engine-server: experimental host experts in {} layers, expect slower inference",
+            opt.host_expert_layers
+        );
+    }
     opt.ctx = match parsed("--ctx", "131072").as_str() {
         // smaller than every measured configuration: for a desktop that needs the VRAM
         "16384" => 16384,
@@ -265,12 +276,13 @@ fn main() {
     }
     let exe = std::env::current_exe().ok();
     app.config = serde_json::json!({
-        "mmproj": opt.vision.as_ref().map(|v| v.mmproj.display().to_string()),
+        "mmproj": opt.vision.as_ref().map(|_| true),
         "image_tokens": opt.vision.as_ref().map(|_| [image_min, image_max, image_cap]),
         "mtp_block": mtp.name(),
         "reasoning_budget": app.reasoning_budget,
         "no_tools_note": app.no_tools_note,
         "kv": if opt.kv_q8 { "q8_0" } else { "f16" },
+        "host_expert_layers": opt.host_expert_layers,
         "spec_depth": opt.depth.drafts(),
         "margins": opt.depth.margins(),
         "suffix": opt.suffix.map(|p| p.min_k),
@@ -282,8 +294,8 @@ fn main() {
         "prefill_dense_correction": std::env::var("PF_DENSE_CORRECTION").as_deref().unwrap_or("both"),
         "prefill_expert_correction": std::env::var("PF_EXPERT_CORRECTION").as_deref().unwrap_or("both"),
         "idle_unload_s": opt.idle.map(|d| d.as_secs()),
-        "round_log": opt.round_log.as_ref().map(|p| p.display().to_string()),
-        "binary": exe.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "round_log": opt.round_log.as_ref().map(|_| true),
+        "binary": exe.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()),
         "binary_mtime": exe
             .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -309,6 +321,9 @@ fn main() {
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .unwrap_or_else(|e| die(format!("cannot listen on {addr}: {e}")));
+        if !listener.local_addr().is_ok_and(|a| a.ip().is_loopback()) {
+            eprintln!("amd-engine-server: warning: non-loopback listener without authentication. Restrict access to trusted clients.");
+        }
         eprintln!("amd-engine-server: listening on http://{addr}");
         let serve = axum::serve(listener, router(Arc::new(app)));
         let mut term =

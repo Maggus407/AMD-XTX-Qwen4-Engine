@@ -23,6 +23,8 @@ pub struct Options {
     pub preload: bool,
     /// Bytes that must stay free in each heap on top of the weights when loading.
     pub reserve: u64,
+    /// Number of trunk blocks with routed experts in host memory.
+    pub host_expert_layers: usize,
     /// Append one JSON line per generation round to this file (TODO B6); `None` = off.
     pub round_log: Option<std::path::PathBuf>,
     /// Image input (TODO V7): the mmproj file; `None` = text only, nothing of vision is built.
@@ -46,6 +48,7 @@ impl Options {
             idle: None,
             preload: false,
             reserve: 1 << 30,
+            host_expert_layers: 0,
             round_log: None,
             vision: None,
             turn_start: None,

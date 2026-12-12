@@ -778,6 +778,10 @@ fn attn_wide_same_bits() {
     let k = TOP_BLOCKS as usize;
     let g = Gpu::new().unwrap();
     let ak = AttnKernels::with_xp(&g, false).unwrap();
+    #[cfg(feature = "kernel-tuning")]
+    let mut trial = AttnKernels::with_xp(&g, false).unwrap();
+    #[cfg(feature = "kernel-tuning")]
+    let grids = std::env::var("DECODE_GRIDS").unwrap_or_default();
     let mut st = Staging::new(&g, 1 << 22).unwrap();
     let mut ar = g.arena(Heap::Device, 96 << 20).unwrap();
     let mut a = |n: u64| ar.alloc(n).unwrap().addr;
@@ -847,7 +851,7 @@ fn attn_wide_same_bits() {
         let blocks = ctx_blocks((pos + C as u32) / 4);
         put(&mut st, step, &pos.to_le_bytes());
         for cols in 1..=C as u32 {
-            let run = |win: bool| {
+            let run = |ak: &AttnKernels, win: bool| {
                 let mut rec = g.record(false).unwrap();
                 rec.fill(&ar.buffer, score - base, C * MAXB as u64 * 4, 0xFFFF_FFFF);
                 rec.barrier();
@@ -856,8 +860,19 @@ fn attn_wide_same_bits() {
                 g.run(&rec.finish().unwrap()).unwrap();
                 read(score, C as usize * blocks as usize)
             };
-            let want = run(false);
-            let got = run(true);
+            let want = run(&ak, false);
+            let got = run(&ak, true);
+            #[cfg(feature = "kernel-tuning")]
+            if !grids.is_empty() {
+                for shape in grids.split(',') {
+                    assert!(shape.starts_with('i'));
+                    trial.select_grid(&g, shape).unwrap();
+                    assert!(
+                        run(&trial, false) == want,
+                        "score {shape} pos {pos} cols {cols}"
+                    );
+                }
+            }
             assert!(
                 got == want,
                 "score pos {pos} cols {cols}: attn_score_win differs from attn_score"
@@ -882,6 +897,18 @@ fn attn_wide_same_bits() {
         "score: {cases} cases ({} positions up to 1,048,572 × 1–4 columns): attn_score_win = attn_score bit for bit; worst rel-L2 vs f64 {worst:.1e}",
         positions.len()
     );
+
+    #[cfg(feature = "kernel-tuning")]
+    {
+        trial.destroy(&g);
+        if !grids.is_empty() {
+            println!("SCORE_BITS {cases} {grids}");
+            st.destroy(&g);
+            ak.destroy(&g);
+            g.free(ar.buffer);
+            return;
+        }
+    }
 
     // ---- top-k
     let dists = [
@@ -1117,4 +1144,84 @@ fn attn_wide_same_bits() {
     st.destroy(&g);
     ak.destroy(&g);
     g.free(ar.buffer);
+}
+
+/// KT3. Check every selected index, count and untouched sentinel at tile boundaries.
+#[cfg(feature = "kernel-tuning")]
+#[test]
+#[ignore = "needs the GPU"]
+fn topk_grid_bits() {
+    const STRIDE: usize = 32768;
+    const ROW: usize = TOP_BLOCKS as usize + 4;
+    let grids = std::env::var("DECODE_GRIDS").expect("use tools/tune.sh --only topk");
+    let g = Gpu::new().unwrap();
+    let mut ak = AttnKernels::with_xp(&g, false).unwrap();
+    let step = g.buffer(Heap::Device, 256).unwrap();
+    let scores = g.buffer(Heap::Device, (STRIDE * 4 * 4) as u64).unwrap();
+    let len = (ROW * 4 * 4) as u64;
+    let sel = g.buffer(Heap::Device, len).unwrap();
+    let mut st = Staging::new(&g, 1 << 20).unwrap();
+    let mut seed = 99u32;
+    let mut cases = 0;
+    for dist in 0..5 {
+        let sc: Vec<f32> = (0..4 * STRIDE)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                match dist {
+                    0 => 0.0,
+                    1 => (seed >> 28) as f32,
+                    2 => (i % STRIDE) as f32,
+                    3 => (STRIDE - i % STRIDE) as f32,
+                    _ => (seed >> 8) as f32 / 16777216.0,
+                }
+            })
+            .collect();
+        g.upload(&mut st, &scores, 0, &bytes(&sc)).unwrap();
+        st.flush(&g).unwrap();
+        for pos in [0u32, 2047, 2050, 2051, 16383, 32768, 65540, 98304, 131068] {
+            g.upload(&mut st, &step, 0, &pos.to_le_bytes()).unwrap();
+            st.flush(&g).unwrap();
+            let mut expected = vec![u32::MAX; ROW * 4];
+            for cols in 1..=4u32 {
+                let c = cols as usize - 1;
+                let n = ((pos + cols) / 4) as usize;
+                let count = n.min(TOP_BLOCKS as usize);
+                expected[c * ROW..c * ROW + count]
+                    .copy_from_slice(&top_k(&sc[c * STRIDE..c * STRIDE + n], count));
+                expected[c * ROW + TOP_BLOCKS as usize] = count as u32;
+                for name in std::iter::once("base").chain(grids.split(',')) {
+                    assert!(name == "base" || name.starts_with('t'));
+                    ak.select_grid(&g, name).unwrap();
+                    let mut r = g.record(false).unwrap();
+                    r.fill(&sel, 0, len, u32::MAX);
+                    r.barrier();
+                    ak.record_topk_form(
+                        &mut r,
+                        step.addr,
+                        scores.addr,
+                        sel.addr,
+                        sel.addr + TOP_BLOCKS as u64 * 4,
+                        STRIDE as u32,
+                        cols,
+                        false,
+                    );
+                    r.barrier_host();
+                    g.run(&r.finish().unwrap()).unwrap();
+                    let mut out = vec![0u8; len as usize];
+                    g.download(&sel, 0, &mut out).unwrap();
+                    assert!(
+                        u32s(&out) == expected,
+                        "top-k {name} dist {dist} pos {pos} cols {cols}"
+                    );
+                }
+                cases += 1;
+            }
+        }
+    }
+    println!("\nTOPK_BITS {cases} {grids}");
+    st.destroy(&g);
+    ak.destroy(&g);
+    for b in [step, scores, sel] {
+        g.free(b);
+    }
 }

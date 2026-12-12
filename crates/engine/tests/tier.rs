@@ -513,6 +513,11 @@ fn slots_equal_plain() {
         let t = std::time::Instant::now();
         let (eps, rope) = (w.cfg.rms_eps, w.cfg.rope_freq_base as f32);
         let mut dec = Decoder::with_tier(&g, &dw, CTX, eps, rope, false, true, hot).unwrap();
+        // A sparse trial must match the original plain pipeline, even when ATTN_GRID is set.
+        #[cfg(feature = "kernel-tuning")]
+        if hot == CTX && std::env::var("ATTN_GRID").is_ok_and(|v| v.starts_with('s')) {
+            dec.set_attention_grid("base").unwrap();
+        }
         let mut rec: Vec<(String, u64)> = Vec::new();
         let feed = |dec: &mut Decoder, seq: &[u32], from: usize, to: usize| {
             let rows = model::ple::rows_for_sequence(&w.cfg, &seq[..to]);

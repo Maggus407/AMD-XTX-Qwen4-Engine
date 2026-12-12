@@ -281,6 +281,84 @@ against speed trade-off comes back as a table before a serving default changes.
 
 ---
 
+## XTX kernel tuning and host timing
+
+- [x] KT1 `host` **`tools/tune.sh`: every sweep in one resumable run, and the map of what has no knob.**
+  A manifest (`tools/tune/manifest.tsv`: family, test, environment, adoption rule) over `mv_shapes`,
+  `window_ab` (its sets), `gemm_forms`, `pack_shape`. Before the card: `tools/shaderstats.sh` over the
+  candidates, a shape that spills or holds more than 32 KB of shared memory (X1) is dropped. Output
+  `bench/results/KT-<date>/winners.tsv`: kernel, shape, µs default / best, verdict by the rule, and the key
+  (driver version and pipeline-cache UUID from the device, tree hash of `kernels/`, the shard's hash);
+  `tools/tune-report.py` compares two such files: "default still best" or the list that moved.
+  Nothing is loaded from it at run time. Beside it the table of every window and prefill kernel: µs per
+  window / chunk (Z1's ablation, K1's timestamps, the newest `prefill_profile`), its knobs, when it was
+  last swept — sorted by what 10 % off it would give. Test: `tune.sh --dry` lists the runs; the report on
+  K6's `shapes.txt` reproduces K6's picks.
+  Done 2026-12-11. [Tuner](tools/tune/README.md) and [cloud measurements](research/2026-12-11-kernel-tuning.md).
+  Dry plan, K6 replay, packaged run and restart checked. 401 shader specializations screened.
+  Automatic clocks only. Of 16 window settings none qualified. Whole-chunk GEMM gained
+  0.70% / 0.44%. Q8 paired attention failed irregular `prefill_pad` on the reference and candidate.
+  No defaults changed. The fixed-clock run below remains open.
+- [ ] KT2 `card` **The rerun on today's kernels.** K6's sweep (2026-12-08 00:40) is older than K5, K10,
+  K11 and Z4 — and Z4 found wave64 at 4 columns two days later by hand. One script: `tune.sh` at level
+  `high`. Bar, K6's rule: a shape replaces a default when the window is ≥ 0.5 % faster at 3 columns, not
+  slower at 1, two processes agree and the bits are the same (`mv_cols`, `window_vs_steps`); prefill: ≥ 1 %
+  of a 2,048-token chunk with the same bits (`prefill_pad`). "No default moved" is a result.
+- [ ] KT3 `host` → `card` **Knobs for the kernels that have none**, in KT1's order and only for a kernel
+  that owns ≥ 2 % of the window or the chunk (expected first: `gdn_delta_win` 267 µs, `attn_sparse`
+  360–378, `attn_score`, `pf_gdn_delta`): threads and rows per workgroup and the wave size as
+  specialization constants where the order of the sums stays, so the same bits. Each: no spill
+  (`shaderstats.sh`), its bit gate, `window_ab`. Bar as KT2. Not here: new kernel forms (K2–K5 and K10
+  gained from those; a shape search does not contain them) and anything P or E closed.
+  Partial 2026-12-11. The tuner now measures `pf_gdn_delta` at 32, 64, 256 and 512 threads
+  against 128 in a full chunk. The best setting gained 0.04% across two cloud runs. No change.
+  The experimental `independent-prefill` feature passed the Q8 padding cases at irregular
+  boundaries and at 2,149. See [measurements](research/2026-12-11-kernel-tuning.md).
+  Decode update 2026-12-11. All 16 `gdn_delta_win` shapes matched the original.
+  At 256×2 the three-column window took 1.68% less time. The cloud server gained
+  0.94% on long prompts and lost 0.75% on reasoning. Keep 128×8 as the default.
+  See the [GDN decode report](research/2026-12-11-decode-gdn.md).
+  Attention update 2026-12-11. The [cloud attention sweep](research/2026-12-11-decode-attention.md)
+  tested nine sparse and nine scoring layouts. Sparse `s128x4` won all 30 paired decode
+  comparisons (+3.14% copy, +2.04% long, +2.53% reasoning). Retain for pre-merge
+  checks. Score `i128x16` lost 0.56% on copy. Both production defaults remain unchanged.
+  Local update 2026-12-12. [Pinned XTX comparison](research/2026-12-12-local-decode.md).
+  Sparse `s256x4` won 30/30 paired decode runs (+2.68–3.21%). Copy prefill changed
+  by −0.05% and by −0.04% in a focused recheck. Keep experimental. Neither the
+  top-k load groups nor the two expert routing variants cleared the window rule.
+  [Tiered follow-up](research/2026-12-12-tier-and-submit.md) at 262,144. The tuning
+  selector now exercises plain and ring forms. All 380 slot-test logit rows matched.
+  `s256x4` won 30/30 standard pairs (+2.51–2.94%) and 10/10 at 249,978 tokens
+  (+2.21%). No production or service changes.
+  [Release check](research/2026-12-12-xtx-release.md) with all projector weights resident,
+  locked n-gram table and 2,048-token chunks. The opt-in `engine/xtx-sparse` release
+  build won 40/40 matched 512-token decode pairs. Cold prefill lost 0.53% at 249,978
+  tokens and 0.59% in the focused copy replay. Both losses repeated in reverse order.
+  Keep the original default. The separate locked 131,072 copy check gained 0.08%.
+  [Prefill isolation](research/2026-12-12-prefill-isolation.md). The first decode
+  interval improved in 32/32 same-process pairs. At depth the first token came
+  115 ms later in one order and 87 ms earlier in reverse. Deferring the optional
+  pipelines did not clear the release gate and was discarded. Added an offline
+  `PF_TRACE` reader. Leave the kernel opt-in.
+
+- [x] HS1 `host` → `card` **The ≈ 27 µs per submission.** Candidates: the unpinned polling thread
+  migrates; the card's interrupt lands on CPU 0, which may sleep at 18 or 350 µs of exit latency; the
+  scheduler's wake-up of the driver's submit thread.
+  Host: `AMD_ENGINE_CPU=<n>` pins the thread that owns the GPU (`sched_setaffinity`; unset = today);
+  `crates/gpu/examples/submit_probe.rs`: 2,000 submissions of an empty recording and of a ≈ 1 ms kernel
+  (`test_stream`), submit → fence seen, p50 / p95 / p99, with the thread's migrations and context switches
+  from `/proc`. Card (≈ 2 min): the probe unpinned and pinned to CPU 0, 16 (its sibling), 1 (same L3) and
+  8 (the other L3); then `bench.rs --no-span` copy / reason × 5 seeds, pinned to the best against unpinned
+  on one build (`host_us`, round ms, `tok_hash`). `sudo`, the user's to run, measured the same way: the
+  interrupt's affinity moved to the pinned core's sibling; `/dev/cpu_dma_latency` held at 0 during a
+  request. Bar: a round ≥ 0.5 % shorter with the same tokens → the pin becomes the default
+  (`AMD_ENGINE_CPU=off` = before). Else closed with the table. Ceiling: 55 µs of ≈ 8,000.
+  **CPU placement closed 2026-12-12.** [Measurements](research/2026-12-12-tier-and-submit.md).
+  The unpinned probe measured 21.99 µs empty and 1,063.65 µs for a stream submission.
+  CPU 0 led the stream probe by 0.58 µs. With generation the pooled median round fell
+  only 0.031% (7.747 → 7.745 ms), with matched token hashes on all 20 pairs. Keep
+  placement benchmark-only. The privileged interrupt and latency tests remain unmeasured.
+
 ## TT — Time to first token (user request 2026-12-11, with an outside note)
 
 The user's task: a lower time to first token (TTFT) with no prefill or decode speed lost. The note that came

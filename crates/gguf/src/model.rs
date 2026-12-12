@@ -35,6 +35,9 @@ impl Model {
     /// Open a model from any of its shard paths.
     pub fn open(path: impl AsRef<Path>) -> Result<Model> {
         let paths = shard_paths(path.as_ref());
+        if paths.is_empty() {
+            return bad("invalid shard count of zero");
+        }
         let files = paths
             .iter()
             .enumerate()

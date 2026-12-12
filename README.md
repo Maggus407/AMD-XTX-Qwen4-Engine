@@ -73,17 +73,19 @@ history from host memory.
 - **It can reset your GPU.** One test (`spec_equals_plain`) reset the card several times when run
   next to a desktop session. A reset closes your compositor and everything in it. Save your work
   before the first runs.
-- **It needs a 24 GB card.** The weights alone take 19.2 GiB of VRAM and none of them can stay in
-  host memory. Cards with 8, 16 or 20 GB are refused with the amount the engine would need.
+- **The default configuration targets 24 GB.** The main weights take 19.10 GiB of VRAM before
+  decoder buffers. An [experimental host-memory option](#smaller-rdna3-cards) is available for
+  testing on the RX 7900 XT and RX 7800 XT.
 - **One model file.** Another quantisation or another model is refused when it is opened.
-- **It has only ever run on one machine**: one 7900 XTX, one distribution, one Mesa version.
+- **Hardware coverage is limited.** The engine has run on two RX 7900 XTX systems,
+  including a [rented XTX with Mesa RADV](research/2026-12-11-rdna3-review.md).
 
 <details>
 <summary>More on what is and is not verified</summary>
 
-- The RX 7900 XTX is the only card that has run it. Other RDNA3 cards with 24 GB or more (the
-  Radeon Pro siblings) are opened and unverified; any other card only with `--device`, also
-  unverified.
+- The RX 7900 XTX remains the only tested card. The default picker recognizes RADV Navi31,
+  Navi32 and Navi33 and chooses the largest device-local heap. Detection alone says nothing
+  about whether a particular configuration fits.
 - Server, tools and tests no longer assume the development machine's paths; the scripts under
   `tools/` still do (see [Benchmark](#benchmark)).
 - The raw benchmark logs are not in this repository; the numbers are quoted in `TODO.md`.
@@ -129,8 +131,50 @@ Endpoints: `/v1/chat/completions` (streaming and tool calls), `/v1/models`, `/to
 Claude Code speaks. `thinking_budget_tokens` caps the reasoning, as in llama-server. `--reasoning-budget N` gives a
 request without one a budget of N tokens, at most three quarters of its `max_tokens`, and `--no-tools-note`
 tells a request that has neither tools nor a system message that it has none.
-One request at a time. There is no authentication: keep it on
-`127.0.0.1`.
+One generation runs at a time. The server admits eight concurrent POST requests across routes,
+including queued jobs and open chat streams. When full it returns HTTP 503. Each request may
+contain at most 16,384 image embeddings in total.
+
+**Keep the service on `127.0.0.1` for trusted local clients.** It has no authentication and
+shares prompt and image caches within the process. `"cache_prompt": false` bypasses reuse for
+that request. It does not erase earlier conversations. Use separate processes for separate
+trust domains.
+
+## Checking another Qwen4 quant
+
+Inference currently accepts only the Unsloth `UD-IQ4_XS` layout. Both known MTP revisions
+use it. To inspect another trusted Qwen4-35B-A3B file without opening the GPU, run
+
+```sh
+cargo run --release --locked -p cli -- --model /path/to/first-shard.gguf quant-check
+```
+
+This checks the model configuration, tensor names, block types, shapes, shard placement and
+format counts. A different layout exits with an error. A match does not establish weight
+integrity or numerical parity. See the [XTX performance gate](bench/PROTOCOL.md#xtx-regression-check)
+for the requirements on future formats.
+
+## Smaller RDNA3 cards
+
+The RX 7900 XTX default keeps the main weights on the card. The experimental server flag
+`--host-expert-layers N` puts the routed expert matrices of the first N trunk layers in
+GPU-accessible host RAM. The GPU still computes the products. PCIe traffic can slow both
+prefill and decode substantially. No card switches to host experts automatically.
+
+| Card | Example flags for testing | Weight VRAM | Additional host RAM |
+| --- | --- | ---: | ---: |
+| RX 7900 XTX | default | 19.10 GiB | 0 |
+| RX 7900 XT | `--ctx 65536 --kv q8 --host-expert-layers 12` | 14.22 GiB | 4.88 GiB |
+| RX 7800 XT | `--ctx 65536 --kv q8 --host-expert-layers 22` | 10.16 GiB | 8.94 GiB |
+
+These figures come from the weight placement plan. Leave room for the decoder, K/V cache,
+desktop, host lookup table and staging buffers. Check the Vulkan host heap separately.
+The server requires another 1.125 GiB of host budget for staging and reserve when placing
+experts there. On a second XTX, 12 host layers passed upload verification and a short
+generation check, with a large speed penalty. The XT cards have **no hardware validation
+yet**. Check `--list-devices`
+and use `--device INDEX` on multi-GPU systems.
+See the [review and hardware checklist](research/2026-12-11-rdna3-review.md) before testing.
 
 ## Setup in detail
 
@@ -180,8 +224,9 @@ so a lower decode speed; `amd-engine info` says which one a file is.
    ```sh
    echo high | sudo tee /sys/class/drm/card1/device/power_dpm_force_performance_level
    ```
-3. **Check the upload**, once. This loads all weights and compares a hash of every tensor on the
-   card with the file:
+3. **Check the upload** on an otherwise free card. This compares a GPU hash of each weight with
+   the file. For experimental placement, prefix the command with `TEST_HOST_EXPERT_LAYERS=12`
+   or the layer count you plan to use.
    ```sh
    cargo test --release -p engine --test load -- --ignored --nocapture
    ```
@@ -211,6 +256,7 @@ most often needed:
 | `--ctx 65536 \| 131072 \| 262144` | context size (default 131072). `16384` and `32768` start as well and leave more VRAM to the desktop; they have not been measured |
 | `--host ADDR`, `--port N` | where to listen (127.0.0.1, 8090) |
 | `--device INDEX\|NAME`, `--list-devices` | which card to open, if the default (the RDNA3 card with the most VRAM) is not the right one |
+| `--host-expert-layers N` | experimental host placement for routed expert weights, 0 to 40 (default 0) |
 | `--spec 0…3` | speculation depth with the model's own MTP block (default 2) |
 | `--preload` | load the model into VRAM at start instead of with the first chat request |
 | `--idle-unload SECONDS` | free the card after this long without a request |
@@ -231,7 +277,7 @@ most often needed:
 | `architecture …, expected qwen4exp` / `unsupported model: …` | another model |
 | `no RDNA3 Radeon card on the RADV driver … found …` | the card is not an RX 7000 on Mesa's RADV; the message lists what the Vulkan loader offers |
 | `… has no VK_KHR_cooperative_matrix …` | the Mesa version is too old for the card |
-| `cannot load: … need … GiB, only … GiB free` (HTTP 503 on the first request) | not enough free VRAM: close what holds it, or use a smaller `--ctx` |
+| `cannot load: … need … GiB, only … GiB free` (HTTP 503 on the first request) | check which heap is short. For device memory, free VRAM or reduce context. For host memory, free RAM or reduce host expert layers |
 | `glslangValidator not found` (while building) | install the `glslang` package |
 | `shader compile failed: … extension not supported` (while building) | glslang is older than 16.6 |
 
@@ -259,9 +305,9 @@ of it. Work step by step and stop at the first step that fails; explain what fai
 working around it.
 
 Rules:
-- This engine needs an RDNA3 Radeon card with 24 GB (the RX 7900 XTX is the only one it has run
+- This quick start uses an RDNA3 Radeon card with 24 GB (the RX 7900 XTX is the only one it has run
   on) with Mesa RADV on Linux. If this machine has no such card, stop and say so: a card with less
-  VRAM cannot load the model.
+  VRAM needs a separate experimental setup.
 - Never run sudo yourself. When a step needs root, show me the exact command and wait.
 - Do not start any GPU workload while another program holds more than about 2.4 GiB of VRAM. Check
   /sys/class/drm/card*/device/mem_info_vram_used first and tell me what to close.

@@ -74,6 +74,13 @@ impl Config {
         let sec = ints(m, "qwen4exp.rope.dimension_sections")?;
         let ple_layers = ints(m, "qwen4exp.ple.layers")?;
         let cr = ints(m, "qwen4exp.attention.compress_ratios")?;
+        if nextn > n_layer_total
+            || rec.len() < n_layer_total - nextn
+            || sec.len() != 4
+            || ple_layers.len() != 1
+        {
+            return Err(Error("invalid layer, RoPE or PLE metadata".into()));
+        }
         let c = Config {
             n_embd: a("embedding_length")?,
             n_layer: n_layer_total - nextn,
@@ -175,6 +182,13 @@ impl Config {
         if self.ple_head_offsets.len() != 16
             || self.ple_head_vocab.len() != 16
             || self.ple_multipliers.len() != 3
+            || self
+                .ple_head_offsets
+                .iter()
+                .zip(&self.ple_head_vocab)
+                .any(|(&start, &len)| {
+                    len == 0 || start.checked_add(len).is_none_or(|end| end > 160003584)
+                })
         {
             return Err(Error("unexpected PLE table geometry".into()));
         }

@@ -105,7 +105,7 @@ impl Gpu {
         }
     }
 
-    /// Submits a finished recording and spins until it is done. Returns per-label GPU times if timed.
+    /// Submits a finished recording and waits for it. Returns per-label GPU times if timed.
     ///
     /// Fails with [`Error::DeviceLost`], without submitting, once the card is lost to this process
     /// ([`lost`]); and after the run if anything of this process has page-faulted on the card, which a
@@ -131,6 +131,14 @@ impl Gpu {
                 .ctx("vkQueueSubmit");
             let w = r.and_then(|_| {
                 t_wait = std::time::Instant::now();
+                // Polling can exhaust a fractional CPU quota before the next submission.
+                // Compile just one wait policy so the normal path has no runtime switch.
+                #[cfg(feature = "blocking-wait")]
+                let w = self
+                    .device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .ctx("vkWaitForFences");
+                #[cfg(not(feature = "blocking-wait"))]
                 let w = loop {
                     match self.device.get_fence_status(fence) {
                         Ok(true) => break Ok(()),

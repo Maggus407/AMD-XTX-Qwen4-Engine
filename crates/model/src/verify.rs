@@ -2,6 +2,9 @@
 //! number formats (another quant of the same model has the same shapes and would otherwise fail
 //! deep inside a kernel, or not at all) and which MTP block the first shard carries.
 
+mod layout;
+pub use layout::mismatch;
+
 use crate::{Error, Result};
 use gguf::{GgmlType, Model};
 
@@ -90,6 +93,11 @@ pub fn check(m: &Model) -> Result<()> {
         return Err(Error(format!(
             "{not_it}: general.file_type = {ft}, expected {FILE_TYPE}"
         )));
+    }
+    // Model::open rejects duplicate names. Together with the census this
+    // verifies that every expected tensor is present in its proper place.
+    if let Some(reason) = m.tensors().iter().find_map(mismatch) {
+        return Err(Error(format!("{not_it}: {reason}")));
     }
     let have = census(m);
     if have != CENSUS {

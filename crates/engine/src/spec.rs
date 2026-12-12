@@ -83,7 +83,8 @@ fn with_hist(mut p: SampleParams, rnd: f64, seq: &[u32], more: &[u32]) -> Sample
 }
 
 fn common(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+    let n = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    images::complete_prefix(&a[..n])
 }
 
 /// Test hook of [`Config`]: gets the round index and may change that round's drafts.

@@ -22,6 +22,8 @@ use crate::ple::EmbedArgs;
 mod format;
 pub use format::*;
 mod run;
+#[cfg(test)]
+mod tune;
 
 mod layout;
 use layout::*;
@@ -292,6 +294,8 @@ pub(super) struct Prefill {
     comb: Kernel,
     conv: Kernel,
     delta: Kernel,
+    #[cfg(test)]
+    delta_groups: u32,
     ple_mix: Kernel,
     ple_conv: Kernel,
     mtp_in_batch: Option<Kernel>,

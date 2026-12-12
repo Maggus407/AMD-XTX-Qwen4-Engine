@@ -709,11 +709,13 @@ fn main() {
     .unwrap();
     print!("{head}");
     let sp = SampleParams::bench();
+    let cpu = benchrun::affinity::pin_from_env().expect("benchmark CPU affinity");
     let mut jl = benchrun::Jsonl::create(
         benchrun::beside(&out),
         &model_path,
         json!({
             "runner": "examples/bench",
+            "submit_cpu": cpu,
             "mode": if switch { "switch" } else if two_turn { "two-turn" } else { "requests" },
             "ctx": ctx,
             "kv": if kv_q8 { "q8_0" } else { "f16" },

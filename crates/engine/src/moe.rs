@@ -159,7 +159,12 @@ impl MoeScratch {
     ];
 }
 
+#[cfg(feature = "kernel-tuning")]
+mod tune;
+
 pub struct MoeKernels {
+    #[cfg(feature = "kernel-tuning")]
+    trials: tune::Routes,
     pub(crate) route: Kernel,
     pub(crate) swiglu: Kernel,
     /// `swiglu` writing f16 tiles for the prefill GEMM (`swiglu_pack16.comp`, TODO F11).
@@ -170,6 +175,8 @@ pub struct MoeKernels {
 impl MoeKernels {
     pub fn new(gpu: &Gpu) -> Result<MoeKernels> {
         Ok(MoeKernels {
+            #[cfg(feature = "kernel-tuning")]
+            trials: tune::Routes::new(gpu)?,
             route: gpu.kernel("moe_route", kernels::MOE_ROUTE, 32, &[])?,
             swiglu: gpu.kernel("swiglu", kernels::SWIGLU, 32, &[])?,
             swiglu_pack: gpu.kernel("swiglu_pack16", kernels::SWIGLU_PACK16, 32, &[])?,
@@ -260,8 +267,11 @@ impl MoeKernels {
         r.barrier();
         // 2. routing; shared expert activation
         if routed {
+            let route = &self.route;
+            #[cfg(feature = "kernel-tuning")]
+            let route = self.trials.current(route);
             r.dispatch(
-                &self.route,
+                route,
                 [cols, 1, 1],
                 &RouteArgs {
                     logits: s.logits,
@@ -339,6 +349,8 @@ impl MoeKernels {
     }
 
     pub fn destroy(self, gpu: &Gpu) {
+        #[cfg(feature = "kernel-tuning")]
+        self.trials.destroy(gpu);
         for k in [self.route, self.swiglu, self.swiglu_pack, self.combine] {
             gpu.destroy_kernel(k);
         }

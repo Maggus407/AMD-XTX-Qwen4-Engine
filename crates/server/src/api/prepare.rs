@@ -303,6 +303,9 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
         return Err(ApiError::bad("only \"n\": 1 is supported"));
     }
     let np = p.ids.len();
+    if np == 0 {
+        return Err(ApiError::bad("the rendered prompt is empty"));
+    }
     if np >= app.ctx {
         return Err(ApiError {
             status: StatusCode::BAD_REQUEST,
@@ -317,6 +320,9 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
     let mut max_tokens = room;
     for key in ["max_completion_tokens", "max_tokens", "n_predict"] {
         if let Some(n) = num(req, key)? {
+            if n.fract() != 0.0 {
+                return Err(ApiError::bad(format!("{key} must be a whole number")));
+            }
             if n == 0.0 {
                 return Err(ApiError::bad(format!("\"{key}\" must be at least 1")));
             }
@@ -338,7 +344,14 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
         },
     };
     let d = app.defaults.apply(card);
-    let get = |key: &str, d: f32| Ok::<f32, ApiError>(num(req, key)?.map_or(d, |v| v as f32));
+    let get = |key: &str, d: f32| {
+        let v = num(req, key)?.map_or(d, |v| v as f32);
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            Err(ApiError::bad(format!("{key} is out of range")))
+        }
+    };
     let sampling = Sampling {
         temp: get("temperature", d.temp)?,
         top_p: get("top_p", d.top_p)?,
